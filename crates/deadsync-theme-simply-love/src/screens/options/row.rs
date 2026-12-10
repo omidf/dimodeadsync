@@ -52,6 +52,7 @@ pub enum SubRowId {
     HideMouseCursor,
     VisualDelay,
     OverscanAdjustment,
+    AdvancedGraphics,
     // Sound Options
     SoundDevice,
     AudioOutputMode,
@@ -117,6 +118,7 @@ pub enum SubRowId {
     EvaluationStyle,
     EvalSummary,
     EasterEggs,
+    ChristmasMode,
     NiceSound,
     NameEntry,
     GameoverScreen,

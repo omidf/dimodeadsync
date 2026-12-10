@@ -1,7 +1,7 @@
-use bincode::{Decode, Encode};
-use bitflags::bitflags;
-use chrono::{Datelike, Local};
+use deadlib_collection::bit_mask;
+use deadlib_os::calendar::CivilDateTime;
 use deadlib_platform::atomic_write::{AtomicFile, write_atomic};
+use deadsync_core::session_flow::{GameFlag, MachinePreferredPlayMode, MachinePreferredPlayStyle};
 use deadsync_rules::judgment::JudgeGrade;
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_score::ScoreImportEndpoint;
@@ -38,9 +38,12 @@ impl std::fmt::Debug for SecretString {
 pub mod app_runtime;
 pub mod compat;
 pub mod favorites_view;
+pub mod groovestats;
 pub mod lock_wait;
 pub mod pad_config;
 pub mod pad_config_sync;
+pub mod picker;
+pub mod requests;
 pub mod update;
 
 mod profile_ini;
@@ -48,6 +51,9 @@ use profile_ini::ProfileIni;
 
 #[cfg(test)]
 mod perf_tests;
+
+#[cfg(test)]
+mod ini_borrowed_tests;
 
 pub const PLAYER_SLOTS: usize = 2;
 pub const SESSION_JOINED_MASK_P1: u8 = 1 << 0;
@@ -640,11 +646,49 @@ pub fn runtime_apply_loaded_profile_data_for_side(
     arrowcloud_get: impl FnMut(&str, &str) -> Option<String>,
     avatar_path: Option<PathBuf>,
 ) {
+    runtime_apply_loaded_profile_data_for_side_values(
+        side,
+        default_profile,
+        today,
+        profile_ini_loaded,
+        profile_section_has_any,
+        profile_get,
+        stats,
+        favorites,
+        favorited_packs,
+        favorited_series,
+        groovestats_ini_loaded,
+        groovestats_get,
+        arrowcloud_ini_loaded,
+        arrowcloud_get,
+        avatar_path,
+    );
+}
+
+fn runtime_apply_loaded_profile_data_for_side_values<S>(
+    side: PlayerSide,
+    default_profile: &Profile,
+    today: &str,
+    profile_ini_loaded: bool,
+    profile_section_has_any: impl FnMut(&str) -> bool,
+    profile_get: impl FnMut(&str, &str) -> Option<S>,
+    stats: ProfileStats,
+    favorites: HashSet<String>,
+    favorited_packs: HashSet<String>,
+    favorited_series: HashSet<String>,
+    groovestats_ini_loaded: bool,
+    groovestats_get: impl FnMut(&str, &str) -> Option<String>,
+    arrowcloud_ini_loaded: bool,
+    arrowcloud_get: impl FnMut(&str, &str) -> Option<String>,
+    avatar_path: Option<PathBuf>,
+) where
+    S: Deref<Target = str> + Into<String>,
+{
     let play_style = runtime_session_play_style();
     let mut profiles = runtime_lock_profiles();
     let profile = &mut profiles[player_side_index(side)];
     let previous_max_heart_rate = profile.max_heart_rate;
-    apply_loaded_profile_data(
+    apply_loaded_profile_data_values(
         profile,
         default_profile,
         play_style,
@@ -711,7 +755,7 @@ pub fn runtime_load_profile_data_for_side(
         avatar_path,
     } = load_profile_sidecars_dir(profile_dir, default_profile);
 
-    runtime_apply_loaded_profile_data_for_side(
+    runtime_apply_loaded_profile_data_for_side_values(
         side,
         default_profile,
         today,
@@ -721,7 +765,11 @@ pub fn runtime_load_profile_data_for_side(
                 .as_ref()
                 .is_some_and(|ini| ini.section_has_any(section))
         },
-        |section, key| profile_ini.as_ref().and_then(|ini| ini.get(section, key)),
+        |section, key| {
+            profile_ini
+                .as_ref()
+                .and_then(|ini| ini.get_borrowed(section, key))
+        },
         stats,
         favorites,
         favorited_packs,
@@ -3278,8 +3326,44 @@ pub fn apply_loaded_profile_data(
     play_style: PlayStyle,
     today: &str,
     profile_ini_loaded: bool,
+    profile_section_has_any: impl FnMut(&str) -> bool,
+    profile_get: impl FnMut(&str, &str) -> Option<String>,
+    stats: ProfileStats,
+    favorites: HashSet<String>,
+    favorited_packs: HashSet<String>,
+    favorited_series: HashSet<String>,
+    groovestats_ini_loaded: bool,
+    groovestats_get: impl FnMut(&str, &str) -> Option<String>,
+    arrowcloud_ini_loaded: bool,
+    arrowcloud_get: impl FnMut(&str, &str) -> Option<String>,
+) {
+    apply_loaded_profile_data_values(
+        profile,
+        default_profile,
+        play_style,
+        today,
+        profile_ini_loaded,
+        profile_section_has_any,
+        profile_get,
+        stats,
+        favorites,
+        favorited_packs,
+        favorited_series,
+        groovestats_ini_loaded,
+        groovestats_get,
+        arrowcloud_ini_loaded,
+        arrowcloud_get,
+    );
+}
+
+fn apply_loaded_profile_data_values<S>(
+    profile: &mut Profile,
+    default_profile: &Profile,
+    play_style: PlayStyle,
+    today: &str,
+    profile_ini_loaded: bool,
     mut profile_section_has_any: impl FnMut(&str) -> bool,
-    mut profile_get: impl FnMut(&str, &str) -> Option<String>,
+    mut profile_get: impl FnMut(&str, &str) -> Option<S>,
     stats: ProfileStats,
     favorites: HashSet<String>,
     favorited_packs: HashSet<String>,
@@ -3288,9 +3372,12 @@ pub fn apply_loaded_profile_data(
     mut groovestats_get: impl FnMut(&str, &str) -> Option<String>,
     arrowcloud_ini_loaded: bool,
     mut arrowcloud_get: impl FnMut(&str, &str) -> Option<String>,
-) {
+) where
+    S: Deref<Target = str> + Into<String>,
+{
     if profile_ini_loaded {
         profile.display_name = profile_get("userprofile", "DisplayName")
+            .map(Into::into)
             .unwrap_or_else(|| default_profile.display_name.clone());
         profile.player_initials = profile_get("userprofile", "PlayerInitials")
             .map(|initials| sanitize_player_initials(&initials))
@@ -3310,7 +3397,7 @@ pub fn apply_loaded_profile_data(
             .unwrap_or(default_profile.max_heart_rate);
 
         let mut load_player_options = |section: &str, default: &PlayerOptionsData| {
-            load_player_options_section(
+            load_player_options_section_values(
                 profile_section_has_any(section),
                 |key| profile_get(section, key),
                 default,
@@ -3341,7 +3428,7 @@ pub fn apply_loaded_profile_data(
         let mut load_last_played = |section: &str, default: &LastPlayed| {
             load_last_played_section(
                 profile_section_has_any(section),
-                |key| profile_get(section, key),
+                |key| profile_get(section, key).map(Into::into),
                 default,
             )
         };
@@ -3356,7 +3443,7 @@ pub fn apply_loaded_profile_data(
 
         let mut load_last_played_course = |section: &str| {
             load_last_played_course_section(profile_section_has_any(section), |key| {
-                profile_get(section, key)
+                profile_get(section, key).map(Into::into)
             })
         };
         profile.last_played_course_singles = load_last_played_course("LastPlayedCourseSingles")
@@ -3379,12 +3466,12 @@ pub fn apply_loaded_profile_data(
             .and_then(|s| s.parse::<u8>().ok())
             .map_or(default_profile.ignore_step_count_calories, |v| v != 0);
 
-        let saved_day = profile_get("Stats", "CaloriesBurnedDate").unwrap_or_default();
+        let saved_day = profile_get("Stats", "CaloriesBurnedDate");
         let saved_cals = profile_get("Stats", "CaloriesBurnedToday")
             .and_then(|s| s.parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(default_profile.calories_burned_today);
-        if saved_day.trim() == today {
+        if saved_day.as_deref().unwrap_or_default().trim() == today {
             profile.calories_burned_day = today.to_string();
             profile.calories_burned_today = saved_cals;
         } else {
@@ -3629,7 +3716,7 @@ pub fn create_local_profile_dir(
     profile.weight_pounds = 0;
     profile.birth_year = 0;
     profile.ignore_step_count_calories = false;
-    profile.calories_burned_day = Local::now().date_naive().to_string();
+    profile.calories_burned_day = CivilDateTime::local_now().date().to_string();
     profile.calories_burned_today = 0.0;
 
     write_profile_ini_dir(&dir, &id, &profile)?;
@@ -3695,7 +3782,7 @@ pub fn create_local_profile_from_import_dir(
         weight_pounds: clamp_weight_pounds(data.weight_pounds.min(i32::MAX as u32) as i32),
         birth_year: data.birth_year.min(i32::MAX as u32) as i32,
         ignore_step_count_calories: data.ignore_step_count_calories,
-        calories_burned_day: Local::now().date_naive().to_string(),
+        calories_burned_day: CivilDateTime::local_now().date().to_string(),
         calories_burned_today: 0.0,
         player_options_singles: data.options_singles.clone(),
         player_options_doubles: data.options_doubles.clone(),
@@ -4210,10 +4297,9 @@ pub enum PlayMode {
 
 #[must_use]
 pub const fn play_style_from_machine_preference(
-    style: deadsync_config::theme::MachinePreferredPlayStyle,
-    game: deadsync_config::theme::GameFlag,
+    style: MachinePreferredPlayStyle,
+    game: GameFlag,
 ) -> PlayStyle {
-    use deadsync_config::theme::{GameFlag, MachinePreferredPlayStyle};
     match (game, style) {
         (GameFlag::Dance, MachinePreferredPlayStyle::Single) => PlayStyle::Single,
         (GameFlag::Dance, MachinePreferredPlayStyle::Versus) => PlayStyle::Versus,
@@ -4225,12 +4311,10 @@ pub const fn play_style_from_machine_preference(
 }
 
 #[must_use]
-pub const fn play_mode_from_machine_preference(
-    mode: deadsync_config::theme::MachinePreferredPlayMode,
-) -> PlayMode {
+pub const fn play_mode_from_machine_preference(mode: MachinePreferredPlayMode) -> PlayMode {
     match mode {
-        deadsync_config::theme::MachinePreferredPlayMode::Regular => PlayMode::Regular,
-        deadsync_config::theme::MachinePreferredPlayMode::Marathon => PlayMode::Marathon,
+        MachinePreferredPlayMode::Regular => PlayMode::Regular,
+        MachinePreferredPlayMode::Marathon => PlayMode::Marathon,
     }
 }
 
@@ -4323,6 +4407,25 @@ pub const fn player_side_is_joined(joined_mask: u8, side: PlayerSide) -> bool {
     joined_mask & player_side_joined_mask(side) != 0
 }
 
+/// Return the Versus style when an unjoined side can join a one-player session.
+#[must_use]
+pub const fn late_join_play_style(
+    style: PlayStyle,
+    joined_mask: u8,
+    side: PlayerSide,
+) -> Option<PlayStyle> {
+    let p1_joined = player_side_is_joined(joined_mask, PlayerSide::P1);
+    let p2_joined = player_side_is_joined(joined_mask, PlayerSide::P2);
+    if style.is_double() || p1_joined == p2_joined || player_side_is_joined(joined_mask, side) {
+        return None;
+    }
+    Some(if style.is_pump() {
+        PlayStyle::PumpVersus
+    } else {
+        PlayStyle::Versus
+    })
+}
+
 #[inline(always)]
 #[must_use]
 pub const fn runtime_player_is_p2(play_style: PlayStyle, side: PlayerSide) -> bool {
@@ -4389,6 +4492,7 @@ pub enum TimingTickMode {
     Off,
     Assist,
     Hit,
+    Beat,
 }
 
 #[derive(Debug)]
@@ -5204,9 +5308,9 @@ impl core::fmt::Display for ErrorBarStyle {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of live timing statistics shown during gameplay.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct LiveTimingStatsMask: u8 {
         const MEAN     = 1 << 0;
         const MEAN_ABS = 1 << 1;
@@ -5214,9 +5318,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask for the Error Bar SelectMultiple row.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct ErrorBarMask: u8 {
         const COLORFUL   = 1 << 0;
         const MONOCHROME = 1 << 1;
@@ -5263,9 +5367,9 @@ pub const fn error_bar_text_from_mask(mask: ErrorBarMask) -> bool {
     mask.contains(ErrorBarMask::TEXT)
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled appearance transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct AppearanceEffectsMask: u8 {
         const HIDDEN         = 1 << 0;
         const SUDDEN         = 1 << 1;
@@ -5276,9 +5380,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled acceleration transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct AccelEffectsMask: u8 {
         const BOOST     = 1 << 0;
         const BRAKE     = 1 << 1;
@@ -5288,9 +5392,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled hold transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct HoldsMask: u8 {
         const PLANTED        = 1 << 0;
         const FLOORED        = 1 << 1;
@@ -5300,9 +5404,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled visual transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct VisualEffectsMask: u16 {
         const DRUNK     = 1 << 0;
         const DIZZY     = 1 << 1;
@@ -5317,13 +5421,13 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled chart insert transforms.
     ///
     /// Bit layout matches the runtime insert-mask constants, except bit 7
     /// (Mines) is runtime/attack-only and is deliberately not represented
     /// here.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct InsertMask: u8 {
         const WIDE   = 1 << 0;
         const BIG    = 1 << 1;
@@ -5335,9 +5439,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled chart removal transforms.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct RemoveMask: u8 {
         const LITTLE   = 1 << 0;
         const NO_MINES = 1 << 1;
@@ -5350,9 +5454,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of tap explosion windows enabled for gameplay.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct TapExplosionMask: u8 {
         const FANTASTIC = 1 << 0;
         const EXCELLENT = 1 << 1;
@@ -5365,9 +5469,9 @@ bitflags! {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of judgments that trigger gameplay column flashes.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct ColumnFlashMask: u8 {
         const BLUE_FANTASTIC  = 1 << 0;
         const WHITE_FANTASTIC = 1 << 1;
@@ -5680,9 +5784,9 @@ impl core::fmt::Display for TimingWindowsOption {
     }
 }
 
-bitflags! {
+bit_mask! {
     /// Persisted bitmask of enabled Step Statistics gameplay widgets.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
     pub struct StepStatisticsMask: u16 {
         const DENSITY_GRAPH    = 1 << 0;
         const SONG_BANNER      = 1 << 1;
@@ -5715,6 +5819,22 @@ impl StepStatisticsMask {
     #[must_use]
     pub fn pack_info_enabled(self) -> bool {
         self.intersects(Self::PACK_BANNER | Self::SONG_INFO)
+    }
+
+    /// Seven UI/display choices share one slot for the two legacy pack-info
+    /// bits. Low widgets keep their positions; the two high widgets shift down.
+    #[inline(always)]
+    #[must_use]
+    pub const fn packed_widget_bits(self) -> u16 {
+        let bits = self.bits();
+        (bits & 0x0f) | (((bits & 0x30 != 0) as u16) << 4) | ((bits & 0xc0) >> 1)
+    }
+
+    /// Decode the seven choices, canonicalizing pack info to PACK_BANNER.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_packed_widget_bits(bits: u32) -> Self {
+        Self::from_bits_retain(((bits & 0x1f) | ((bits & 0x60) << 1)) as u16)
     }
 }
 
@@ -5780,46 +5900,25 @@ impl FromStr for StepStatisticsMask {
 
 impl core::fmt::Display for StepStatisticsMask {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        const BEFORE_PACK: [(StepStatisticsMask, &str); 4] = [
-            (StepStatisticsMask::DENSITY_GRAPH, "Density Graph"),
-            (StepStatisticsMask::SONG_BANNER, "Song Banner"),
-            (StepStatisticsMask::JUDGMENT_COUNTER, "Judgements"),
-            (StepStatisticsMask::SONG_DURATION, "Song Duration"),
-        ];
-        const AFTER_PACK: [(StepStatisticsMask, &str); 2] = [
-            (StepStatisticsMask::STEP_COUNTS, "Step Counts"),
-            (StepStatisticsMask::PEAK_NPS, "Peak NPS"),
+        const LABELS: [&str; 7] = [
+            "Density Graph",
+            "Song Banner",
+            "Judgements",
+            "Song Duration",
+            "Pack Info",
+            "Step Counts",
+            "Peak NPS",
         ];
         if self.is_empty() {
-            return write!(f, "None");
+            return f.write_str("None");
         }
-        let mut first = true;
-        for (bit, label) in BEFORE_PACK {
-            if !self.contains(bit) {
-                continue;
+        let mut bits = self.packed_widget_bits();
+        while bits != 0 {
+            f.write_str(LABELS[bits.trailing_zeros() as usize])?;
+            bits &= bits - 1;
+            if bits != 0 {
+                f.write_str(", ")?;
             }
-            if !first {
-                write!(f, ", ")?;
-            }
-            write!(f, "{label}")?;
-            first = false;
-        }
-        if self.pack_info_enabled() {
-            if !first {
-                write!(f, ", ")?;
-            }
-            write!(f, "Pack Info")?;
-            first = false;
-        }
-        for (bit, label) in AFTER_PACK {
-            if !self.contains(bit) {
-                continue;
-            }
-            if !first {
-                write!(f, ", ")?;
-            }
-            write!(f, "{label}")?;
-            first = false;
         }
         Ok(())
     }
@@ -7049,17 +7148,21 @@ pub struct LocalProfileSummary {
 
 const PROFILE_STATS_VERSION_V1: u16 = 1;
 
-#[derive(Debug, Clone, Copy, Encode, Decode)]
-struct LegacyProfileStatsV1 {
-    version: u16,
-    current_combo: u32,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Copy)]
+    struct LegacyProfileStatsV1 {
+        version: u16,
+        current_combo: u32,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode)]
-struct ProfileStatsV1 {
-    version: u16,
-    current_combo: u32,
-    known_pack_names: Vec<String>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone)]
+    struct ProfileStatsV1 {
+        version: u16,
+        current_combo: u32,
+        known_pack_names: Vec<String>,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -7827,21 +7930,21 @@ pub fn machine_player_defaults_from_ini(
     base_common: &PlayerOptionsData,
 ) -> MachinePlayerDefaults {
     let ini = ProfileIni::parse(content);
-    let common = load_player_options_section(
+    let common = load_player_options_section_values(
         ini.section_has_any(COMMON_PLAYER_OPTIONS_SECTION),
-        |key| ini.get(COMMON_PLAYER_OPTIONS_SECTION, key),
+        |key| ini.get_borrowed(COMMON_PLAYER_OPTIONS_SECTION, key),
         base_common,
     )
     .unwrap_or_else(|| base_common.clone());
-    let guest = load_player_options_section(
+    let guest = load_player_options_section_values(
         ini.section_has_any(GUEST_PLAYER_OPTIONS_SECTION),
-        |key| ini.get(GUEST_PLAYER_OPTIONS_SECTION, key),
+        |key| ini.get_borrowed(GUEST_PLAYER_OPTIONS_SECTION, key),
         &common,
     )
     .unwrap_or_else(|| common.clone());
-    let new_profile = load_player_options_section(
+    let new_profile = load_player_options_section_values(
         ini.section_has_any(NEW_PROFILE_PLAYER_OPTIONS_SECTION),
-        |key| ini.get(NEW_PROFILE_PLAYER_OPTIONS_SECTION, key),
+        |key| ini.get_borrowed(NEW_PROFILE_PLAYER_OPTIONS_SECTION, key),
         &common,
     )
     .unwrap_or_else(|| common.clone());
@@ -7938,18 +8041,27 @@ pub fn upsert_ini_section_value(
 }
 
 #[inline(always)]
-fn load_u8_bool<F>(get: &mut F, key: &str, default: bool) -> bool
+fn load_u8_bool<F, S>(get: &mut F, key: &str, default: bool) -> bool
 where
-    F: FnMut(&str) -> Option<String>,
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str>,
 {
     get(key)
         .and_then(|s| s.parse::<u8>().ok())
         .map_or(default, |v| v != 0)
 }
 
-pub fn load_visual_player_options<F>(options: &mut PlayerOptionsData, mut get: F)
+pub fn load_visual_player_options<F>(options: &mut PlayerOptionsData, get: F)
 where
     F: FnMut(&str) -> Option<String>,
+{
+    load_visual_player_options_values(options, get);
+}
+
+fn load_visual_player_options_values<F, S>(options: &mut PlayerOptionsData, mut get: F)
+where
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str>,
 {
     options.background_filter = get("BackgroundFilter")
         .and_then(|s| BackgroundFilter::from_str(&s).ok())
@@ -8052,9 +8164,17 @@ where
         .unwrap_or(options.global_offset_shift_ms);
 }
 
-pub fn load_timing_feedback_options<F>(options: &mut PlayerOptionsData, mut get: F)
+pub fn load_timing_feedback_options<F>(options: &mut PlayerOptionsData, get: F)
 where
     F: FnMut(&str) -> Option<String>,
+{
+    load_timing_feedback_options_values(options, get);
+}
+
+fn load_timing_feedback_options_values<F, S>(options: &mut PlayerOptionsData, mut get: F)
+where
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str>,
 {
     options.show_fa_plus_window =
         load_u8_bool(&mut get, "ShowFaPlusWindow", options.show_fa_plus_window);
@@ -8171,9 +8291,17 @@ where
     }
 }
 
-pub fn load_error_bar_options<F>(options: &mut PlayerOptionsData, mut get: F)
+pub fn load_error_bar_options<F>(options: &mut PlayerOptionsData, get: F)
 where
     F: FnMut(&str) -> Option<String>,
+{
+    load_error_bar_options_values(options, get);
+}
+
+fn load_error_bar_options_values<F, S>(options: &mut PlayerOptionsData, mut get: F)
+where
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str>,
 {
     options.error_bar = get("ErrorBar")
         .and_then(|s| ErrorBarStyle::from_str(&s).ok())
@@ -8295,20 +8423,34 @@ where
 
 pub fn load_player_options_section<F>(
     has_any: bool,
-    mut get: F,
+    get: F,
     default: &PlayerOptionsData,
 ) -> Option<PlayerOptionsData>
 where
     F: FnMut(&str) -> Option<String>,
+{
+    load_player_options_section_values(has_any, get, default)
+}
+
+// Parsed INI values already borrow the file text. Keep scalar lookups borrowed;
+// Into<String> still moves retained strings supplied by the public owned API.
+fn load_player_options_section_values<F, S>(
+    has_any: bool,
+    mut get: F,
+    default: &PlayerOptionsData,
+) -> Option<PlayerOptionsData>
+where
+    F: FnMut(&str) -> Option<S>,
+    S: Deref<Target = str> + Into<String>,
 {
     if !has_any {
         return None;
     }
 
     let mut options = default.clone();
-    load_visual_player_options(&mut options, &mut get);
-    load_timing_feedback_options(&mut options, &mut get);
-    load_error_bar_options(&mut options, &mut get);
+    load_visual_player_options_values(&mut options, &mut get);
+    load_timing_feedback_options_values(&mut options, &mut get);
+    load_error_bar_options_values(&mut options, &mut get);
     if let Some(step_statistics) =
         get("StepStatistics").and_then(|s| StepStatisticsMask::from_str(&s).ok())
     {
@@ -8452,10 +8594,10 @@ where
         options.smx_pad_input_display,
     );
     if let Some(pack) = get("SmxBgPack") {
-        options.smx_bg_pack = (!pack.is_empty()).then_some(pack);
+        options.smx_bg_pack = (!pack.is_empty()).then_some(pack.into());
     }
     if let Some(pack) = get("SmxJudgePack") {
-        options.smx_judge_pack = (!pack.is_empty()).then_some(pack);
+        options.smx_judge_pack = (!pack.is_empty()).then_some(pack.into());
     }
     options.mini_indicator = get("MiniIndicator")
         .and_then(|s| MiniIndicator::from_str(&s).ok())
@@ -9825,6 +9967,16 @@ impl Profile {
         true
     }
 
+    pub fn set_preferred_difficulty(&mut self, style: PlayStyle, index: usize) -> bool {
+        let path = self.last_played(style).song_music_path.clone();
+        self.set_last_played(
+            style,
+            path,
+            None,
+            index.min(deadsync_chart::STANDARD_DIFFICULTY_COUNT.saturating_sub(1)),
+        )
+    }
+
     pub fn set_last_played_course(
         &mut self,
         style: PlayStyle,
@@ -10559,7 +10711,7 @@ impl Profile {
     #[inline(always)]
     #[must_use]
     pub fn age_years(&self) -> i32 {
-        self.age_years_for(Local::now().year())
+        self.age_years_for(CivilDateTime::local_now().year())
     }
 
     #[inline(always)]
@@ -11040,8 +11192,6 @@ mod tests {
 
     #[test]
     fn machine_style_preference_uses_the_active_game() {
-        use deadsync_config::theme::{GameFlag, MachinePreferredPlayStyle};
-
         assert_eq!(
             play_style_from_machine_preference(MachinePreferredPlayStyle::Single, GameFlag::Dance),
             PlayStyle::Single
@@ -11507,6 +11657,18 @@ mod tests {
                 .as_deref(),
             Some("Songs/Pack/Song.ogg")
         );
+    }
+
+    #[test]
+    fn explicit_difficulty_keeps_song_and_releases_previous_chart_choice() {
+        let mut profile = Profile::default();
+        profile.set_last_played(PlayStyle::Single, Some("Songs/Pack/Song.ogg".into()), Some("old-hard-chart".into()), 3);
+        assert!(profile.set_preferred_difficulty(PlayStyle::Single, 1));
+        let last = profile.last_played(PlayStyle::Single);
+        assert_eq!(last.song_music_path.as_deref(), Some("Songs/Pack/Song.ogg"));
+        assert_eq!(last.chart_hash, None);
+        assert_eq!(last.difficulty_index, 1);
+        assert!(!profile.set_preferred_difficulty(PlayStyle::Single, 1));
     }
 
     #[test]
@@ -12174,6 +12336,34 @@ mod tests {
         assert_eq!(
             play_style_for_joined(PlayStyle::Versus, false, true),
             PlayStyle::Single
+        );
+    }
+
+    #[test]
+    fn late_join_selects_versus_for_the_current_game() {
+        assert_eq!(
+            late_join_play_style(PlayStyle::Single, SESSION_JOINED_MASK_P1, PlayerSide::P2),
+            Some(PlayStyle::Versus)
+        );
+        assert_eq!(
+            late_join_play_style(
+                PlayStyle::PumpSingle,
+                SESSION_JOINED_MASK_P2,
+                PlayerSide::P1
+            ),
+            Some(PlayStyle::PumpVersus)
+        );
+        assert_eq!(
+            late_join_play_style(
+                PlayStyle::PumpDouble,
+                SESSION_JOINED_MASK_P2,
+                PlayerSide::P1
+            ),
+            None
+        );
+        assert_eq!(
+            late_join_play_style(PlayStyle::Single, SESSION_JOINED_MASK_P1, PlayerSide::P1),
+            None
         );
     }
 
@@ -15428,6 +15618,44 @@ ApiKey = gs-key
             Ok(StepStatisticsMask::STEP_COUNTS)
         );
         assert!(StepStatisticsMask::from_str("lanes").is_err());
+    }
+
+    #[test]
+    fn packed_step_statistics_preserves_every_persisted_mask() {
+        const CHOICES: [(u16, &str); 7] = [
+            (1 << 0, "Density Graph"),
+            (1 << 1, "Song Banner"),
+            (1 << 2, "Judgements"),
+            (1 << 3, "Song Duration"),
+            ((1 << 4) | (1 << 5), "Pack Info"),
+            (1 << 6, "Step Counts"),
+            (1 << 7, "Peak NPS"),
+        ];
+        for raw in 0..=u16::MAX {
+            let mask = StepStatisticsMask::from_bits_retain(raw);
+            let mut expected = 0;
+            let mut labels = Vec::new();
+            for (index, (bits, label)) in CHOICES.iter().enumerate() {
+                if raw & bits != 0 {
+                    expected |= 1 << index;
+                    labels.push(*label);
+                }
+            }
+            assert_eq!(mask.packed_widget_bits(), expected);
+            let display = if raw == 0 { "None".to_owned() } else { labels.join(", ") };
+            assert_eq!(mask.to_string(), display);
+
+            let mut decoded = 0;
+            for (index, (bits, _)) in CHOICES.iter().enumerate() {
+                if expected & (1 << index) != 0 {
+                    // The first named bit in each collapsed choice is its
+                    // canonical persisted representation.
+                    decoded |= bits & bits.wrapping_neg();
+                }
+            }
+            assert_eq!(StepStatisticsMask::from_packed_widget_bits(u32::from(expected)).bits(), decoded);
+            assert_eq!(StepStatisticsMask::from_packed_widget_bits(u32::from(expected) | 0xff00_0000).bits(), decoded);
+        }
     }
 
     #[test]

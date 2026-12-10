@@ -1,6 +1,10 @@
 #[path = "support/paths.rs"]
 mod paths;
 
+#[path = "support/native_json_reference.rs"]
+mod native_json_reference;
+
+use deadsync_assets::song_lua::MEDIA_PROBES;
 use deadlib_present::anim::EffectMode;
 use deadsync_assets::song_lua::{
     CompiledSongLua, SongLuaCompileContext, SongLuaDifficulty, SongLuaEaseTarget,
@@ -718,6 +722,7 @@ fn copy_baked_layer<T: Clone>(source: &deadsync_song_lua::CompiledSongLua<T>) ->
     copy.screen_overlay_index = source.screen_overlay_index;
     copy.overlay_eases = source.overlay_eases.clone();
     copy.overlay_update_unit = source.overlay_update_unit;
+    copy.overlay_capture_calibration_seconds = source.overlay_capture_calibration_seconds;
     copy.overlay_updates = source.overlay_updates.clone();
     copy.overlay_writes = source.overlay_writes.clone();
     copy.boolean_writes = source.boolean_writes.clone();
@@ -769,6 +774,7 @@ fn compile_trace_song_at(
         simfile.parent().unwrap_or_else(|| Path::new(".")),
         song.title.clone(),
     );
+    context.media_probes = deadsync_shell::gameplay_entry::SONG_LUA_MEDIA_PROBES;
     context.song_steps = song.charts.iter().map(deadsync_song_lua::SongLuaStep::from).collect();
     let selected_step = song.charts.iter().position(|chart| chart.chart_type == trace.steps_type
         && chart.difficulty.eq_ignore_ascii_case(trace.difficulty.trim_start_matches("Difficulty_"))
@@ -1743,6 +1749,7 @@ fn position_spline_curves_match_native_cpp() {
             .map(|point| std::array::from_fn(|axis| point[axis].as_f64().expect("axis") as f32))
             .collect();
         let data = deadsync_gameplay::SongLuaSplineData {
+            absolute: true,
             coefficients: deadsync_gameplay::solve_song_lua_spline(&points).into(),
             constant: points.iter().all(|point| *point == points[0]),
             looping: false,
@@ -1786,8 +1793,9 @@ fn looping_position_spline_curves_match_native_cpp() {
         let points: Vec<[f32; 3]> = case["points"].as_array().expect("points").iter()
             .map(|point| std::array::from_fn(|axis| point[axis].as_f64().unwrap() as f32)).collect();
         let data = deadsync_gameplay::SongLuaSplineData {
+            absolute: true,
             coefficients: deadsync_gameplay::SongLuaSplineSolver::default()
-                .solve_with_loop(&points, true).into(),
+                .solve_with_loop(&points, true).to_vec().into(),
             constant: points.iter().all(|point| *point == points[0]),
             looping: true,
             beats_per_t: case["beats_per_t"].as_f64().unwrap() as f32,
@@ -1843,7 +1851,7 @@ fn position_spline_tracks_keep_native_clock_and_modifier_state() {
     for (second, first_y) in [(1.5, -135.0), (2.5, -115.0)] {
         let frame = track.at_second(second).expect("active frame");
         assert_eq!(
-            frame.position.as_ref().expect("Position").coefficients[0][1][0],
+            frame.position.as_ref().expect("Position").coefficients.view().get(0).unwrap()[1][0],
             first_y
         );
         assert_eq!(frame.position.as_ref().expect("Position").beats_per_t, 0.5);
@@ -3079,8 +3087,9 @@ fn compare_timeline(trace: &NativeTrace, compiled: &CompiledSongLua, parity: &mu
         parity.check(actual.len() == native.len(), || format!(
             "{operation} call count: native {}, DeadSync {}", native.len(), actual.len()));
         for (actual, (_, beat, second, args, _)) in actual.iter().zip(native) {
-            parity.check(actual.args == *args, || format!(
-                "{operation} arguments: native {args:?}, DeadSync {:?}", actual.args));
+            let actual_args = native_json_reference::reference_args(&actual.args);
+            parity.check(actual_args == *args, || format!(
+                "{operation} arguments: native {args:?}, DeadSync {actual_args:?}"));
             if let Some(beat) = beat {
                 parity.check((actual.beat - beat).abs() <= EPSILON, || format!("{operation} beat differs"));
             }
@@ -4386,7 +4395,7 @@ fn compare_column_splines(
             {
                 if let Some(frame) = track.at_second(music_seconds) {
                     if let Some(position) = &frame.position {
-                        actual = position.coefficients[0][1][0];
+                        actual = position.coefficients.view().get(0).unwrap()[1][0];
                     }
                 }
             }
@@ -4552,7 +4561,14 @@ fn compiled_overlay_states_at(
     beat: f32,
     seconds: f32,
 ) -> Vec<SongLuaOverlayState> {
-    let local = compiled_local_states_at(compiled, context, beat, seconds);
+    let mut local = compiled_local_states_at(compiled, context, beat, seconds);
+    // These older projected tracks describe the nominal pose and separately
+    // audit active vibration magnitudes. Suppress random translation before
+    // hierarchy composition; full executable draw checks supply recorded raw
+    // random inputs through their independent live-state path instead.
+    for state in &mut local {
+        if state.vibrate { state.vibrate_input = Some([0.0; 3]); }
+    }
     // Production composition consumes raw music time, independently of the
     // elapsed timestamp used to select replay commands and native samples.
     let clock = [overlay_update_time(context, SongLuaTimeUnit::Second, beat, seconds), beat];
@@ -4573,12 +4589,13 @@ fn compiled_overlay_states_at(
         &message_seconds,
         &foreground.message_commands,
     );
-    let layer = deadsync_song_lua::playback::replay_song_lua_message_state(
+    let mut layer = deadsync_song_lua::playback::replay_song_lua_message_state(
         seconds,
         foreground.initial_state,
         &foreground.message_commands,
         Some(&events),
     );
+    if layer.vibrate { layer.vibrate_input = Some([0.0; 3]); }
     if layer != SongLuaOverlayState::default() {
         for state in &mut states {
             *state = deadsync_song_lua::playback::song_lua_overlay_compose_state::<
@@ -5581,7 +5598,7 @@ fn assert_screen_parent_draws(name: &str, check_depth: bool) {
     let layer = &compiled[0];
     let screen_index = layer.screen_overlay_index.expect("captured top screen");
     let map = projected_drawable_map(&trace, &compiled);
-    let mut composer = WholeSongComposer::new(&layer.overlays);
+    let mut composer = WholeSongComposer::new(&layer.overlays, MEDIA_PROBES.movie_dimensions);
     let mut checks = 0;
     for track in &trace.projected_vertex_tracks {
         let &(layer_index, index) = map.get(&track.actor).expect("native drawable");
@@ -6148,7 +6165,6 @@ fn compare_projected_geometry(
             // Projected native vertices describe the nominal pose. Random
             // vibration is checked separately by compare_projected_vibration_coverage.
             state.vibrate = false;
-            state.inherited_vibrate = [0.0; 3];
             state = deadsync_song_lua::playback::actor_conformance::transform_state(
                 state,
                 [music_seconds, beat],
@@ -6280,7 +6296,6 @@ fn compare_projected_geometry(
                 .map(|screen| {
                     let mut screen = *screen;
                     screen.vibrate = false;
-                    screen.inherited_vibrate = [0.0; 3];
                     deadsync_song_lua::playback::actor_conformance::screen_matrix(
                         screen, [music_seconds, beat],
                     )
@@ -6572,7 +6587,7 @@ fn compare_manual_meshes(
     let mut composers = compiled
         .iter()
         .map(|layer| {
-            let mut composer = WholeSongComposer::new(&layer.overlays);
+            let mut composer = WholeSongComposer::new(&layer.overlays, MEDIA_PROBES.movie_dimensions);
             composer.set_draw_frames(&layer.overlays, &layer.draw_frames);
             composer
         })
@@ -7163,7 +7178,7 @@ fn last_parent_write_waits_for_child_update() {
         (states[index].diffuse[3] - 0.99).abs() <= 0.0001,
         "last draw keeps the prior callback's color"
     );
-    let mut composer = WholeSongComposer::new(&compiled[primary].overlays);
+    let mut composer = WholeSongComposer::new(&compiled[primary].overlays, MEDIA_PROBES.movie_dimensions);
     let frame = composer.render_overlay(
         &compiled[primary].overlays,
         &states,
@@ -7211,7 +7226,7 @@ fn shadow_setters_bypass_child_tweens() {
         .iter()
         .position(|actor| actor.name.as_deref() == Some("Shadow"))
         .expect("shadow quad");
-    let mut composer = WholeSongComposer::new(&compiled[primary].overlays);
+    let mut composer = WholeSongComposer::new(&compiled[primary].overlays, MEDIA_PROBES.movie_dimensions);
     let sample = trace.projected_vertex_tracks[0]
         .samples
         .iter()
@@ -7304,7 +7319,7 @@ fn image_texture_aliases_match_native_draws() {
     };
     let first = index("First");
     let second = index("Second");
-    let mut composer = WholeSongComposer::new(&layer.overlays);
+    let mut composer = WholeSongComposer::new(&layer.overlays, MEDIA_PROBES.movie_dimensions);
     let screen = [context.screen_width, context.screen_height];
     let mut handles = Vec::new();
     // Exercise the actual gameplay builder, including a backward seek after the
@@ -8027,7 +8042,7 @@ fn wrapper_transform_matches_native_drawing() {
     )
     .unwrap();
     assert_eq!(native["oracle"], "itgmania_native_actor_conformance");
-    let mut composer = WholeSongComposer::new(&compiled[0].overlays);
+    let mut composer = WholeSongComposer::new(&compiled[0].overlays, MEDIA_PROBES.movie_dimensions);
     let screen = [context.screen_width, context.screen_height];
     let samples = native["samples"].as_array().unwrap();
     let mut checks = 0;
@@ -10363,7 +10378,7 @@ fn native_effect_draws(stem: &str) -> (usize, usize) {
         .unwrap()
     };
     assert_eq!(native["oracle"], "itgmania_native_actor_conformance");
-    let mut composer = WholeSongComposer::new(&compiled[primary].overlays);
+    let mut composer = WholeSongComposer::new(&compiled[primary].overlays, MEDIA_PROBES.movie_dimensions);
     let mut checked = 0;
     for sample in native["samples"].as_array().unwrap() {
         let second = sample["time"].as_f64().unwrap() as f32;
@@ -10523,7 +10538,7 @@ fn pulse_driver_native_draws() {
         .iter()
         .position(|actor| actor.name.as_deref() == Some("Body"))
         .unwrap();
-    let mut composer = WholeSongComposer::new(&layer.overlays);
+    let mut composer = WholeSongComposer::new(&layer.overlays, MEDIA_PROBES.movie_dimensions);
     let mut checked = 0;
     for sample in &trace.projected_vertex_tracks[0].samples {
         let beat = value_f32(sample.get(0)).unwrap();
@@ -10606,7 +10621,7 @@ fn effect_switch_native_draws() {
     )
     .unwrap();
     let layer = &compiled[primary];
-    let mut composer = WholeSongComposer::new(&layer.overlays);
+    let mut composer = WholeSongComposer::new(&layer.overlays, MEDIA_PROBES.movie_dimensions);
     let (mut selectors, mut corners, mut colors) = (0, 0, 0);
     for sample in native["samples"].as_array().unwrap() {
         let seconds = sample["time"].as_f64().unwrap() as f32;
@@ -10642,12 +10657,13 @@ fn effect_switch_native_draws() {
                 actor["name"]
             );
             selectors += 3;
-            if actor["draws"].as_array().unwrap().is_empty()
-                || states[index].vibrate
-                || states[index]
-                    .inherited_vibrate
-                    .iter()
-                    .any(|value| *value != 0.0)
+            let vibrating = std::iter::successors(Some(index), |&index| layer.overlays[index].parent_index)
+                .any(|index| {
+                    let mut state = compiled_command_state_at(&context, layer, index, beat, seconds);
+                    apply_runtime_updates(&context, layer, index, beat, seconds, &mut state);
+                    state.vibrate
+                });
+            if actor["draws"].as_array().unwrap().is_empty() || vibrating
             {
                 continue;
             }
@@ -10721,7 +10737,7 @@ fn native_color_draws(fixture: &str, end_seconds: f32) -> usize {
     .unwrap();
     assert_eq!(native["oracle"], "itgmania_native_actor_conformance");
     let layer = &compiled[0];
-    let mut composer = WholeSongComposer::new(&layer.overlays);
+    let mut composer = WholeSongComposer::new(&layer.overlays, MEDIA_PROBES.movie_dimensions);
     let (mut colors, mut failures) = (0, Vec::new());
     for sample in native["samples"].as_array().unwrap() {
         let seconds = sample["time"].as_f64().unwrap() as f32;
@@ -10813,7 +10829,7 @@ fn native_actor_draws(name: &str, duration: f32) -> (usize, usize) {
     )
     .expect("native actor JSON");
     let layer = &compiled[0];
-    let mut composer = WholeSongComposer::new(&layer.overlays);
+    let mut composer = WholeSongComposer::new(&layer.overlays, MEDIA_PROBES.movie_dimensions);
     let (mut channels, mut draws, mut failures) = (0, 0, Vec::new());
     for sample in native["samples"].as_array().expect("native samples") {
         let seconds = sample["time"].as_f64().expect("sample time") as f32;
@@ -11362,7 +11378,7 @@ fn bad_apple_whole_song_matches_native() {
     // Gameplay's worker warmup supplies decoded movie dimensions. Compilation
     // alone does not register video pixels; exercise that production path here.
     warm_lua_movie(texture_key, (320, 240));
-    let mut composer = WholeSongComposer::new(&compiled[layer].overlays);
+    let mut composer = WholeSongComposer::new(&compiled[layer].overlays, MEDIA_PROBES.movie_dimensions);
     let screen = [context.screen_width, context.screen_height];
     for sample in &track.samples {
         let sample = sample.as_array().expect("movie sample");
@@ -11456,7 +11472,7 @@ fn goodbye_whole_song_matches_native() {
     let map = projected_drawable_map(&trace, &compiled);
     let screen = [context.screen_width, context.screen_height];
 
-    let mut composer = WholeSongComposer::new(&compiled[primary].overlays);
+    let mut composer = WholeSongComposer::new(&compiled[primary].overlays, MEDIA_PROBES.movie_dimensions);
     let mut drawn_faces = 0;
     for track in trace.projected_vertex_tracks.iter().filter(|track| {
         map.get(&track.actor).is_some_and(|&(layer, index)| {
@@ -11852,7 +11868,7 @@ fn compare_image_draws(
     let map = projected_drawable_map(trace, compiled);
     let mut composers = compiled
         .iter()
-        .map(|layer| WholeSongComposer::new(&layer.overlays))
+        .map(|layer| WholeSongComposer::new(&layer.overlays, MEDIA_PROBES.movie_dimensions))
         .collect::<Vec<_>>();
     let screen = [context.screen_width, context.screen_height];
     let mut checks = 0;
@@ -11876,7 +11892,6 @@ fn compare_image_draws(
             // Its active magnitudes are audited separately; compose the same
             // nominal pose through the production image builder here.
             states[index].vibrate = false;
-            states[index].inherited_vibrate = [0.0; 3];
             let frame = composers[layer].render_overlay(
                 &compiled[layer].overlays,
                 &states,
@@ -12366,7 +12381,7 @@ fn karachi_whole_native() {
         draws, 7600,
         "retain every visible PNG and render-target sample"
     );
-    let mut composer = WholeSongComposer::new(&compiled[primary].overlays);
+    let mut composer = WholeSongComposer::new(&compiled[primary].overlays, MEDIA_PROBES.movie_dimensions);
     let mut capture_handle = None;
     for track in &captures {
         let &(_, index) = map.get(&track.actor).unwrap();

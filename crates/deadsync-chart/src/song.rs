@@ -1,15 +1,9 @@
 use crate::chart::{ChartData, ChartDisplayBpm};
+pub use deadsync_core::timing::SyncPref;
 use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncPref {
-    Default,
-    Null,
-    Itg,
-}
 
 pub const ITG_SYNC_OFFSET_SECONDS: f32 = -0.009;
 
@@ -306,7 +300,10 @@ pub struct SongData {
     pub total_length_seconds: i32,
     /// Float-precision song end time used by graph scaling and preview helpers.
     pub precise_last_second_seconds: f32,
-    /// Last eligible note second before the absolute hint and pack sync offset.
+    /// First eligible note second before the fallback, hint and catalog offsets.
+    /// Some(0.0) is a real note time; None means no chart contributes a bound.
+    pub precise_note_first_second_seconds: Option<f32>,
+    /// Last eligible note second before the absolute hint and catalog offsets.
     /// None means no chart contributes to the native whole-song note bound.
     pub precise_note_last_second_seconds: Option<f32>,
     /// Minimum song end in music seconds from SSC `#LASTSECONDHINT`; zero if absent.
@@ -484,7 +481,7 @@ impl SongData {
         let Some(second) = edits.next() else {
             return vec![first];
         };
-        let mut sorted = smallvec::SmallVec::<[&ChartData; 8]>::from_slice(&[first, second]);
+        let mut sorted = deadlib_collection::SmallVec::<[&ChartData; 8]>::from_slice(&[first, second]);
         sorted.extend(edits);
         sorted.sort_by(|left, right| edit_chart_cmp(left, right));
         sorted.into_vec()
@@ -571,7 +568,7 @@ impl SongData {
         }
         // Navigation needs one chart, not a fully sorted list. Keep ordinary
         // edit sets on the stack; unusually large sets may spill to the heap.
-        let mut edits: smallvec::SmallVec<[usize; 16]> = self
+        let mut edits: deadlib_collection::SmallVec<[usize; 16]> = self
             .charts
             .iter()
             .enumerate()
@@ -642,6 +639,39 @@ impl SongData {
                 .iter()
                 .filter(|chart| is_edit_chart(chart, chart_type))
                 .count()
+    }
+
+    /// Returns the last step index at this meter, in the same order used by
+    /// `chart_for_steps_index`.
+    #[must_use]
+    pub fn steps_index_for_meter(&self, chart_type: &str, meter: u32) -> Option<usize> {
+        let mut seen_standard = 0u8;
+        let mut last_standard = None;
+        let mut edits_through_meter = 0;
+        let mut has_edit_at_meter = false;
+        for chart in &self.charts {
+            if !chart.chart_type.eq_ignore_ascii_case(chart_type) {
+                continue;
+            }
+            if let Some(index) = standard_difficulty_index(&chart.difficulty) {
+                let bit = 1 << index;
+                // Standard slots take the first chart for each difficulty.
+                if seen_standard & bit == 0 && chart.meter == meter {
+                    last_standard = last_standard.max(Some(index));
+                }
+                seen_standard |= bit;
+            } else if chart.difficulty.eq_ignore_ascii_case("edit") && chart.meter <= meter {
+                edits_through_meter += 1;
+                has_edit_at_meter |= chart.meter == meter;
+            }
+        }
+        if has_edit_at_meter {
+            // Meter is the primary edit sort key. The last matching edit is
+            // preceded by all lower meters and every other edit at this meter.
+            Some(STANDARD_DIFFICULTY_COUNT + edits_through_meter - 1)
+        } else {
+            last_standard
+        }
     }
 
     #[inline]
@@ -901,6 +931,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: Vec::new(),
@@ -909,6 +940,7 @@ mod tests {
 
     fn chart_data() -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".to_string(),
             difficulty: "Challenge".to_string(),
             description: String::new(),
@@ -1064,6 +1096,27 @@ mod tests {
         chart.max_bpm = 620.0;
 
         assert_eq!(song.formatted_chart_display_bpm(Some(&chart)), "155");
+    }
+
+    #[test]
+    fn meter_lookup_matches_reverse_step_order() {
+        let mut song = song_with_charts(&[
+            "Challenge", "Edit", "HARD", "challenge", "Easy", "eDiT", "Edit", "Medium",
+            "Other", "Edit",
+        ]);
+        for (chart, meter) in song.charts.iter_mut().zip([10, 12, 9, 9, 9, 12, 8, 8, 13, 14]) {
+            chart.meter = meter;
+        }
+        song.charts[9].chart_type = "dance-double".into();
+        for chart_type in ["Dance-Single", "dance-double", "pump-single"] {
+            for meter in 0..=15 {
+                let expected = (0..song.steps_len(chart_type)).rev().find(|&index| {
+                    song.chart_for_steps_index(chart_type, index)
+                        .is_some_and(|chart| chart.meter == meter)
+                });
+                assert_eq!(song.steps_index_for_meter(chart_type, meter), expected);
+            }
+        }
     }
 
     #[test]

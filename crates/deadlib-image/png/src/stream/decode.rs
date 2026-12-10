@@ -1,12 +1,19 @@
-use super::{DecodeEvent, DecodeProgress, DecodeStatus, ImageInfo, ImageKind, rows::ImageRows};
+use super::{
+    DecodeEvent, DecodeProgress, DecodeStatus, ImageInfo, ImageKind,
+    read::row_image,
+    rows::{ImageRows, RowBuffers},
+};
 use crate::{
     AncillaryChunk, AnimationPolicy, ChunkPosition, ColorType, DecodeOptions, Error, FrameControl,
-    Metadata, Transparency,
-    checksum::Crc32,
-    codec::{Header, SIGNATURE, be16, be32},
+    Metadata, MetadataPolicy, Png, Transparency,
+    codec::{Header, SIGNATURE, be16, be32, chunk_type_valid},
     metadata::Validator,
     reserve,
 };
+use deadlib_compress::checksum::Crc32;
+
+const SMALL_IDAT_BYTES: usize = 512;
+const IDAT_BATCH_BYTES: usize = 4096;
 
 #[derive(Clone, Copy)]
 enum State {
@@ -75,6 +82,7 @@ pub struct StreamDecoder {
     palette: Vec<[u8; 3]>,
     transparency: Option<Transparency>,
     validator: Validator,
+    full_events: bool,
     ancillary: Option<AncillaryChunk>,
     metadata: Option<Metadata>,
     seen_data: bool,
@@ -88,6 +96,7 @@ pub struct StreamDecoder {
     pre_control: Option<FrameControl>,
     frames_ended: u32,
     rows: Option<ImageRows>,
+    buffers: RowBuffers,
     image_kind: Option<ImageKind>,
     sample_bytes: usize,
     peak_image_buffers: usize,
@@ -111,8 +120,38 @@ fn fill(
     Ok(*have == dst.len())
 }
 
+#[inline]
+fn field<'a, const N: usize>(
+    input: &'a [u8],
+    pos: &mut usize,
+    scratch: &'a mut [u8; N],
+    have: &mut usize,
+    budget: &mut usize,
+) -> Result<Option<&'a [u8; N]>, Error> {
+    if *have == 0
+        && *budget >= N
+        && let Some(bytes) = input[*pos..].first_chunk::<N>()
+    {
+        *pos += N;
+        *budget -= N;
+        *have = N;
+        return Ok(Some(bytes));
+    }
+    if fill(input, pos, scratch, have, budget)? {
+        Ok(Some(scratch))
+    } else {
+        Ok(None)
+    }
+}
+
 impl StreamDecoder {
     pub fn new(options: DecodeOptions) -> Self {
+        Self::with_events(options, true)
+    }
+    pub(super) fn for_reader(options: DecodeOptions) -> Self {
+        Self::with_events(options, false)
+    }
+    fn with_events(options: DecodeOptions, full_events: bool) -> Self {
         Self {
             options,
             state: State::Signature,
@@ -132,7 +171,8 @@ impl StreamDecoder {
             header: None,
             palette: Vec::new(),
             transparency: None,
-            validator: Validator::new(options.limits.max_metadata_bytes),
+            validator: Validator::new(options.limits.max_metadata_bytes, options.metadata_policy),
+            full_events,
             ancillary: None,
             metadata: None,
             seen_data: false,
@@ -146,6 +186,7 @@ impl StreamDecoder {
             pre_control: None,
             frames_ended: 0,
             rows: None,
+            buffers: RowBuffers::default(),
             image_kind: None,
             sample_bytes: 0,
             peak_image_buffers: 0,
@@ -204,21 +245,40 @@ impl StreamDecoder {
             Event::ImageEnd(kind) => DecodeEvent::ImageEnd(kind),
         })
     }
+    pub(super) fn owned_ancillary(&mut self) -> Option<AncillaryChunk> {
+        let chunk = self.ancillary.as_ref()?;
+        if chunk.data.capacity() == chunk.data.len() {
+            self.ancillary.take()
+        } else {
+            Some(chunk.clone())
+        }
+    }
+    pub(super) fn take_palette_and_transparency(&mut self) -> (Vec<[u8; 3]>, Option<Transparency>) {
+        (core::mem::take(&mut self.palette), self.transparency.take())
+    }
     pub fn process(&mut self, input: &[u8]) -> Result<DecodeProgress, Error> {
+        self.process_into(input, None)
+    }
+    pub(super) fn process_into(
+        &mut self,
+        input: &[u8],
+        mut png: Option<&mut Png>,
+    ) -> Result<DecodeProgress, Error> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
-        self.event = None;
-        if let Some(chunk) = self.ancillary.take() {
-            self.data = chunk.data;
-            self.data.clear();
+        if matches!(self.event.take(), Some(Event::Metadata)) {
+            if let Some(chunk) = self.ancillary.take() {
+                self.data = chunk.data;
+                self.data.clear();
+            }
+            self.metadata = None;
         }
-        self.metadata = None;
         let initial = self.total_in();
         loop {
             self.animation_fault = None;
             let consumed = self.total_in() - initial;
-            match self.run(&input[consumed..]) {
+            match self.run(&input[consumed..], png.as_deref_mut()) {
                 Ok(mut progress) => {
                     progress.consumed += consumed;
                     return Ok(progress);
@@ -262,6 +322,7 @@ impl StreamDecoder {
             self.animation_error = Some(error);
         }
         self.animation = None;
+        self.buffers = RowBuffers::default();
         self.default_control = false;
         self.pre_control = None;
         if matches!(self.image_kind, Some(ImageKind::AnimationFrame(_))) {
@@ -300,23 +361,42 @@ impl StreamDecoder {
         if self.sample_bytes > self.options.limits.max_output_bytes {
             return Err(Error::LimitExceeded);
         }
+        let palette = self.palette.len();
+        // PLTE is complete before the first IDAT and shared by all frames.
+        let strict_palette = if h.color == ColorType::Indexed
+            && self.options.palette_policy == crate::PalettePolicy::Strict
+            && palette < 1usize << h.depth
+        {
+            Some(palette as u8)
+        } else {
+            None
+        };
         self.rows = Some(ImageRows::new(
             h,
             kind,
             self.options.limits.max_output_bytes,
+            core::mem::take(&mut self.buffers),
+            self.full_events,
+            strict_palette,
         )?);
         self.image_kind = Some(kind);
         self.update_memory();
         Ok(())
     }
     fn end_image(&mut self) -> Result<ImageKind, Error> {
-        let mut rows = self
+        let rows = self
             .rows
             .take()
             .ok_or(Error::Invalid("missing image data"))?;
-        let kind = rows.finish()?;
+        let (kind, buffers) = rows.finish()?;
         if kind != ImageKind::Default || self.default_control {
             self.frames_ended += 1;
+        }
+        if self
+            .animation
+            .is_some_and(|(frames, _)| self.frames_ended < frames)
+        {
+            self.buffers = buffers;
         }
         self.image_kind = None;
         Ok(kind)
@@ -343,13 +423,17 @@ impl StreamDecoder {
                 if self.seen_data
                     || !self.palette.is_empty()
                     || self.transparency.is_some()
-                    || self.validator.has(b"bKGD")
+                    || (self.options.metadata_policy == MetadataPolicy::Strict
+                        && self.validator.has(b"bKGD"))
                 {
                     return Err(Error::Invalid("PLTE ordering or duplication"));
                 }
                 if self.length == 0 || self.length > 768 || !self.length.is_multiple_of(3) {
                     return Err(Error::Invalid("PLTE contents"));
                 }
+                let entries = self.length / 3;
+                reserve(&mut self.palette, entries)?;
+                self.palette.resize(entries, [0; 3]);
             }
             b"tRNS" => {
                 if self.seen_data || self.transparency.is_some() || self.length > 256 {
@@ -407,12 +491,12 @@ impl StreamDecoder {
         }
         self.left = self.length;
         self.have = 0;
-        self.crc = Crc32::new();
-        self.crc.update(&self.kind);
+        self.crc = Crc32::with_type(self.kind);
         self.data.clear();
-        if !matches!(&self.kind, b"IHDR" | b"IDAT" | b"fdAT") && !self.discarded_animation_chunk() {
+        if !matches!(&self.kind, b"IHDR" | b"PLTE" | b"IDAT" | b"fdAT")
+            && !self.discarded_animation_chunk()
+        {
             reserve(&mut self.data, self.length)?;
-            self.data.resize(self.length, 0);
         }
         self.state = State::ChunkBody;
         Ok(())
@@ -443,7 +527,6 @@ impl StreamDecoder {
                 {
                     return Err(Error::Invalid("PLTE contents"));
                 }
-                self.palette.extend_from_slice(d.as_chunks::<3>().0);
                 Some(Event::Palette)
             }
             b"tRNS" => {
@@ -462,7 +545,6 @@ impl StreamDecoder {
                 });
                 Some(Event::Transparency)
             }
-            b"IDAT" | b"fdAT" => None,
             b"acTL" => {
                 let frames = be32(d);
                 let plays = be32(&d[4..]);
@@ -543,11 +625,16 @@ impl StreamDecoder {
                     data: core::mem::take(&mut self.data),
                     position,
                 };
-                let value = self.validator.check(
-                    &chunk,
-                    h.ok_or(Error::Invalid("missing IHDR"))?,
-                    self.palette.len(),
-                )?;
+                let h = h.ok_or(Error::Invalid("missing IHDR"))?;
+                let value = if self.full_events {
+                    self.validator.check::<true>(&chunk, h, self.palette.len())
+                } else {
+                    self.validator.check::<false>(&chunk, h, self.palette.len())
+                }?;
+                let Some(value) = value else {
+                    self.data = chunk.data;
+                    return Ok(None);
+                };
                 self.ancillary = Some(chunk);
                 self.metadata = Some(value);
                 Some(Event::Metadata)
@@ -555,7 +642,152 @@ impl StreamDecoder {
         };
         Ok(event)
     }
-    fn run(&mut self, input: &[u8]) -> Result<DecodeProgress, Error> {
+    #[inline]
+    fn read_chunk_header(&mut self, header: [u8; 8], continuing_idat: bool) -> Result<(), Error> {
+        self.length = be32(&header) as usize;
+        if self.length > 0x7fff_ffff {
+            return Err(Error::Invalid("chunk length exceeds 31 bits"));
+        }
+        if !continuing_idat {
+            self.kind = header[4..].try_into().unwrap();
+            if !chunk_type_valid(self.kind) {
+                return Err(Error::Invalid("chunk type"));
+            }
+        }
+        self.chunks = self.chunks.checked_add(1).ok_or(Error::LimitExceeded)?;
+        if self.chunks > self.options.limits.max_chunks {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(())
+    }
+
+    fn continue_idat(&mut self) {
+        self.left = self.length;
+        self.have = 0;
+        self.crc = const { Crc32::with_type(*b"IDAT") };
+        self.state = State::ChunkBody;
+    }
+
+    #[inline(never)]
+    fn collect_stored_idats(
+        &mut self,
+        input: &[u8],
+        png: &mut Png,
+        stored_remaining: usize,
+    ) -> Result<usize, Error> {
+        // Stop inside the stored block, before any new block header or Adler
+        // trailer can change the ordering of inflate and row validation.
+        let capacity = (stored_remaining - 1).min(IDAT_BATCH_BYTES);
+        let chunks_left = self.options.limits.max_chunks - self.chunks;
+        if chunks_left == 0 {
+            return Ok(0);
+        }
+        let input = &input[..input.len().min(self.input_left)];
+        let mut batch = [0; IDAT_BATCH_BYTES];
+        let mut written = 0;
+        let mut consumed = 0;
+        let mut next_body = 0;
+        let mut length = self.length;
+        let mut count = 0;
+        loop {
+            let end = next_body + length;
+            if written + length > capacity || input.len() - next_body < length + 4 {
+                break;
+            }
+            let body = &input[next_body..end];
+            let mut crc = const { Crc32::with_type(*b"IDAT") };
+            crc.update(body);
+            if crc.finish() != be32(&input[end..end + 4]) {
+                break;
+            }
+            batch[written..written + length].copy_from_slice(body);
+            written += length;
+            consumed = end + 4;
+            count += 1;
+            if count > chunks_left {
+                break;
+            }
+            let Some(header) = input[consumed..].first_chunk::<8>() else {
+                break;
+            };
+            length = be32(header) as usize;
+            if length > SMALL_IDAT_BYTES || &header[4..] != b"IDAT" {
+                break;
+            }
+            next_body = consumed + 8;
+        }
+        if count < 2 {
+            return Ok(0);
+        }
+
+        let mut staged = 0;
+        let event = self.feed_image(&batch[..written], &mut staged, Some(png), false)?;
+        debug_assert!(!event && staged == written);
+        self.chunks += count - 1; // The first IDAT header was already accepted.
+        self.input_left -= consumed;
+        self.left = 0;
+        self.state = State::ChunkHeader;
+        Ok(consumed)
+    }
+
+    #[inline(never)]
+    fn feed_image(
+        &mut self,
+        input: &[u8],
+        pos: &mut usize,
+        mut png: Option<&mut Png>,
+        frame_data: bool,
+    ) -> Result<bool, Error> {
+        let rows = self
+            .rows
+            .as_mut()
+            .ok_or(Error::Invalid("missing image decoder"))?;
+        if !frame_data
+            && let Some(png) = png.as_deref_mut()
+            && rows.collect_in_image(input, pos, &mut png.image)?
+        {
+            if rows.is_done() {
+                *pos = input.len();
+            }
+            return Ok(false);
+        }
+        while !rows.is_done() {
+            let result = rows.feed(&input[*pos..]);
+            let buffers_can_grow = rows.buffers_can_grow();
+            let (used, event) = result.map_err(|error| {
+                if frame_data {
+                    self.animation_fault = Some(AnimationFault::Body);
+                    // This limit is the frame's exact filtered size.
+                    if error == Error::LimitExceeded {
+                        return Error::Invalid("APNG frame data length");
+                    }
+                }
+                error
+            })?;
+            *pos += used;
+            if buffers_can_grow {
+                self.peak_image_buffers = self.peak_image_buffers.max(rows.memory_bytes());
+            }
+            if !event {
+                break;
+            }
+            if let Some(png) = png.as_deref_mut() {
+                let kind = self
+                    .image_kind
+                    .ok_or(Error::Invalid("missing image decoder"))?;
+                rows.copy_into(row_image(png, kind)?)?;
+                rows.advance()?;
+            } else {
+                return Ok(true);
+            }
+        }
+        if rows.is_done() {
+            *pos = input.len();
+        }
+        Ok(false)
+    }
+
+    fn run(&mut self, input: &[u8], mut png: Option<&mut Png>) -> Result<DecodeProgress, Error> {
         let mut pos = 0;
         if self.animation.is_some()
             && let Some(control) = self.pre_control.take()
@@ -575,49 +807,45 @@ impl StreamDecoder {
         loop {
             match self.state {
                 State::Signature => {
-                    if !fill(
+                    let Some(signature) = field(
                         input,
                         &mut pos,
-                        &mut self.fixed[..8],
+                        self.fixed.first_chunk_mut::<8>().unwrap(),
                         &mut self.have,
                         &mut self.input_left,
-                    )? {
+                    )?
+                    else {
                         break;
-                    }
-                    if &self.fixed[..8] != SIGNATURE {
+                    };
+                    if signature != SIGNATURE {
                         return Err(Error::Invalid("signature"));
                     }
                     self.have = 0;
                     self.state = State::ChunkHeader;
                 }
                 State::ChunkHeader => {
-                    if !fill(
+                    let Some(header) = field(
                         input,
                         &mut pos,
-                        &mut self.fixed[..8],
+                        self.fixed.first_chunk_mut::<8>().unwrap(),
                         &mut self.have,
                         &mut self.input_left,
-                    )? {
+                    )?
+                    else {
                         break;
-                    }
-                    self.length = be32(&self.fixed) as usize;
-                    if self.length > 0x7fff_ffff {
-                        return Err(Error::Invalid("chunk length exceeds 31 bits"));
-                    }
-                    self.kind = self.fixed[4..8].try_into().unwrap();
-                    if !self.kind.iter().all(u8::is_ascii_alphabetic) {
-                        return Err(Error::Invalid("chunk type"));
-                    }
-                    self.chunks = self.chunks.checked_add(1).ok_or(Error::LimitExceeded)?;
-                    if self.chunks > self.options.limits.max_chunks {
-                        return Err(Error::LimitExceeded);
-                    }
-                    self.state = State::ChunkStart;
-                    let close_default =
-                        self.seen_data && !self.idat_closed && &self.kind != b"IDAT";
+                    };
+                    let header = *header;
+                    self.read_chunk_header(header, false)?;
+                    let close_default = self.seen_data && !self.idat_closed;
                     if close_default {
+                        if &self.kind == b"IDAT" {
+                            // The open IDAT stream already has a validated image.
+                            self.continue_idat();
+                            continue;
+                        }
                         self.idat_closed = true;
                     }
+                    self.state = State::ChunkStart;
                     let close_frame = matches!(self.image_kind, Some(ImageKind::AnimationFrame(_)))
                         && matches!(&self.kind, b"fcTL" | b"IEND");
                     if close_default || close_frame {
@@ -639,82 +867,57 @@ impl StreamDecoder {
                     }
                 }
                 State::ChunkBody => {
-                    if &self.kind == b"fdAT"
-                        && self.prefix_have < 4
-                        && !self.discarded_animation_chunk()
-                    {
-                        let start = pos;
-                        let complete = fill(
-                            input,
-                            &mut pos,
-                            &mut self.prefix,
-                            &mut self.prefix_have,
-                            &mut self.input_left,
-                        )?;
-                        self.crc.update(&input[start..pos]);
-                        self.left -= pos - start;
-                        if !complete {
-                            break;
-                        }
-                        let result = self.sequence(be32(&self.prefix));
-                        self.animation_result(result, AnimationFault::Body)?;
-                    }
-                    if matches!(&self.kind, b"IDAT" | b"fdAT") && !self.discarded_animation_chunk()
-                    {
-                        let available = self.left.min(input.len() - pos).min(self.input_left);
-                        let rows = self
-                            .rows
-                            .as_mut()
-                            .ok_or(Error::Invalid("missing image decoder"))?;
-                        if !rows.is_done() {
-                            let result = rows.feed(
-                                &input[pos..pos + available],
-                                self.palette.len(),
-                                self.options.palette_policy,
-                            );
-                            let (used, event) = if &self.kind == b"fdAT" {
-                                // This inflater is capped at the exact filtered
-                                // frame length; exceeding it is malformed frame
-                                // data, not a caller resource-limit exception.
-                                let result = result.map_err(|error| {
-                                    if error == Error::LimitExceeded {
-                                        Error::Invalid("APNG frame data length")
-                                    } else {
-                                        error
-                                    }
-                                });
-                                self.animation_result(result, AnimationFault::Body)?
-                            } else {
-                                result?
-                            };
-                            self.crc.update(&input[pos..pos + used]);
-                            self.left -= used;
-                            self.input_left -= used;
-                            pos += used;
-                            self.update_memory();
-                            if event {
-                                return Ok(self.emit(Event::Row, pos));
+                    let frame_data = &self.kind == b"fdAT";
+                    if &self.kind == b"IDAT" || (frame_data && self.animation_error.is_none()) {
+                        if frame_data && self.prefix_have < 4 {
+                            let start = pos;
+                            let complete = fill(
+                                input,
+                                &mut pos,
+                                &mut self.prefix,
+                                &mut self.prefix_have,
+                                &mut self.input_left,
+                            )?;
+                            self.crc.update(&input[start..pos]);
+                            self.left -= pos - start;
+                            if !complete {
+                                break;
                             }
+                            let result = self.sequence(be32(&self.prefix));
+                            self.animation_result(result, AnimationFault::Body)?;
                         }
-                        if self.rows.as_ref().is_some_and(ImageRows::is_done) {
-                            let n = self.left.min(input.len() - pos).min(self.input_left);
-                            self.crc.update(&input[pos..pos + n]);
+                        let end = pos + self.left.min(input.len() - pos).min(self.input_left);
+                        let start = pos;
+                        let result = self.feed_image(
+                            &input[..end],
+                            &mut pos,
+                            png.as_deref_mut(),
+                            frame_data,
+                        );
+                        // Commit the whole accepted span together, including
+                        // on error so APNG recovery replays only unread bytes.
+                        let n = pos - start;
+                        if n != 0 {
+                            self.crc.update(&input[start..pos]);
                             self.left -= n;
                             self.input_left -= n;
-                            pos += n;
+                        }
+                        if result? {
+                            return Ok(self.emit(Event::Row, pos));
                         }
                     } else {
                         let n = self.left.min(input.len() - pos).min(self.input_left);
-                        let start = self.length - self.left;
+                        let bytes = &input[pos..pos + n];
                         if !self.discarded_animation_chunk() {
-                            let data = if &self.kind == b"IHDR" {
-                                &mut self.fixed[..]
-                            } else {
-                                self.data.as_mut_slice()
-                            };
-                            data[start..start + n].copy_from_slice(&input[pos..pos + n]);
+                            let start = self.length - self.left;
+                            match &self.kind {
+                                b"IHDR" => self.fixed[start..start + n].copy_from_slice(bytes),
+                                b"PLTE" => self.palette.as_flattened_mut()[start..start + n]
+                                    .copy_from_slice(bytes),
+                                _ => self.data.extend_from_slice(bytes),
+                            }
                         }
-                        self.crc.update(&input[pos..pos + n]);
+                        self.crc.update(bytes);
                         self.left -= n;
                         self.input_left -= n;
                         pos += n;
@@ -729,20 +932,60 @@ impl StreamDecoder {
                     self.state = State::ChunkCrc;
                 }
                 State::ChunkCrc => {
-                    if !fill(
+                    let Some(crc) = field(
                         input,
                         &mut pos,
                         &mut self.prefix,
                         &mut self.have,
                         &mut self.input_left,
-                    )? {
+                    )?
+                    else {
                         break;
-                    }
-                    if be32(&self.prefix) != self.crc.finish() {
+                    };
+                    if be32(crc) != self.crc.finish() {
+                        if self.options.metadata_policy.discard_bad_crc(&self.kind) {
+                            self.validator.charge(self.length)?;
+                            self.have = 0;
+                            self.data.clear();
+                            self.state = State::ChunkHeader;
+                            continue;
+                        }
                         if animation_chunk(&self.kind) {
                             self.animation_fault = Some(AnimationFault::Complete);
                         }
                         return Err(Error::Checksum);
+                    }
+                    if matches!(&self.kind, b"IDAT" | b"fdAT") {
+                        self.have = 0;
+                        self.state = State::ChunkHeader;
+                        // The common IDAT continuation needs neither general
+                        // chunk dispatch nor a second read of the kind.
+                        if &self.kind == b"IDAT"
+                            && self.input_left >= 8
+                            && let Some(header) = input[pos..].first_chunk::<8>()
+                            && &header[4..] == b"IDAT"
+                        {
+                            pos += 8;
+                            self.input_left -= 8;
+                            self.have = 8;
+                            self.read_chunk_header(*header, true)?;
+                            self.continue_idat();
+                            if self.length <= SMALL_IDAT_BYTES
+                                && input.len() - pos >= self.length + 16
+                                && let Some(png) = png.as_deref_mut()
+                            {
+                                let stored_remaining =
+                                    self.rows.as_ref().map_or(0, ImageRows::stored_remaining);
+                                if stored_remaining > self.length.max(1) {
+                                    pos += self.collect_stored_idats(
+                                        &input[pos..],
+                                        png,
+                                        stored_remaining,
+                                    )?;
+                                }
+                            }
+                        }
+                        continue;
                     }
                     let result = self.complete_chunk();
                     let event = if animation_chunk(&self.kind) {

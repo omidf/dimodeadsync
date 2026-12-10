@@ -50,20 +50,39 @@ impl<'a> BitReader<'a> {
         }
         Some((self.cache & ((1u64 << bits) - 1)) as u32)
     }
+    #[inline]
+    pub(crate) fn peek_prefix(&mut self, bits: u32, mask: u16) -> Option<u16> {
+        if self.exhausted {
+            return None;
+        }
+        if self.available < bits {
+            self.refill();
+        }
+        if self.available < bits {
+            return None;
+        }
+        Some(self.cache as u16 & mask)
+    }
     #[inline(never)]
     fn refill(&mut self) {
-        let count = (((64 - self.available) / 8) as usize).min(self.input.len() - self.offset);
-        if count == 8 {
-            self.cache =
-                u64::from_le_bytes(self.input[self.offset..self.offset + 8].try_into().unwrap());
-            self.available = 64;
+        let input = &self.input[self.offset..];
+        let room = (64 - self.available) / 8;
+        if let Some(bytes) = input.first_chunk::<8>() {
+            // Bits above the whole bytes credited below are lookahead from the
+            // same immutable input. The next refill ORs those identical bits
+            // again; only `available` decides which bits may be consumed.
+            let word = u64::from_le_bytes(*bytes);
+            self.cache |= word << self.available;
+            self.available += room * 8;
+            self.offset += room as usize;
         } else {
-            for &byte in &self.input[self.offset..self.offset + count] {
+            let count = (room as usize).min(input.len());
+            for &byte in &input[..count] {
                 self.cache |= (byte as u64) << self.available;
                 self.available += 8;
             }
+            self.offset += count;
         }
-        self.offset += count;
     }
     #[inline]
     pub fn read(&mut self, bits: u32) -> Result<u32, Error> {
@@ -87,6 +106,48 @@ impl<'a> BitReader<'a> {
         debug_assert!(bits <= 32 && bits <= self.available && !self.exhausted);
         self.cache >>= bits;
         self.available -= bits;
+    }
+
+    /// Run a private kernel on a local copy of the currently buffered bits.
+    /// The closure may only consume low bits; it cannot refill or change EOF.
+    /// State is published once before the caller can enter a fallible fallback.
+    #[inline(always)]
+    pub(crate) fn with_cached_word<T>(
+        &mut self,
+        action: impl FnOnce(u64, u32) -> (u64, u32, T),
+    ) -> Option<T> {
+        if self.exhausted {
+            return None;
+        }
+        let (cache, available, result) = action(self.cache, self.available);
+        debug_assert!(available <= self.available);
+        debug_assert_eq!(
+            cache,
+            self.cache
+                .checked_shr(self.available - available)
+                .unwrap_or(0),
+        );
+        self.cache = cache;
+        self.available = available;
+        Some(result)
+    }
+
+    pub(crate) fn skip(&mut self, bits: usize) -> Result<(), Error> {
+        if self.exhausted || bits > self.remaining() {
+            self.exhausted = true;
+            return Err(Error::EndOfPacket);
+        }
+        if bits < self.available as usize {
+            self.cache >>= bits;
+            self.available -= bits as u32;
+        } else {
+            let uncached = bits - self.available as usize;
+            self.offset += uncached / 8;
+            self.cache = 0;
+            self.available = 0;
+            self.read((uncached % 8) as u32)?;
+        }
+        Ok(())
     }
     pub fn flag(&mut self) -> Result<bool, Error> {
         Ok(self.read(1)? != 0)
@@ -156,4 +217,61 @@ impl BitWriter {
 
 pub fn ilog(value: u32) -> u32 {
     32 - value.leading_zeros()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BitReader;
+
+    #[test]
+    fn refills_preserve_mixed_width_values_and_logical_packet_end() {
+        let bytes = std::array::from_fn::<_, 73, _>(|i| (i * 157 + 93) as u8);
+        for len in 0..=bytes.len() {
+            for offset in 0..8.min(len * 8 + 1) {
+                let mut reader = BitReader::new(&bytes[..len]);
+                reader.read(offset as u32).unwrap();
+                let mut position = offset;
+                for width in [11, 1, 32, 0, 9, 16, 3, 24, 7].into_iter().cycle() {
+                    let remaining = len * 8 - position;
+                    let expected = (remaining >= width).then(|| {
+                        (0..width).fold(0, |value, bit| {
+                            let at = position + bit;
+                            value | (u32::from((bytes[at / 8] >> (at % 8)) & 1) << bit)
+                        })
+                    });
+                    assert_eq!(reader.peek(width as u32), expected);
+                    assert_eq!(reader.position(), position);
+                    assert_eq!(reader.remaining(), remaining);
+                    assert!(!reader.is_exhausted());
+                    let Some(expected) = expected else {
+                        assert_eq!(reader.read(width as u32), Err(crate::Error::EndOfPacket));
+                        assert_eq!(reader.position(), position);
+                        assert!(reader.is_exhausted());
+                        break;
+                    };
+                    assert_eq!(reader.read(width as u32), Ok(expected));
+                    position += width;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skipping_lookup_bits_preserves_the_next_field() {
+        let bytes = std::array::from_fn::<_, 19, _>(|i| (i * 37 + 12) as u8);
+        for prefix in 0..16 {
+            for skipped in 0..=(bytes.len() * 8 - prefix) {
+                let mut actual = BitReader::new(&bytes);
+                actual.read(prefix as u32).unwrap();
+                let mut expected = actual.clone();
+                actual.skip(skipped).unwrap();
+                for _ in 0..skipped {
+                    expected.read(1).unwrap();
+                }
+                assert_eq!(actual.position(), expected.position());
+                assert_eq!(actual.remaining(), expected.remaining());
+                assert_eq!(actual.read(11), expected.read(11));
+            }
+        }
+    }
 }

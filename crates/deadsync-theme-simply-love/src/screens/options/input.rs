@@ -1,3 +1,4 @@
+use deadlib_assets::AssetView;
 use super::*;
 use deadsync_profile as profile_data;
 
@@ -46,7 +47,7 @@ pub(super) fn on_lr_release(state: &mut State, delta: isize) {
 
 pub(super) fn apply_submenu_choice_delta(
     state: &mut State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     delta: isize,
     wrap: NavWrap,
 ) -> Option<ThemeEffect> {
@@ -367,7 +368,9 @@ pub(super) fn apply_submenu_choice_delta(
             }
             SubRowId::Theme => {
                 action = Some(options_config_effect(
-                    crate::SimplyLoveOptionsConfigRequest::ThemeSimplyLove,
+                    crate::SimplyLoveOptionsConfigRequest::Theme(
+                        deadsync_config::theme::ThemeFlag::from_choice(new_index),
+                    ),
                 ));
             }
             SubRowId::Language => {
@@ -436,7 +439,7 @@ pub(super) fn apply_submenu_choice_delta(
             }
             _ => {}
         }
-    } else if matches!(kind, SubmenuKind::Graphics) {
+    } else if kind.is_graphics() {
         let row = &rows[row_index];
         if row.id == SubRowId::DisplayAspectRatio {
             let (cur_w, cur_h) = selected_resolution(state);
@@ -555,7 +558,7 @@ pub(super) fn apply_submenu_choice_delta(
         if row.id == SubRowId::SmxDefaultPadConfig {
             action = Some(options_config_effect(
                 crate::SimplyLoveOptionsConfigRequest::SmxDefaultPadConfig(
-                    deadsync_smx::SmxPadPreset::from_index(new_index),
+                    deadsync_input::devices::SmxPadPreset::from_index(new_index),
                 ),
             ));
         }
@@ -671,6 +674,9 @@ pub(super) fn apply_submenu_choice_delta(
                     }
                     SubRowId::EasterEggs => {
                         crate::SimplyLoveMachineConfigRequest::EasterEggs(enabled)
+                    }
+                    SubRowId::ChristmasMode => {
+                        crate::SimplyLoveMachineConfigRequest::ChristmasMode(enabled)
                     }
                     SubRowId::NiceSound => {
                         crate::SimplyLoveMachineConfigRequest::NiceSound(enabled)
@@ -1375,7 +1381,7 @@ fn move_main_selection(state: &mut State, dir: NavDirection) {
 
 fn move_options_selection_vertical(
     state: &mut State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     dir: NavDirection,
 ) {
     match state.view {
@@ -1461,7 +1467,7 @@ fn selected_row_lr_navigates(state: &State) -> bool {
 
 fn handle_dedicated_three_key_start_nav(
     state: &mut State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     kind: SubmenuKind,
     side: profile_data::PlayerSide,
     repeated: bool,
@@ -1495,7 +1501,7 @@ fn handle_dedicated_three_key_start_nav(
 
 pub(super) fn repeat_held_dedicated_three_key_start(
     state: &mut State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     side: profile_data::PlayerSide,
     dt: f32,
 ) -> Option<ThemeEffect> {
@@ -1526,7 +1532,7 @@ pub(super) fn repeat_held_dedicated_three_key_start(
 
 pub(super) fn handle_dedicated_three_key_options_input(
     state: &mut State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     ev: &InputEvent,
 ) -> ThemeEffect {
     if !ev.pressed {
@@ -1649,8 +1655,12 @@ pub(super) fn handle_dedicated_three_key_options_input(
 /// return to a parent submenu we must also restore *its* parent link, otherwise
 /// a third-level page (e.g. SMX Config) would strand its parent (Input Options)
 /// with no way back to the Input launcher.
-pub(super) const fn submenu_parent_kind_of(kind: SubmenuKind) -> Option<SubmenuKind> {
+pub(super) const fn submenu_parent_kind_of(
+    state: &State,
+    kind: SubmenuKind,
+) -> Option<SubmenuKind> {
     match kind {
+        SubmenuKind::Graphics if state.split_graphics => Some(SubmenuKind::GraphicsBasic),
         SubmenuKind::InputBackend => Some(SubmenuKind::Input),
         SubmenuKind::SmxConfig => Some(SubmenuKind::InputBackend),
         SubmenuKind::GrooveStats | SubmenuKind::ArrowCloud | SubmenuKind::ScoreImport => {
@@ -1668,7 +1678,7 @@ pub(super) const fn cancel_current_view(state: &mut State) -> ThemeEffect {
             if let Some(parent_kind) = state.submenu_parent_kind {
                 state.pending_submenu_kind = Some(parent_kind);
                 // Restore the parent's own parent so a further Back keeps climbing.
-                state.pending_submenu_parent_kind = submenu_parent_kind_of(parent_kind);
+                state.pending_submenu_parent_kind = submenu_parent_kind_of(state, parent_kind);
                 state.submenu_transition = SubmenuTransition::FadeOutToSubmenu;
             } else {
                 state.submenu_transition = SubmenuTransition::FadeOutToMain;
@@ -1679,7 +1689,7 @@ pub(super) const fn cancel_current_view(state: &mut State) -> ThemeEffect {
     }
 }
 
-pub(super) fn undo_three_key_selection(state: &mut State, asset_manager: &AssetManager) {
+pub(super) fn undo_three_key_selection(state: &mut State, asset_manager: &dyn AssetView) {
     match state.menu_lr_undo {
         1 => match state.view {
             OptionsView::Main => {
@@ -1725,7 +1735,7 @@ pub(super) fn undo_three_key_selection(state: &mut State, asset_manager: &AssetM
 
 pub(super) fn activate_current_selection(
     state: &mut State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
 ) -> ThemeEffect {
     match state.view {
         OptionsView::Main => {
@@ -1759,7 +1769,7 @@ pub(super) fn activate_current_selection(
                 }
                 ItemId::GraphicsOptions => {
                     queue_sfx(state, "assets/sounds/start.ogg");
-                    state.pending_submenu_kind = Some(SubmenuKind::Graphics);
+                    state.pending_submenu_kind = Some(graphics_entry_kind(state));
                     state.submenu_transition = SubmenuTransition::FadeOutToSubmenu;
                     state.submenu_fade_t = 0.0;
                 }
@@ -1768,6 +1778,14 @@ pub(super) fn activate_current_selection(
                     state.pending_submenu_kind = Some(SubmenuKind::Input);
                     state.submenu_transition = SubmenuTransition::FadeOutToSubmenu;
                     state.submenu_fade_t = 0.0;
+                }
+                ItemId::InpConfigureMappings => {
+                    queue_sfx(state, "assets/sounds/start.ogg");
+                    return ThemeEffect::Navigate(Screen::Mappings);
+                }
+                ItemId::InpTestInput => {
+                    queue_sfx(state, "assets/sounds/start.ogg");
+                    return ThemeEffect::Navigate(Screen::Input);
                 }
                 ItemId::LightsOptions => {
                     queue_sfx(state, "assets/sounds/start.ogg");
@@ -1958,16 +1976,7 @@ pub(super) fn activate_current_selection(
             }
             if selected_row == total - 1 {
                 queue_sfx(state, "assets/sounds/start.ogg");
-                if let Some(parent_kind) = state.submenu_parent_kind {
-                    state.pending_submenu_kind = Some(parent_kind);
-                    // Restore the parent's own parent so a further Back keeps climbing.
-                    state.pending_submenu_parent_kind = submenu_parent_kind_of(parent_kind);
-                    state.submenu_transition = SubmenuTransition::FadeOutToSubmenu;
-                } else {
-                    state.submenu_transition = SubmenuTransition::FadeOutToMain;
-                }
-                state.submenu_fade_t = 0.0;
-                return ThemeEffect::None;
+                return cancel_current_view(state);
             }
             if kind == SubmenuKind::Streaming
                 && submenu_visible_row_to_actual(state, kind, selected_row)
@@ -2071,6 +2080,16 @@ pub(super) fn activate_current_selection(
                     queue_sfx(state, "assets/sounds/start.ogg");
                     return ThemeEffect::Navigate(Screen::TestLights);
                 }
+            } else if matches!(kind, SubmenuKind::GraphicsBasic)
+                && submenu_visible_row_to_actual(state, kind, selected_row)
+                    .is_some_and(|index| GRAPHICS_OPTIONS_ROWS[index].id == SubRowId::AdvancedGraphics)
+            {
+                queue_sfx(state, "assets/sounds/start.ogg");
+                state.pending_submenu_kind = Some(SubmenuKind::Graphics);
+                state.pending_submenu_parent_kind = Some(SubmenuKind::GraphicsBasic);
+                state.submenu_transition = SubmenuTransition::FadeOutToSubmenu;
+                state.submenu_fade_t = 0.0;
+                return ThemeEffect::None;
             } else if matches!(kind, SubmenuKind::Graphics) {
                 let rows = submenu_rows(kind);
                 let Some(row_idx) = submenu_visible_row_to_actual(state, kind, selected_row) else {
@@ -2182,7 +2201,7 @@ pub(super) fn activate_current_selection(
                                     begin_score_import(state, selection);
                                 }
                             } else {
-                                log::warn!(
+                                deadlib_log::warn!(
                                     "Score import start requested, but no eligible profile is selected."
                                 );
                             }
@@ -2234,7 +2253,7 @@ pub(super) fn activate_current_selection(
 
 pub fn handle_input(
     state: &mut State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     updater: &SimplyLoveUpdaterView,
     ev: &InputEvent,
     effects: &mut Vec<ThemeEffect>,
@@ -2245,7 +2264,7 @@ pub fn handle_input(
 
 fn handle_input_impl(
     state: &mut State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     updater: &SimplyLoveUpdaterView,
     ev: &InputEvent,
     effects: &mut Vec<ThemeEffect>,

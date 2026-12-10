@@ -1,6 +1,6 @@
 use super::{ButtonLight, CabinetLight, Player, State};
-use hidapi::{HidApi, HidDevice};
-use log::{debug, warn};
+use deadlib_hid::{HidApi, HidDevice};
+use deadlib_log::{debug, warn};
 use std::time::{Duration, Instant};
 
 const VENDOR_ID: u16 = 0x2e8a;

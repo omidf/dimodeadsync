@@ -114,7 +114,7 @@ impl Vm {
         Ok(true)
     }
     pub(in crate::vm) fn suspend_native_body(&mut self, index: usize) -> bool {
-        let Some(threads::Transition::Yield { source, count }) = self.transition else {
+        let Some(threads::Transition::Yield { source, count, .. }) = self.transition else {
             return false;
         };
         let Some(body) = self
@@ -171,6 +171,7 @@ impl NativeStack<'_, '_> {
             results: 0,
             abort: None,
             stack_opened: false,
+            array_views: Default::default(),
         };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (body.callback)(&mut context)
@@ -178,7 +179,7 @@ impl NativeStack<'_, '_> {
         let result = match result {
             Ok(result) => context.abort.take().map_or(result, Err),
             Err(payload) => {
-                context.vm.gc.closing = true;
+                context.vm.gc.begin_close();
                 std::panic::resume_unwind(payload)
             }
         };

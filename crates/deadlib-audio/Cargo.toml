@@ -6,10 +6,10 @@ license = "GPL-3.0"
 
 [dependencies]
 deadlib-audio-decode = { path = "../deadlib-audio-decode" }
+deadlib-audio-resample = { path = "../deadlib-audio-resample" }
 deadlib-platform = { path = "../deadlib-platform" }
-rubato = "5.0.1"
 deadlib-audio-core = { path = "../deadlib-audio-core" }
-log = "0.4.34"
+deadlib-log = { path = "../deadlib-log" }
 
 [target.'cfg(windows)'.dependencies]
 deadlib-audio-backend-wasapi = { path = "../deadlib-audio-backend-wasapi" }

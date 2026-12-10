@@ -247,9 +247,9 @@ pub fn compute_end_times_ns(
     song_last_second_ns: SongTimeNs,
 ) -> (SongTimeNs, SongTimeNs) {
     let mut last_judgable_time_ns = 0;
-    // Like ITGmania's GetMusicEndTiming, apply the late-resolution window after
-    // the whole-song end (which includes its authored hint). Audio EOF and
-    // note transforms must not shorten this minimum.
+    // Retain the selected chart tail for practice and callers without a resolved
+    // Song bound. ScreenGameplay applies its catalog boundary separately; an
+    // authored hint still extends this selected-chart fallback.
     let mut last_relevant_time_ns = song_last_second_ns.max(0);
     for (i, note) in notes.iter().enumerate() {
         let start_time_ns = note_time_cache_ns[i];
@@ -281,6 +281,7 @@ pub struct GameplayEndTimingState {
     audio_end_time_ns: SongTimeNs,
     song_last_second_ns: SongTimeNs,
     music_fade_timing_ns: Option<[SongTimeNs; 2]>,
+    use_song_last_second_for_music_end: bool,
 }
 
 impl GameplayEndTimingState {
@@ -297,6 +298,7 @@ impl GameplayEndTimingState {
             audio_end_time_ns,
             song_last_second_ns: 0,
             music_fade_timing_ns: None,
+            use_song_last_second_for_music_end: false,
         }
     }
 
@@ -332,6 +334,20 @@ impl GameplayEndTimingState {
 
     pub const fn set_music_fade_timing_ns(&mut self, fade: SongTimeNs, transition: SongTimeNs) {
         self.music_fade_timing_ns = Some([fade, transition]);
+        self.use_song_last_second_for_music_end = true;
+    }
+
+    #[must_use]
+    pub const fn uses_song_last_second_for_music_end(&self) -> bool {
+        self.use_song_last_second_for_music_end
+    }
+
+    /// Practice must be able to play the selected Edit past the song's normal
+    /// ScreenGameplay boundary. Keep that choice through rate/offset rebuilds.
+    pub const fn use_selected_chart_music_end(&mut self) -> bool {
+        let changed = self.use_song_last_second_for_music_end;
+        self.use_song_last_second_for_music_end = false;
+        changed
     }
 
     /// ScreenGameplay::GetMusicEndTiming aligns the music fade with the
@@ -449,6 +465,44 @@ struct CutoffRowsMemo {
     cutoff_time_bits: u32,
     active_players: usize,
     rows: [usize; MAX_PLAYERS],
+    paused: [bool; MAX_PLAYERS],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct NoteAgingDeadline {
+    next_rows: [Option<usize>; MAX_PLAYERS],
+    last_seconds: f32,
+    through_seconds: f32,
+}
+
+#[derive(Clone, Debug)]
+struct CrossedRowsTimingCache {
+    actual: SongPositionCache,
+    shifted: SongPositionCache,
+    // Keep the allocation identity even if the caller replaces its timing Arc.
+    timing: std::sync::Weak<TimingData>,
+    quiet: Option<CrossedRowsDeadline>,
+    span: Option<deadsync_rules::timing::NativeSongPositionSpan>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CrossedRowsDeadline {
+    next_row: i32,
+    stick_bits: u32,
+    from_music_seconds: f32,
+    through_shifted_seconds: f32,
+}
+
+impl CrossedRowsTimingCache {
+    fn for_timing(timing: &TimingData) -> Option<Self> {
+        timing.supports_exact_song_position_cache().then(|| Self {
+            actual: SongPositionCache::new(timing),
+            shifted: SongPositionCache::new(timing),
+            timing: std::sync::Weak::new(),
+            quiet: None,
+            span: None,
+        })
+    }
 }
 
 /// Game-thread, song-lifetime caches for monotonic time-to-beat query streams.
@@ -468,10 +522,12 @@ pub struct GameplayTimeToBeatCaches {
     visible: [BeatInfoCache; MAX_PLAYERS],
     notefield_search: [BeatInfoCache; MAX_PLAYERS],
     cutoff: [SongPositionCache; MAX_PLAYERS],
+    crossed_rows: [Option<CrossedRowsTimingCache>; MAX_PLAYERS],
     assist: BeatInfoCache,
     assist_future: BeatInfoCache,
     input: [LaneSearchTimingCache; MAX_PLAYERS],
     cutoff_memo: Option<CutoffRowsMemo>,
+    note_aging_deadline: Option<NoteAgingDeadline>,
 }
 
 impl GameplayTimeToBeatCaches {
@@ -488,10 +544,12 @@ impl GameplayTimeToBeatCaches {
                 BeatInfoCache::new(timing_players[player])
             }),
             cutoff: std::array::from_fn(|player| SongPositionCache::new(timing_players[player])),
+            crossed_rows: timing_players.map(CrossedRowsTimingCache::for_timing),
             assist: BeatInfoCache::new(timing),
             assist_future: BeatInfoCache::new(timing),
             input: std::array::from_fn(|player| LaneSearchTimingCache::new(timing_players[player])),
             cutoff_memo: None,
+            note_aging_deadline: None,
         }
     }
 
@@ -504,20 +562,123 @@ impl GameplayTimeToBeatCaches {
         self.display.reset(timing);
         self.assist.reset(timing);
         self.assist_future.reset(timing);
-        for ((((visible, notefield_search), cutoff), input), timing_player) in self
-            .visible
-            .iter_mut()
-            .zip(&mut self.notefield_search)
-            .zip(&mut self.cutoff)
-            .zip(&mut self.input)
-            .zip(timing_players)
-        {
-            visible.reset(timing_player);
-            notefield_search.reset(timing_player);
-            cutoff.reset(timing_player);
-            input.reset(timing_player);
+        for (player, timing_player) in timing_players.iter().enumerate() {
+            self.visible[player].reset(timing_player);
+            self.notefield_search[player].reset(timing_player);
+            self.cutoff[player].reset(timing_player);
+            self.reset_crossed_rows_timing(player, timing_player);
+            self.input[player].reset(timing_player);
         }
         self.cutoff_memo = None;
+        self.note_aging_deadline = None;
+    }
+
+    fn reset_crossed_rows_timing(&mut self, player: usize, timing: &TimingData) {
+        self.crossed_rows[player] = CrossedRowsTimingCache::for_timing(timing);
+    }
+
+    #[inline]
+    fn crossed_row_when_due(
+        &mut self,
+        player: usize,
+        timing: &Arc<TimingData>,
+        music_seconds: f32,
+        stick: f32,
+        next_row: i32,
+    ) -> Option<i32> {
+        if self.crossed_rows[player]
+            .as_ref()
+            .is_some_and(|cache| !std::ptr::eq(cache.timing.as_ptr(), Arc::as_ptr(timing)))
+        {
+            self.crossed_rows[player] =
+                CrossedRowsTimingCache::for_timing(timing).map(|mut cache| {
+                    cache.timing = Arc::downgrade(timing);
+                    cache
+                });
+        }
+        let shifted_seconds = music_seconds - stick;
+        let stick_bits = stick.to_bits();
+        if let Some(cache) = &mut self.crossed_rows[player]
+            && let Some(deadline) = cache.quiet
+        {
+            if deadline.next_row == next_row
+                && deadline.stick_bits == stick_bits
+                && music_seconds >= deadline.from_music_seconds
+                && shifted_seconds <= deadline.through_shifted_seconds
+            {
+                return None;
+            }
+            cache.quiet = None;
+        }
+
+        // With no shifted clock the span also proves there is no actual delay.
+        let projected_row = if stick == 0.0 {
+            self.crossed_rows[player]
+                .as_ref()
+                .and_then(|cache| cache.span.as_ref()?.crossed_row_at(shifted_seconds))
+        } else {
+            None
+        };
+        let crossed_row = if let Some(row) = projected_row {
+            row
+        } else {
+            let position = self.crossed_rows_position(player, timing, music_seconds, stick)?;
+            if let Some(cache) = &mut self.crossed_rows[player] {
+                let position_cache = if shifted_seconds.to_bits() == music_seconds.to_bits() {
+                    &cache.actual
+                } else {
+                    &cache.shifted
+                };
+                cache.span = timing.native_song_position_span(shifted_seconds, position_cache);
+            }
+            (position.beat * ROWS_PER_BEAT as f32) as i32
+        };
+        if crossed_row >= next_row.max(0) {
+            return Some(crossed_row);
+        }
+        if let Some(cache) = &mut self.crossed_rows[player] {
+            cache.quiet = cache
+                .span
+                .and_then(|span| span.crossed_row_quiet_until(shifted_seconds, next_row))
+                .map(|through_shifted_seconds| CrossedRowsDeadline {
+                    next_row,
+                    stick_bits,
+                    from_music_seconds: music_seconds,
+                    through_shifted_seconds,
+                });
+        }
+        None
+    }
+
+    #[inline]
+    fn crossed_rows_position(
+        &mut self,
+        player: usize,
+        timing: &TimingData,
+        music_seconds: f32,
+        pad_stick_seconds: f32,
+    ) -> Option<BeatInfo> {
+        let cache = &mut self.crossed_rows[player];
+        let actual = match cache {
+            Some(cache) if music_seconds.is_finite() => {
+                timing.get_song_position_cached(music_seconds, &mut cache.actual)
+            }
+            _ => timing.get_song_position(music_seconds),
+        };
+        // Native Player blocks crossings during a delay at the actual position.
+        if actual.is_in_delay {
+            return None;
+        }
+        let shifted_seconds = music_seconds - pad_stick_seconds;
+        if shifted_seconds.to_bits() == music_seconds.to_bits() {
+            return Some(actual);
+        }
+        Some(match cache {
+            Some(cache) if shifted_seconds.is_finite() => {
+                timing.get_song_position_cached(shifted_seconds, &mut cache.shifted)
+            }
+            _ => timing.get_song_position(shifted_seconds),
+        })
     }
 
     #[inline(always)]
@@ -580,12 +741,35 @@ impl GameplayTimeToBeatCaches {
         music_time_ns: SongTimeNs,
         num_players: usize,
     ) -> [usize; MAX_PLAYERS] {
-        // Player::UpdateTapNotesMissedOlderThan subtracts in float seconds and
-        // queries native float timing, including pause-onset rounding.
-        let cutoff_seconds = song_time_ns_to_seconds(music_time_ns)
-            - song_time_ns_to_seconds(step_resolution_distance_ns);
+        self.cutoff_rows_at_seconds(
+            timing_players,
+            missed_note_cutoff_seconds(music_time_ns, step_resolution_distance_ns),
+            num_players,
+        )
+    }
+
+    fn cutoff_rows_at_seconds(
+        &mut self,
+        timing_players: &[&TimingData; MAX_PLAYERS],
+        cutoff_seconds: f32,
+        num_players: usize,
+    ) -> [usize; MAX_PLAYERS] {
         let cutoff_time_bits = cutoff_seconds.to_bits();
         let active_players = num_players.min(MAX_PLAYERS);
+        if let Some(deadline) = self.note_aging_deadline.take()
+            && cutoff_seconds < deadline.last_seconds
+        {
+            // A rewind can cross a skipped query without crossing the last
+            // evaluated timestamp.
+            self.cutoff_memo = None;
+            for (timing, cache) in timing_players.iter().zip(&mut self.cutoff).take(active_players) {
+                timing.reset_song_position_cache_on_rewind(
+                    cutoff_seconds,
+                    deadline.last_seconds,
+                    cache,
+                );
+            }
+        }
         if let Some(memo) = self.cutoff_memo
             && memo.cutoff_time_bits == cutoff_time_bits
             && memo.active_players == active_players
@@ -594,6 +778,7 @@ impl GameplayTimeToBeatCaches {
         }
 
         let mut rows = [0; MAX_PLAYERS];
+        let mut paused = [false; MAX_PLAYERS];
         for (player, (timing_player, cache)) in timing_players
             .iter()
             .zip(&mut self.cutoff)
@@ -602,13 +787,84 @@ impl GameplayTimeToBeatCaches {
         {
             let info = timing_player.get_song_position_cached(cutoff_seconds, cache);
             rows[player] = missed_note_cutoff_row_from_info(timing_player, info);
+            paused[player] = info.is_in_delay || info.is_in_freeze;
         }
         self.cutoff_memo = Some(CutoffRowsMemo {
             cutoff_time_bits,
             active_players,
             rows,
+            paused,
         });
         rows
+    }
+
+    fn note_aging_cutoff_rows_when_due(
+        &mut self,
+        timing_players: &[&TimingData; MAX_PLAYERS],
+        step_resolution_distance_ns: SongTimeNs,
+        music_time_ns: SongTimeNs,
+        num_players: usize,
+        next_rows: [Option<usize>; MAX_PLAYERS],
+    ) -> Option<[usize; MAX_PLAYERS]> {
+        if next_rows.iter().all(Option::is_none) {
+            return None;
+        }
+        let seconds = missed_note_cutoff_seconds(music_time_ns, step_resolution_distance_ns);
+        if let Some(deadline) = &mut self.note_aging_deadline
+            && deadline.next_rows == next_rows
+            && seconds >= deadline.last_seconds
+            && seconds <= deadline.through_seconds
+        {
+            deadline.last_seconds = seconds;
+            return None;
+        }
+
+        let rows = self.cutoff_rows_at_seconds(timing_players, seconds, num_players);
+        if next_rows
+            .into_iter()
+            .zip(rows)
+            .any(|(next, cutoff)| next.is_some_and(|next| next < cutoff))
+        {
+            return Some(rows);
+        }
+        self.schedule_note_aging_deadline(timing_players, seconds, next_rows);
+        None
+    }
+
+    fn schedule_note_aging_deadline(
+        &mut self,
+        timing_players: &[&TimingData; MAX_PLAYERS],
+        seconds: f32,
+        next_rows: [Option<usize>; MAX_PLAYERS],
+    ) {
+        self.note_aging_deadline = None;
+        // A judgment callback can change timing and reset the native cursors.
+        let Some(memo) = self
+            .cutoff_memo
+            .filter(|memo| memo.cutoff_time_bits == seconds.to_bits())
+        else {
+            return;
+        };
+        let mut through_seconds = f32::INFINITY;
+        for (player, next_row) in next_rows.into_iter().enumerate() {
+            let Some(next_row) = next_row else { continue };
+            if memo.paused[player] {
+                return;
+            }
+            let Some(deadline) = timing_players[player]
+                .note_cutoff_quiet_until(seconds, next_row, &self.cutoff[player])
+            else {
+                return;
+            };
+            through_seconds = through_seconds.min(deadline);
+        }
+        if through_seconds.is_finite() {
+            self.note_aging_deadline = Some(NoteAgingDeadline {
+                next_rows,
+                last_seconds: seconds,
+                through_seconds,
+            });
+        }
     }
 
     #[inline(always)]
@@ -646,6 +902,40 @@ impl GameplayTimeToBeatCaches {
         .max(song_row)
     }
 
+    pub fn beat_tick_row_no_offset(
+        &mut self,
+        timing: &TimingData,
+        global_offset_seconds: f32,
+        music_time_ns: SongTimeNs,
+    ) -> i32 {
+        beat_tick_row_no_offset_cached(
+            timing,
+            global_offset_seconds,
+            music_time_ns,
+            &mut self.assist,
+        )
+    }
+
+    pub fn beat_tick_future_row(
+        &mut self,
+        timing: &TimingData,
+        global_offset_seconds: f32,
+        audio_output_delay_seconds: f32,
+        music_time_ns: SongTimeNs,
+        slope: f32,
+        song_row: i32,
+    ) -> i32 {
+        let horizon = assist_lookahead_music_horizon_seconds(audio_output_delay_seconds, slope);
+
+        beat_tick_row_no_offset_cached(
+            timing,
+            global_offset_seconds,
+            song_time_ns_add_seconds(music_time_ns, horizon),
+            &mut self.assist_future,
+        )
+        .max(song_row)
+    }
+
     #[inline(always)]
     pub fn lane_search_rows(
         &mut self,
@@ -655,6 +945,29 @@ impl GameplayTimeToBeatCaches {
     ) -> LaneSearchRows {
         self.input[player].rows(timing, time_ns)
     }
+}
+
+#[inline(always)]
+fn beat_tick_row_no_offset_cached(
+    timing: &TimingData,
+    global_offset_seconds: f32,
+    music_time_ns: SongTimeNs,
+    cache: &mut BeatInfoCache,
+) -> i32 {
+    let target_time_ns = song_time_ns_add_seconds(music_time_ns, -global_offset_seconds);
+    let info = timing.get_beat_info_from_time_ns_cached(target_time_ns, cache);
+    if !info.beat.is_finite() {
+        return -1;
+    }
+
+    // Keep fractional-beat measure boundaries (e.g. 3/8). During a delay the
+    // displayed beat has arrived, but its tick is still in the future.
+    let row = if info.is_in_delay {
+        beat_to_note_row(info.beat).saturating_sub(1)
+    } else {
+        (info.beat * ROWS_PER_BEAT as f32).floor() as i32
+    };
+    row.max(-1)
 }
 
 #[inline(always)]
@@ -704,6 +1017,15 @@ fn missed_note_cutoff_row_from_info(timing: &TimingData, beat_info: BeatInfo) ->
 }
 
 #[inline(always)]
+fn missed_note_cutoff_seconds(
+    music_time_ns: SongTimeNs,
+    step_resolution_distance_ns: SongTimeNs,
+) -> f32 {
+    // Player::UpdateTapNotesMissedOlderThan subtracts in float seconds.
+    song_time_ns_to_seconds(music_time_ns) - song_time_ns_to_seconds(step_resolution_distance_ns)
+}
+
+#[inline(always)]
 #[must_use]
 pub fn missed_note_cutoff_row_for_timing(timing: &TimingData, cutoff_time_ns: SongTimeNs) -> usize {
     missed_note_cutoff_row_from_info(
@@ -720,8 +1042,10 @@ pub fn missed_note_cutoff_row_for_music_time(
     music_rate: f32,
     music_time_ns: SongTimeNs,
 ) -> usize {
-    let cutoff_seconds = song_time_ns_to_seconds(music_time_ns)
-        - song_time_ns_to_seconds(max_step_distance_ns(timing_profile, music_rate));
+    let cutoff_seconds = missed_note_cutoff_seconds(
+        music_time_ns,
+        max_step_distance_ns(timing_profile, music_rate),
+    );
     missed_note_cutoff_row_from_info(timing, timing.get_song_position(cutoff_seconds))
 }
 
@@ -972,7 +1296,7 @@ pub fn assist_clap_schedule_update(
     assist_enabled: bool,
     timeline_reset: bool,
 ) -> AssistClapScheduleUpdate {
-    let song_row = song_row.max(0);
+    let song_row = song_row.max(-1);
     if !assist_enabled {
         return AssistClapScheduleUpdate {
             cursor: assist_clap_cursor_for_row(rows, song_row),
@@ -1096,6 +1420,77 @@ pub fn build_assist_clap_rows(notes: &[Note], note_range: (usize, usize)) -> Vec
     build_assist_clap_rows_with_capacity(notes, note_range, note_row_count(notes, note_range))
 }
 
+#[must_use]
+pub fn build_beat_tick_rows(timing: &TimingData, last_beat: f32) -> Vec<usize> {
+    if !last_beat.is_finite() || last_beat < 0.0 {
+        return Vec::new();
+    }
+
+    let max_row = (last_beat * ROWS_PER_BEAT as f32).floor() as i32;
+    let default_signature = [deadsync_rules::timing::default_time_signature()];
+    let signatures = timing.time_signature_segments();
+    let signatures = if signatures.is_empty() { &default_signature } else { signatures };
+    let mut rows = Vec::new();
+    let mut last_tick_time_ns = None;
+    let mut time_cache = BeatTimeCache::new(timing);
+    let cached_times = timing.supports_row_time_cache();
+    for (index, signature) in signatures.iter().enumerate() {
+        let start = i64::from(beat_to_note_row(signature.beat));
+        let end = signatures.get(index + 1)
+            .map_or(i64::from(max_row) + 1, |next| i64::from(beat_to_note_row(next.beat)))
+            .min(i64::from(max_row) + 1);
+        let rows_per_measure = signature.note_rows_per_measure();
+        let mut row = start.max(0);
+        while row < end {
+            let row_in_measure = (row - start) % rows_per_measure;
+            let remainder = row_in_measure % i64::from(ROWS_PER_BEAT);
+            if remainder == 0 {
+                let beat = note_row_to_beat(row as i32);
+                if !timing.is_warp_at_beat(beat) {
+                    let tick_time_ns = if cached_times {
+                        timing.get_time_for_beat_no_offset_ns_cached(beat, &mut time_cache)
+                    } else {
+                        timing.get_time_for_beat_no_offset_ns(beat)
+                    };
+                    if last_tick_time_ns.is_none_or(|previous| tick_time_ns > previous) {
+                        rows.push(row as usize);
+                        last_tick_time_ns = Some(tick_time_ns);
+                    }
+                }
+            }
+            // Native NoteRowToMeasureAndBeat counts quarter-note beats within
+            // each measure, restarting at every measure/signature boundary.
+            row += (i64::from(ROWS_PER_BEAT) - remainder)
+                .min(rows_per_measure - row_in_measure);
+        }
+    }
+    rows
+}
+
+#[must_use]
+pub fn beat_tick_sfx_for_row(timing: &TimingData, row: usize) -> &'static str {
+    let row = row.min(i32::MAX as usize) as i32;
+    let signatures = timing.time_signature_segments();
+    let index = signatures.partition_point(|signature| beat_to_note_row(signature.beat) <= row);
+    let default_signature = deadsync_rules::timing::default_time_signature();
+    let signature = if index == 0 { &default_signature } else { &signatures[index - 1] };
+    let row_in_measure = (i64::from(row) - i64::from(beat_to_note_row(signature.beat)))
+        % signature.note_rows_per_measure();
+    if row_in_measure == 0 { MEASURE_TICK_SFX_PATH } else { BEAT_TICK_SFX_PATH }
+}
+
+#[inline(always)]
+#[must_use]
+pub fn beat_tick_music_seconds_for_row(
+    timing: &TimingData,
+    row: usize,
+) -> Option<f64> {
+    let row = i32::try_from(row).ok()?;
+    let beat = note_row_to_beat(row);
+
+    Some(timing.get_time_for_beat_no_offset_ns(beat) as f64 * 1.0e-9)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GameplayTimeBounds {
     pub first_judgable_second: f32,
@@ -1213,3 +1608,56 @@ fn build_note_count_stats_for_players(
     })
 }
 
+#[cfg(test)]
+mod beat_tick_tests {
+    use super::*;
+    use deadsync_rules::timing::WarpSegment;
+
+    #[test]
+    fn beat_ticks_follow_the_musical_grid_and_bpm_changes() {
+        let segments = TimingSegments {
+            bpms: vec![(0.0, 120.0), (4.0, 240.0)],
+            ..Default::default()
+        };
+
+        let timing = TimingData::from_segments(
+            0.0, 0.0, &segments, &[]
+        );
+
+        let rows = build_beat_tick_rows(&timing, 6.0);
+
+        assert_eq!(
+            rows,
+            vec![0, 48, 96, 144, 192, 240, 288]
+        );
+
+        // Beat 5 should occur 0.25 seconds after beat 4.
+        let time = beat_tick_music_seconds_for_row(&timing, 240)
+            .expect("valid beat tick row");
+
+        assert!((time - 2.25).abs() < 0.000001);
+    }
+
+    #[test]
+    fn beat_ticks_skip_warped_beats() {
+        let segments = TimingSegments {
+            bpms: vec![(0.0, 120.0)],
+            warps: vec![WarpSegment {
+                beat: 4.0,
+                length: 4.0,
+            }],
+            ..Default::default()
+        };
+
+        let timing = TimingData::from_segments(
+            0.0, 0.0, &segments, &[]
+        );
+
+        let rows = build_beat_tick_rows(&timing, 9.0);
+
+        assert_eq!(
+            rows,
+            vec![0, 48, 96, 144, 384, 432]
+        );
+    }
+}

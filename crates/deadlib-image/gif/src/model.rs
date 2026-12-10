@@ -43,6 +43,15 @@ impl Header {
         (self.pixel_aspect_ratio != 0).then(|| (f64::from(self.pixel_aspect_ratio) + 15.0) / 64.0)
     }
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        self.validate_structure()?;
+        if let Some(p) = &self.global_palette
+            && usize::from(self.background_index) >= p.len()
+        {
+            return Err(Error::Invalid("background index outside global palette"));
+        }
+        Ok(())
+    }
+    pub(crate) fn validate_structure(&self) -> Result<(), Error> {
         if self.width == 0 || self.height == 0 || !(1..=8).contains(&self.color_resolution) {
             return Err(Error::Invalid(
                 "logical screen dimensions or color resolution",
@@ -50,9 +59,6 @@ impl Header {
         }
         if let Some(p) = &self.global_palette {
             validate_palette(p)?;
-            if usize::from(self.background_index) >= p.len() {
-                return Err(Error::Invalid("background index outside global palette"));
-            }
         }
         Ok(())
     }
@@ -148,24 +154,44 @@ impl Frame {
         };
         Ok(Self::new(image.width as u16, image.height as u16, indices))
     }
-    pub(crate) fn validate(
+    pub(crate) fn validate<const ENCODE: bool>(
         &self,
-        header: &Header,
-        external: Option<&[[u8; 3]]>,
+        screen: (u16, u16),
+        fallback_colors: Option<usize>,
         bounds: bool,
-    ) -> Result<(), Error> {
-        validate_rect(self.left, self.top, self.width, self.height, header, bounds)?;
+    ) -> Result<(u8, Option<u8>), Error> {
+        validate_rect(self.left, self.top, self.width, self.height, screen, bounds)?;
         if self.indices.len() != self.width as usize * self.height as usize {
             return Err(Error::Invalid("frame sample count"));
         }
-        if let Some(p) = &self.local_palette {
-            validate_palette(p)?;
+        let colors = match &self.local_palette {
+            Some(p) => {
+                validate_palette(p)?;
+                Some(p.len())
+            }
+            None => fallback_colors,
+        };
+        // Palette sizes are powers of two, so only the highest index bit matters.
+        let (bits, repeated) = if ENCODE {
+            let first = self.indices[0];
+            if let Some(suffix) = crate::lzw::nonuniform_suffix(&self.indices) {
+                // The skipped prefix contains only the first index.
+                (first | crate::lzw::index_bits(suffix), None)
+            } else {
+                (first, Some(first))
+            }
+        } else if colors.is_some_and(|len| len < 256) {
+            (crate::lzw::index_bits(&self.indices), None)
+        } else {
+            (0, None)
+        };
+        if let Some(len) = colors {
+            if usize::from(bits) >= len {
+                return Err(Error::Invalid("pixel index outside active palette"));
+            }
+            validate_control(self.control, len)?;
         }
-        if let Some(p) = self.palette(header).or(external) {
-            validate_indices(&self.indices, p.len())?;
-            validate_control(self.control, p.len())?;
-        }
-        Ok(())
+        Ok((bits, repeated))
     }
 }
 
@@ -295,21 +321,6 @@ pub(crate) fn validate_palette(p: &[[u8; 3]]) -> Result<(), Error> {
         Ok(())
     }
 }
-pub(crate) fn validate_indices(data: &[u8], len: usize) -> Result<(), Error> {
-    // A byte maximum lets the compiler validate a palette's indices in SIMD
-    // batches instead of branching on every pixel. Every u8 fits 256 colors.
-    if len < 256
-        && data
-            .iter()
-            .copied()
-            .max()
-            .is_some_and(|v| v as usize >= len)
-    {
-        Err(Error::Invalid("pixel index outside active palette"))
-    } else {
-        Ok(())
-    }
-}
 pub(crate) fn validate_control(control: Option<GraphicControl>, len: usize) -> Result<(), Error> {
     if control
         .and_then(|v| v.transparent_index)
@@ -325,14 +336,14 @@ pub(crate) fn validate_rect(
     top: u16,
     width: u16,
     height: u16,
-    h: &Header,
+    screen: (u16, u16),
     bounds: bool,
 ) -> Result<(), Error> {
     if width == 0
         || height == 0
         || (bounds
-            && (u32::from(left) + u32::from(width) > u32::from(h.width)
-                || u32::from(top) + u32::from(height) > u32::from(h.height)))
+            && (u32::from(left) + u32::from(width) > u32::from(screen.0)
+                || u32::from(top) + u32::from(height) > u32::from(screen.1)))
     {
         Err(Error::Invalid(
             "graphic rectangle outside logical screen or empty",

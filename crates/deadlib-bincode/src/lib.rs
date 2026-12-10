@@ -1,18 +1,17 @@
 #![warn(missing_docs, unused_lifetimes)]
 
-//! `DeadSync`'s compact binary persistence codec.
+//! Compact binary persistence codec.
 //!
 //! This is a deliberately reduced fork of bincode 2.0.1. It supports the
-//! standard bincode wire format and the types used by `DeadSync`'s caches,
-//! profiles, scores, noteskins, and analysis data.
+//! standard bincode wire format for structured application data.
 //!
 //! ```rust
-//! use bincode::{Decode, Encode};
-//!
-//! #[derive(Debug, PartialEq, Encode, Decode)]
-//! struct SaveData {
-//!     name: String,
-//!     score: u32,
+//! bincode::wire_struct! {
+//!     #[derive(Debug, PartialEq)]
+//!     struct SaveData {
+//!         name: String,
+//!         score: u32,
+//!     }
 //! }
 //!
 //! let input = SaveData { name: "player".into(), score: 500 };
@@ -30,6 +29,7 @@ mod impls;
 mod unty;
 pub(crate) mod utils;
 pub(crate) mod varint;
+mod wire;
 
 pub mod config;
 #[macro_use]
@@ -37,7 +37,6 @@ pub mod de;
 pub mod enc;
 pub mod error;
 
-pub use bincode_derive::{BorrowDecode, Decode, Encode};
 pub use de::{BorrowDecode, Decode};
 pub use enc::Encode;
 pub use impls::{encode_into_slice, encode_into_vec, encode_to_vec, encoded_size};

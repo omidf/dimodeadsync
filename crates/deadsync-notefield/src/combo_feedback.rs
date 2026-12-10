@@ -1,13 +1,14 @@
 use crate::combo_actor_zoom;
 use deadlib_present::actors::{
-    FlatDraw, FlatPreparedU32, FlatSprite, InlineU32Text, SpriteSource, TextAlign,
+    FlatDraw, FlatPreparedInline, FlatPreparedU32, FlatSprite, InlineText, InlineU32Text,
+    SpriteSource, TextAlign,
 };
 use deadlib_render_core::BlendMode;
+use deadsync_core::hud_style::{ComboFeedbackStyle, FieldFeedbackStyle};
 use deadsync_gameplay::{
     ActiveComboMilestone, COMBO_HUNDRED_MILESTONE_DURATION, COMBO_THOUSAND_MILESTONE_DURATION,
     ComboMilestoneKind,
 };
-use deadsync_theme::ComboFeedbackStyle;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -28,6 +29,7 @@ pub struct ComboMilestoneAssets {
 
 pub(crate) struct ComboFeedbackRequest<'a> {
     pub style: ComboFeedbackStyle,
+    pub field_feedback: Option<&'static FieldFeedbackStyle>,
     pub show: bool,
     pub milestone_assets: Option<&'a ComboMilestoneAssets>,
     pub milestones: &'a [ActiveComboMilestone],
@@ -40,6 +42,8 @@ pub(crate) struct ComboFeedbackRequest<'a> {
     pub combo_color: [f32; 4],
     pub font: Option<&'static str>,
     pub number_text_slot: u8,
+    pub label_text_slot: u8,
+    pub recent_tap_age: Option<f32>,
 }
 
 /// Compose canonical hundred/thousand milestone feedback as resolved sprites.
@@ -47,6 +51,13 @@ pub(crate) fn compose_combo_milestones(
     draws: &mut Vec<FlatDraw>,
     request: &ComboFeedbackRequest<'_>,
 ) {
+    if request
+        .field_feedback
+        .and_then(|style| style.combo_artwork)
+        .is_some_and(|artwork| !artwork.show_milestones)
+    {
+        return;
+    }
     if !request.show {
         return;
     }
@@ -75,8 +86,16 @@ pub(crate) fn compose_combo_number(draws: &mut Vec<FlatDraw>, request: &ComboFee
     if !request.show {
         return;
     }
-    let Some(font) = request.font else { return };
-    let (value, color) = if request.miss_combo >= request.style.threshold {
+    let Some(mut font) = request.font else { return };
+    if request
+        .field_feedback
+        .and_then(|style| style.combo_artwork)
+        .is_some_and(|artwork| !artwork.show_miss_combo)
+        && request.miss_combo >= request.style.threshold
+    {
+        return;
+    }
+    let (value, mut color) = if request.miss_combo >= request.style.threshold {
         (request.miss_combo, request.style.miss_color)
     } else if request.combo >= request.style.threshold {
         (request.combo, request.combo_color)
@@ -84,10 +103,86 @@ pub(crate) fn compose_combo_number(draws: &mut Vec<FlatDraw>, request: &ComboFee
         return;
     };
 
-    let scale = request.style.number_zoom * combo_actor_zoom(request.mini);
+    let mini = combo_actor_zoom(request.mini);
+    let mut scale = request.style.number_zoom * mini;
+    let mut align = [0.5, 0.5];
+    let mut number_xy = request.number_xy;
+    let mut number_shadow = request.style.shadow_len;
+    if let Some(style) = request.field_feedback {
+        let pulse = request.recent_tap_age.map_or(1.0, |age| {
+            let progress = (age / style.combo_pulse_duration).clamp(0.0, 1.0);
+            (style.combo_pulse_scale - 1.0).mul_add(1.0 - progress, 1.0)
+        });
+        scale = (value.min(style.combo_number_zoom_limit) as f32)
+            .mul_add(style.combo_number_zoom_step, style.combo_number_zoom)
+            * mini
+            * pulse;
+        align[1] = 1.0;
+        if let Some(artwork) = style.combo_artwork {
+            number_shadow = artwork.shadow_len;
+            font = artwork.number_font;
+            color = artwork.tint;
+            align = artwork.number_align;
+            for (axis, offset) in number_xy.iter_mut().zip(artwork.number_offset) {
+                *axis += offset * mini;
+            }
+            let zoom = mini * pulse;
+            let size = artwork.label_size.map(|axis| axis * zoom);
+            let center = std::array::from_fn(|axis| {
+                request.number_xy[axis]
+                    + artwork.label_offset[axis] * mini
+                    + (0.5 - artwork.label_align[axis]) * size[axis]
+            });
+            let label = FlatSprite {
+                center,
+                world_z: 0.0,
+                size,
+                source: SpriteSource::TextureStatic(artwork.label_texture),
+                tint: artwork.tint,
+                vertex_color_encoding: Default::default(),
+                glow: [0.0; 4],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                flip_x: false,
+                flip_y: false,
+                fade: [0.0; 4],
+                blend: BlendMode::Alpha,
+                rot_x_deg: 0.0,
+                rot_y_deg: 0.0,
+                rot_z_deg: 0.0,
+                z: request.style.number_z,
+            };
+            if artwork.shadow_len > 0.0 {
+                let mut shadow = label.clone();
+                shadow.center[0] += artwork.shadow_len;
+                shadow.center[1] += artwork.shadow_len;
+                shadow.tint = [0.0, 0.0, 0.0, 0.5];
+                shadow.z -= 1;
+                draws.push(FlatDraw::Sprite(shadow));
+            }
+            draws.push(FlatDraw::Sprite(label));
+        } else if let Some(text) = InlineText::copy_from(style.combo_label) {
+            draws.push(FlatDraw::PreparedInline(FlatPreparedInline {
+                align: [0.5, 0.0],
+                offset: [
+                    request.number_xy[0],
+                    request.number_xy[1] + style.combo_label_y,
+                ],
+                color,
+                font: style.combo_label_font,
+                text,
+                slot: request.label_text_slot,
+                align_text: TextAlign::Center,
+                z: request.style.number_z,
+                scale: [style.combo_label_zoom * mini * pulse; 2],
+                blend: BlendMode::Alpha,
+                shadow_len: [request.style.shadow_len, -request.style.shadow_len],
+                shadow_color: [0.0, 0.0, 0.0, 0.5],
+            }));
+        }
+    }
     draws.push(FlatDraw::PreparedU32(FlatPreparedU32 {
-        align: [0.5, 0.5],
-        offset: request.number_xy,
+        align,
+        offset: number_xy,
         color,
         font,
         text: InlineU32Text::new(value),
@@ -96,7 +191,7 @@ pub(crate) fn compose_combo_number(draws: &mut Vec<FlatDraw>, request: &ComboFee
         z: request.style.number_z,
         scale: [scale, scale],
         blend: BlendMode::Alpha,
-        shadow_len: [request.style.shadow_len, -request.style.shadow_len],
+        shadow_len: [number_shadow, -number_shadow],
         shadow_color: [0.0, 0.0, 0.0, 0.5],
     }));
 }
@@ -211,6 +306,7 @@ fn append_sprite(
     z: i16,
 ) {
     draws.push(FlatDraw::Sprite(FlatSprite {
+        vertex_color_encoding: Default::default(),
         center: xy,
         world_z: 0.0,
         size: [
@@ -305,6 +401,7 @@ mod tests {
     ) -> ComboFeedbackRequest<'a> {
         ComboFeedbackRequest {
             style: style(),
+            field_feedback: None,
             show: true,
             milestone_assets: assets,
             milestones,
@@ -317,12 +414,70 @@ mod tests {
             combo_color: [0.1, 0.8, 0.3, 0.9],
             font: Some("combo-font"),
             number_text_slot: 0,
+            label_text_slot: 0,
+            recent_tap_age: None,
         }
     }
 
     fn compose_feedback(draws: &mut Vec<FlatDraw>, request: ComboFeedbackRequest<'_>) {
         compose_combo_milestones(draws, &request);
         compose_combo_number(draws, &request);
+    }
+
+    #[test]
+    fn bitmap_combo_style_replaces_text_font_and_optional_milestones() {
+        use deadsync_core::hud_style::ComboArtworkStyle;
+        static FEEDBACK: FieldFeedbackStyle = FieldFeedbackStyle {
+            combo_artwork: Some(&ComboArtworkStyle {
+                number_font: "fixture-number-font",
+                number_offset: [0.0, 20.0],
+                number_align: [1.0, 1.0],
+                label_texture: "fixture-combo-label",
+                label_size: [96.0, 32.0],
+                label_offset: [6.0, 20.0],
+                label_align: [0.0, 1.0],
+                tint: [1.0; 4],
+                show_miss_combo: false,
+                show_milestones: false,
+                shadow_len: 4.0,
+            }),
+            judgment_y: [0.0; 2],
+            judgment_centered_add: [0.0; 2],
+            combo_y: [0.0; 2],
+            combo_centered_add: [0.0; 2],
+            combo_label: "old label",
+            combo_label_font: "old font",
+            combo_label_y: 0.0,
+            combo_number_zoom: 0.5,
+            combo_number_zoom_step: 0.0,
+            combo_number_zoom_limit: 0,
+            combo_label_zoom: 1.0,
+            combo_pulse_duration: 0.05,
+            combo_pulse_scale: 1.2,
+        };
+        let assets = assets();
+        let milestones = [ActiveComboMilestone {
+            kind: ComboMilestoneKind::Hundred,
+            elapsed: 0.1,
+        }];
+        let mut req = request(&milestones, Some(&assets));
+        req.field_feedback = Some(&FEEDBACK);
+        req.combo = 100;
+        let mut draws = Vec::new();
+        compose_feedback(&mut draws, req);
+        assert_eq!(draws.len(), 3);
+        assert!(
+            matches!(&draws[1], FlatDraw::Sprite(sprite) if sprite.source.texture_key() == Some("fixture-combo-label") && sprite.blend == BlendMode::Alpha)
+        );
+        assert!(
+            matches!(&draws[2], FlatDraw::PreparedU32(number) if number.font == "fixture-number-font" && number.align == [1.0, 1.0] && number.offset == [310.0, 285.0] && number.color == [1.0; 4])
+        );
+        let mut missed = request(&milestones, Some(&assets));
+        missed.field_feedback = Some(&FEEDBACK);
+        missed.miss_combo = 5;
+        draws.clear();
+        compose_feedback(&mut draws, missed);
+        assert!(draws.is_empty());
     }
 
     #[test]

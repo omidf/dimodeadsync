@@ -29,13 +29,13 @@ pub fn run_pad_backend(
         WindowsPadBackend::Wgi => crate::backend::wgi::run(emit_pad, emit_sys, host),
     }
     #[cfg(target_os = "linux")]
-    return crate::backend::evdev::run_pad_only(emit_pad, emit_sys, host);
+    return run_linux_pad_backend(emit_pad, emit_sys, host);
     #[cfg(target_os = "freebsd")]
     {
         let mut emit_pad = emit_pad;
         let mut emit_sys = emit_sys;
         if let Err(err) = crate::backend::hidraw::run(&mut emit_pad, &mut emit_sys, host) {
-            log::warn!("freebsd hidraw unavailable or unusable ({err}); falling back to evdev");
+            deadlib_log::warn!("freebsd hidraw unavailable or unusable ({err}); falling back to evdev");
         }
         return crate::backend::evdev::run_pad_only(emit_pad, emit_sys, host);
     }
@@ -55,6 +55,16 @@ pub fn run_pad_backend(
             std::thread::park();
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+/// Run evdev for controllers only, leaving keyboard input to the window system.
+pub fn run_linux_pad_backend(
+    emit_pad: impl FnMut(PadEvent) + Send + 'static,
+    emit_sys: impl FnMut(GpSystemEvent) + Send + 'static,
+    host: BackendHost,
+) {
+    crate::backend::evdev::run_pad_only(emit_pad, emit_sys, host);
 }
 
 #[cfg(target_os = "linux")]
@@ -101,7 +111,7 @@ pub fn run_windows_backend(
         }
         #[cfg(target_vendor = "win7")]
         WindowsPadBackend::Wgi => {
-            log::warn!("WGI gamepad backend is unavailable in Windows 7 builds; using Raw Input");
+            deadlib_log::warn!("WGI gamepad backend is unavailable in Windows 7 builds; using Raw Input");
             crate::backend::w32_raw_input::run(emit_pad, emit_sys, emit_key, host);
         }
         #[cfg(not(target_vendor = "win7"))]

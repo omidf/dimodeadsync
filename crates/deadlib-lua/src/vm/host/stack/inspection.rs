@@ -79,6 +79,7 @@ impl Vm {
             names.push(id);
             let growth = (names.capacity() - before) * size_of::<StringId>();
             self.programs.note_alloc(growth);
+            self.object_payload_bytes += growth;
         }
         self.gc_new_value(Value::String(id));
         Ok(NativeDebugString::Interned(id))
@@ -210,9 +211,10 @@ impl NativeStack<'_, '_> {
             LocalName::Temporary => Ok(NativeDebugString::Static(b"(*temporary)\0")),
             LocalName::Named(p, proto, local) => {
                 let data = self.call.vm.programs[p].data.clone();
+                let debug = &data.prototypes[proto].debug;
                 self.call
                     .vm
-                    .native_debug_string(p, &data.prototypes[proto].debug.locals[local].name)
+                    .native_debug_string(p, debug.name(&debug.locals()[local].name))
             }
         }
     }
@@ -308,7 +310,7 @@ impl NativeStack<'_, '_> {
             match self.debug_entry(record)? {
                 StackEntry::Tail => (options, Value::Nil, None),
                 StackEntry::Frame(i) => {
-                    let f = match self.call.vm.debug_frames(record.thread)[i].function {
+                    let f = match self.call.vm.debug_frames(record.thread)[i].function() {
                         FrameKind::Lua(id) => Value::Function(id),
                         FrameKind::Native(id) => Value::Native(id),
                     };
@@ -336,12 +338,12 @@ impl NativeStack<'_, '_> {
                 let proto = &data.prototypes[*proto];
                 (
                     self.call.vm.native_debug_string(*p, data.source(proto))?,
-                    if proto.debug.defined[0] == 0 {
+                    if proto.defined[0] == 0 {
                         b"main\0".as_slice()
                     } else {
                         b"Lua\0"
                     },
-                    proto.debug.defined.map(|n| n as i32),
+                    proto.defined.map(|n| n as i32),
                 )
             } else if tail {
                 (
@@ -377,7 +379,7 @@ impl NativeStack<'_, '_> {
                         self.call.vm.debug_frames(record.thread)[i]
                             .pc()
                             .saturating_sub(1)
-                            .min(proto.lines.len() - 1),
+                            .min(proto.metadata().len() - 1),
                     ) as i32
                 }
                 _ => -1,
@@ -395,7 +397,7 @@ impl NativeStack<'_, '_> {
                 let vm = &self.call.vm;
                 vm.debug_name(record.thread, i).map(|(_, kind)| {
                     let caller = vm.debug_frames(record.thread)[i - 1];
-                    let FrameKind::Lua(id) = caller.function else {
+                    let FrameKind::Lua(id) = caller.function() else {
                         unreachable!("debug name has Lua caller")
                     };
                     let c = &vm.functions[slot_index(id.0)];
@@ -410,9 +412,14 @@ impl NativeStack<'_, '_> {
                 })
             });
             if let Some((p, proto, pc, data, kind)) = name {
-                let calls = &data.prototypes[proto].debug.calls;
+                let debug = &data.prototypes[proto].debug;
+                let calls = debug.calls();
                 let call = &calls[calls.binary_search_by_key(&pc, |c| c.pc).unwrap()];
-                info.name = Some(Some(self.call.vm.native_debug_string(p, &call.name)?));
+                info.name = Some(Some(
+                    self.call
+                        .vm
+                        .native_debug_string(p, data.prototypes[proto].call_name(call))?,
+                ));
                 info.name_what = Some(match kind {
                     b"global" => b"global\0",
                     b"local" => b"local\0",
@@ -432,7 +439,9 @@ impl NativeStack<'_, '_> {
         if options.contains(&b'L') {
             let lines = if let Some((_, p, data)) = &code {
                 let table = self.call.vm.new_table();
-                for &line in &data.prototypes[*p].debug.active_lines {
+                let prototype = &data.prototypes[*p];
+                for &raw in prototype.debug.active_lines() {
+                    let line = prototype.adjust_line(raw);
                     self.call.vm.raw_set(
                         table,
                         Value::Number(f64::from(line)),

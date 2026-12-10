@@ -5,7 +5,7 @@
 //! long as the VM reports that the table's keyed entries are unchanged, so a
 //! frame in which nothing wrote to an actor does not read its table again.
 use super::*;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 
 /// One of the fields below.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,6 +90,7 @@ fields! {
     plain STATE_MAX_H_PRE_ZOOM = "__songlua_state_max_h_pre_zoom",
     plain STATE_MAX_DIMENSION_USES_ZOOM = "__songlua_state_max_dimension_uses_zoom",
     plain STATE_DECODE_MOVIE = "__songlua_state_decode_movie",
+    native STATE_MOVIE_POSITION_SECONDS = "__songlua_state_movie_position_seconds",
     native STATE_TEXTURE_FILTERING = "__songlua_state_texture_filtering",
     native STATE_TEXTURE_WRAPPING = "__songlua_state_texture_wrapping",
     plain STATE_EFFECT_TIMER = "__songlua_state_effect_timer",
@@ -129,6 +130,7 @@ fields! {
     plain UPDATE_PREVIOUS = "__songlua_update_previous",
     plain UPDATE_FUNCTION = "__songlua_update_function",
     plain STATE_SPIN = "__songlua_state_spin",
+    plain STATE_MOTION_CLOCK = "__songlua_state_motion_clock",
 }
 
 const WORDS: usize = 2;
@@ -225,59 +227,8 @@ fn check(call: &mut HostCall<'_>, table: TableId, field: Field, value: Value) ->
     Ok(())
 }
 
-/// `table[field]` without metamethods. A table that is an owned actor answers
-/// from what it is known to hold; any other table is read.
-pub(super) fn get(call: &mut HostCall<'_>, table: TableId, field: Field) -> Result<Value, Error> {
-    let version = call.raw_fields_version(table)?;
-    let Some(actor) = call.store().actors.get_mut(&table) else {
-        return call.raw_table_get_static(table, field.name().as_bytes());
-    };
-    if let Some(value) = actor.known.at(table, version).find(field) {
-        check(call, table, field, value)?;
-        return Ok(value);
-    }
-    let value = call.raw_table_get_static(table, field.name().as_bytes())?;
-    // The read ran no Lua, so the version still describes the table.
-    if let Some(actor) = call.store().actors.get_mut(&table) {
-        actor.known.at(table, version).record(field, value);
-    }
-    Ok(value)
-}
-
-/// `get` for several fields of one table. The fields are read together, so
-/// nothing may write to the table between the reads this replaces.
-pub(super) fn get_all<const N: usize>(
-    call: &mut HostCall<'_>,
-    table: TableId,
-    fields: [Field; N],
-) -> Result<[Value; N], Error> {
-    let version = call.raw_fields_version(table)?;
-    let mut values = [Value::Nil; N];
-    if let Some(actor) = call.store().actors.get_mut(&table) {
-        let known = actor.known.at(table, version);
-        let mut remembered = true;
-        for (value, field) in values.iter_mut().zip(fields) {
-            match known.find(field) {
-                Some(found) => *value = found,
-                None => remembered = false,
-            }
-        }
-        if remembered {
-            for (value, field) in values.iter().zip(fields) {
-                check(call, table, field, *value)?;
-            }
-            return Ok(values);
-        }
-    }
-    for (value, field) in values.iter_mut().zip(fields) {
-        *value = get(call, table, field)?;
-    }
-    Ok(values)
-}
-
 /// Many reads of one table's fields. What the actor knows of its table is
-/// held here meanwhile, so each read is `get` without finding the actor
-/// again; `finish` hands it back.
+/// held here meanwhile and returned by `finish`.
 ///
 /// The table's version is asked when the reader is made and again by
 /// `refresh`. In between, the caller must not run Lua or write to the table,
@@ -286,8 +237,7 @@ pub(super) struct Reader {
     table: TableId,
     // `None` for a table that is not an owned actor.
     known: Option<Known>,
-    version: u32,
-    // The fields known not to be in the table at `version`.
+    // The fields known absent at the version established by refresh.
     absent: [u64; WORDS],
 }
 impl Reader {
@@ -300,7 +250,6 @@ impl Reader {
         let mut reader = Self {
             table,
             known,
-            version: 0,
             absent: [0; WORDS],
         };
         reader.refresh(call)?;
@@ -308,19 +257,12 @@ impl Reader {
     }
     /// Ask the table's version again, after something that may have run Lua.
     pub(super) fn refresh(&mut self, call: &mut HostCall<'_>) -> Result<(), Error> {
-        if self.known.is_some() {
-            self.version = call.raw_fields_version(self.table)?;
+        if let Some(known) = &mut self.known {
+            let version = call.raw_fields_version(self.table)?;
+            known.at(self.table, version);
+            self.absent = std::array::from_fn(|word| known.read[word] & !known.present[word]);
         }
-        self.note_absent();
         Ok(())
-    }
-    fn note_absent(&mut self) {
-        self.absent = match &self.known {
-            Some(known) if known.table == Some(self.table) && known.version == self.version => {
-                std::array::from_fn(|word| known.read[word] & !known.present[word])
-            }
-            _ => [0; WORDS],
-        };
     }
     /// Skip a section only after every field it reads was found absent at
     /// this version. Unknown fields and any present value keep the full read.
@@ -356,8 +298,6 @@ impl Reader {
     #[inline(never)]
     fn lookup(&mut self, call: &mut HostCall<'_>, field: Field) -> Result<Value, Error> {
         if let Some(known) = &self.known
-            && known.table == Some(self.table)
-            && known.version == self.version
             && let Some(value) = known.find(field)
         {
             check(call, self.table, field, value)?;
@@ -365,11 +305,13 @@ impl Reader {
         }
         let value = call.raw_table_get_static(self.table, field.name().as_bytes())?;
         if let Some(known) = &mut self.known {
-            // The read ran no Lua, so the version still describes the table.
-            self.version = call.raw_fields_version(self.table)?;
-            known.at(self.table, self.version).record(field, value);
+            // Raw reads leave the version established by refresh unchanged.
+            known.record(field, value);
+            if value == Value::Nil {
+                let (word, bit) = field.bit();
+                self.absent[word] |= bit;
+            }
         }
-        self.note_absent();
         Ok(value)
     }
     /// Give the actor back what it knows. Without this the actor merely
@@ -391,7 +333,7 @@ mod tests {
     fn the_live_pose_owns_exactly_the_native_state_properties() {
         // The names the state read skipped during playback before fields had
         // identities. A field is native exactly when it is one of them.
-        const OWNED: [&str; 39] = [
+        const OWNED: [&str; 40] = [
             "aux",
             "basezoom",
             "basezoom_x",
@@ -414,6 +356,7 @@ mod tests {
             "halign",
             "mask_dest",
             "mask_source",
+            "movie_position_seconds",
             "quaternion",
             "rot_x_deg",
             "rot_y_deg",

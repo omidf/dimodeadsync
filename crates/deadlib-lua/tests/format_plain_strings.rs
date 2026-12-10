@@ -80,6 +80,65 @@ fn plain_s_in_multi_argument_formats_preserves_coercion_and_other_specifiers() {
 }
 
 #[test]
+fn cached_plain_fields_handle_binary_literals_and_argument_lengths() {
+    let actual = string_results(
+        br#"
+        local format = 'a\0<%s>%s<b>'
+        local short = string.rep('x', 98) .. '\0'
+        local long = short .. 'z'
+        local first = string.format(format, short, long)
+        local second = string.format(format, long, short)
+        local repeat_first = string.format(format, short, long, 'extra')
+        assert(first == repeat_first)
+        return first, second, string.format(format, 35, 'end')
+    "#,
+    );
+    let mut first = b"a\0<".to_vec();
+    first.extend_from_slice(&[b'x'; 98]);
+    first.push(b'>');
+    first.extend_from_slice(&[b'x'; 98]);
+    first.extend_from_slice(b"\0z<b>");
+    let mut second = b"a\0<".to_vec();
+    second.extend_from_slice(&[b'x'; 98]);
+    second.extend_from_slice(b"\0z>");
+    second.extend_from_slice(&[b'x'; 98]);
+    second.extend_from_slice(b"<b>");
+    assert_eq!(actual, [first, second, b"a\0<35>end<b>".to_vec()]);
+}
+
+#[test]
+fn one_plain_field_can_reuse_a_plan_for_long_binary_strings() {
+    let actual = string_results(
+        br#"
+        local fmt = '<%s>'
+        local short = string.format(fmt, 'small')
+        local long = string.rep('a', 800)..'\0b'
+        return short, string.format(fmt, long), string.format('%s', long)
+        "#,
+    );
+    let mut long = vec![b'a'; 800];
+    long.extend_from_slice(b"\0b");
+    let mut framed = vec![b'<'];
+    framed.extend_from_slice(&long);
+    framed.push(b'>');
+    assert_eq!(actual, [b"<small>".to_vec(), framed, long]);
+}
+
+#[test]
+fn plain_s_matches_generic_integer_coercion() {
+    let actual = string_results(
+        br#"
+        local n, m = -99999999999999, 99999999999999
+        return string.format('%s|%s|%s', n, m, -0),
+               string.format('%s|%s|%s', 1e14, 1.5, 0),
+               string.format('%s', n)..'|'..string.format('%s', m)..'|'..string.format('%s', -0),
+               string.format('%s', 1e14)..'|'..string.format('%s', 1.5)..'|'..string.format('%s', 0)
+        "#,
+    );
+    assert_eq!(actual[..2], actual[2..]);
+}
+
+#[test]
 fn plain_s_preserves_bad_argument_errors_and_subsequent_calls() {
     assert_eq!(
         string_results(

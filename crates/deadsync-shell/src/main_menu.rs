@@ -4,10 +4,19 @@ use deadsync_online::arrowcloud::{
 use deadsync_online::groovestats::{
     ConnectionError as GrooveError, ConnectionStatus as GrooveStatus,
 };
-use deadsync_theme_simply_love::views::{
+use deadsync_theme::main_menu::{
     MainMenuArrowCloudError, MainMenuArrowCloudStatus, MainMenuGrooveError, MainMenuGrooveStatus,
-    MainMenuRuntimeView, MainMenuSmxConflictView,
+    MainMenuRuntimeView as SharedMainMenuRuntimeView, MainMenuSmxConflictView,
 };
+use std::sync::{Arc, LazyLock};
+
+static INSTALLED_VERSION: LazyLock<Arc<str>> =
+    LazyLock::new(|| Arc::from(deadsync_version::current().to_string()));
+
+pub(crate) type MainMenuRuntimeView = SharedMainMenuRuntimeView<
+    deadsync_config::theme::GameFlag,
+    deadsync_config::coin::CoinMode,
+>;
 
 const fn arrowcloud_status(status: ArrowCloudStatus) -> MainMenuArrowCloudStatus {
     match status {
@@ -44,7 +53,7 @@ const fn groove_status(boogie: bool, status: GrooveStatus) -> MainMenuGrooveStat
     }
 }
 
-pub(crate) fn runtime_view(credits: u32) -> MainMenuRuntimeView {
+pub(crate) fn runtime_view(coin_balance: u32) -> MainMenuRuntimeView {
     let (game, coin, allow_shutdown_host, dedicated_three_key_nav, smx_input, show_local_ip) = {
         let config = deadsync_config::runtime::get();
         (
@@ -69,12 +78,16 @@ pub(crate) fn runtime_view(credits: u32) -> MainMenuRuntimeView {
         (smx_input && deadsync_smx::conflict_warning_active()).then_some(MainMenuSmxConflictView {
             color_rgb: deadsync_smx::CONFLICT_WARNING_RGB,
         });
+    let credits = coin_balance / u32::from(coin.coins_per_credit);
 
     MainMenuRuntimeView {
         game,
         coin_mode: coin.mode,
+        installed_version: Arc::clone(&INSTALLED_VERSION),
         event_mode: coin.event_mode(),
         credits,
+        credit_remainder: (coin_balance % u32::from(coin.coins_per_credit)) as u8,
+        coins_per_credit: coin.coins_per_credit,
         can_start: !matches!(coin.mode, deadsync_config::coin::CoinMode::Pay) || credits > 0,
         allow_shutdown_host,
         dedicated_three_key_nav,

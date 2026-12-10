@@ -7,7 +7,7 @@
 
 use crate::act;
 use crate::screens::components::shared::screen_bar;
-use deadlib_assets::AssetManager;
+use deadlib_assets::AssetView;
 use deadlib_present::actors::Actor;
 use deadlib_present::font;
 use deadlib_present::space::{screen_height, screen_width};
@@ -79,7 +79,7 @@ fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
 }
 
-pub fn push(actors: &mut Vec<Actor>, chip: &RequestChip<'_>, accent: [f32; 4], assets: &AssetManager) {
+pub fn push(actors: &mut Vec<Actor>, chip: &RequestChip<'_>, accent: [f32; 4], assets: &dyn AssetView) {
     let count = chip.count.to_string();
     let label = crate::i18n::tr(
         "RequestChip",

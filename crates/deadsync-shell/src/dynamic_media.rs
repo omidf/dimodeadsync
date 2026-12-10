@@ -1,4 +1,4 @@
-use deadlib_assets::AssetManager;
+use crate::graphics::RenderAssets;
 use deadlib_assets::dynamic;
 use deadlib_render::{Backend, Texture as RendererTexture};
 use deadlib_render_core::TextureHandle;
@@ -17,15 +17,17 @@ use deadsync_assets::media_cache;
 use deadsync_chart::{SongBackgroundChange, SongData};
 use deadsync_profile as profile_data;
 use deadsync_profile::compat as profile;
-use log::{debug, warn};
-use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
+use deadsync_theme::main_menu::MenuBackgroundMovie;
+use deadsync_theme::select_music::{WHEEL_OUTGOING_BANNERS, WheelBannerFade};
+use deadlib_log::{debug, warn};
+use deadlib_hash::{FxHashMap, FxHashSet};
+use deadlib_collection::SmallVec;
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Lazily started, session-owned transport for blocking media preparation.
@@ -178,8 +180,14 @@ struct BannerVideoPrepJob {
     looped: bool,
 }
 
+pub(crate) fn banner_cache_options() -> dynamic::BannerCacheOptions {
+    dynamic::BannerCacheOptions {
+        enabled: deadsync_config::runtime::get().banner_cache,
+    }
+}
+
 fn run_banner_video_prep(job: BannerVideoPrepJob) -> BannerVideoPrepResult {
-    prepare_banner_video(job.key, job.path, job.looped)
+    prepare_banner_video(job.key, job.path, job.looped, banner_cache_options())
 }
 
 struct GameplayBackgroundPrepJob {
@@ -194,6 +202,18 @@ fn run_gameplay_background_prep(job: GameplayBackgroundPrepJob) -> GameplayBackg
 struct DynamicBannerState {
     key: Arc<str>,
     path: PathBuf,
+}
+
+struct OutgoingBanner {
+    key: Arc<str>,
+    replaced_at: Instant,
+    lifetime: Duration,
+}
+
+impl OutgoingBanner {
+    fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.replaced_at)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +241,8 @@ impl BannerVideoPrepState {
 struct SongLuaVideoState {
     player: video::Player,
     upload_handle: TextureHandle,
+    position_seconds: f32,
+    looped: bool,
 }
 
 const MAX_CACHED_BANNER_VIDEO_PATHS: usize = 8;
@@ -347,8 +369,15 @@ fn sync_bg_video_timing(state: &mut DynamicBackgroundState, timing: BgVideoTimin
     }
 }
 
+struct UiBackground {
+    movie: Option<MenuBackgroundMovie>,
+    key: Option<Arc<str>>,
+    visible: bool,
+}
+
 pub struct DynamicMedia {
     current_dynamic_banner: Option<DynamicBannerState>,
+    outgoing_banners: SmallVec<[OutgoingBanner; WHEEL_OUTGOING_BANNERS]>,
     active_banner_videos: FxHashMap<String, DynamicVideoState>,
     /// Screen-local banner preparation states. Entries are retained after a
     /// failure only while that exact path/mode remains desired, preventing
@@ -361,6 +390,7 @@ pub struct DynamicMedia {
     dynamic_pack_banner_keys: FxHashSet<String>,
     wheel_item_background_keys: TextureKeySetReconciler,
     current_dynamic_background: Option<DynamicBackgroundState>,
+    ui_background: Option<UiBackground>,
     active_song_lua_videos: FxHashMap<String, SongLuaVideoState>,
     failed_song_lua_video_keys: FxHashSet<String>,
     gameplay_background_keys: TextureKeySetReconciler,
@@ -376,6 +406,7 @@ impl DynamicMedia {
     pub fn new() -> Self {
         Self {
             current_dynamic_banner: None,
+            outgoing_banners: SmallVec::new(),
             active_banner_videos: FxHashMap::default(),
             banner_video_preps: FxHashMap::default(),
             banner_video_prep: MediaPrepWorker::new(
@@ -391,6 +422,7 @@ impl DynamicMedia {
             dynamic_pack_banner_keys: FxHashSet::default(),
             wheel_item_background_keys: TextureKeySetReconciler::default(),
             current_dynamic_background: None,
+            ui_background: None,
             active_song_lua_videos: FxHashMap::default(),
             failed_song_lua_video_keys: FxHashSet::default(),
             gameplay_background_keys: TextureKeySetReconciler::default(),
@@ -408,11 +440,11 @@ impl DynamicMedia {
         }
     }
 
-    pub fn preload_profile_avatars(&mut self, assets: &mut AssetManager, backend: &mut Backend) {
+    pub fn preload_profile_avatars(&mut self, assets: &mut RenderAssets, backend: &mut Backend) {
         let profile = profile::get();
         for p in profile::scan_local_profiles() {
             if let Some(path) = p.avatar_path {
-                media_cache::ensure_banner_texture(assets, backend, &path);
+                media_cache::ensure_banner_texture(assets, backend, &path, banner_cache_options);
                 self.preloaded_profile_avatar_keys
                     .insert(path.to_string_lossy().into_owned());
             }
@@ -420,7 +452,8 @@ impl DynamicMedia {
         self.set_profile_avatar(assets, backend, profile.avatar_path);
     }
 
-    pub fn destroy_assets(&mut self, assets: &mut AssetManager, backend: &mut Backend) {
+    pub fn destroy_assets(&mut self, assets: &mut RenderAssets, backend: &mut Backend) {
+        self.ui_background = None;
         let mut keys: Vec<String> = Vec::with_capacity(
             self.active_banner_videos
                 .len()
@@ -434,6 +467,7 @@ impl DynamicMedia {
         if let Some(state) = self.current_dynamic_banner.take() {
             keys.push(state.key.to_string());
         }
+        keys.extend(self.outgoing_banners.drain(..).map(|banner| banner.key.to_string()));
         keys.extend(self.active_banner_videos.drain().map(|(key, state)| {
             retire_dynamic_video_state(state);
             key
@@ -473,13 +507,9 @@ impl DynamicMedia {
         }
     }
 
-    pub fn destroy_banner(&mut self, assets: &mut AssetManager, backend: &mut Backend) {
-        self.destroy_current_dynamic_banner(assets, backend);
-    }
-
     pub fn set_cdtitle(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         path_opt: Option<PathBuf>,
     ) -> Option<Arc<str>> {
@@ -492,7 +522,10 @@ impl DynamicMedia {
             }
 
             self.destroy_current_dynamic_cdtitle(assets, backend);
-            match create_cdtitle_texture(assets, backend, &path) {
+            let cache_options = dynamic::BannerCacheOptions {
+                enabled: deadsync_config::runtime::get().cdtitle_cache,
+            };
+            match create_cdtitle_texture(assets, backend, &path, cache_options) {
                 Ok(key) => {
                     let key = Arc::<str>::from(key);
                     self.current_dynamic_cdtitle = Some((key.clone(), path));
@@ -520,11 +553,11 @@ impl DynamicMedia {
 
     pub fn set_pack_banner(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         path_opt: Option<PathBuf>,
     ) {
-        let banner_cache_opts = media_cache::banner_cache_options();
+        let banner_cache_opts = banner_cache_options();
         if let Some(path) = path_opt {
             if self
                 .current_dynamic_pack_banner
@@ -560,7 +593,7 @@ impl DynamicMedia {
                 return;
             }
 
-            match create_inserted_banner_texture(assets, backend, &path) {
+            match create_inserted_banner_texture(assets, backend, &path, banner_cache_opts) {
                 Ok(key) => {
                     if banner_cache_opts.enabled {
                         self.dynamic_pack_banner_keys.insert(key.clone());
@@ -587,14 +620,14 @@ impl DynamicMedia {
 
     pub fn set_wheel_item_backgrounds(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         paths: Vec<PathBuf>,
     ) {
         let mut release_keys =
             self.wheel_item_background_keys
                 .reconcile_paths(paths.iter(), |path| {
-                    media_cache::ensure_banner_texture(assets, backend, path);
+                    media_cache::ensure_banner_texture(assets, backend, path, banner_cache_options);
                 });
         for key in release_keys.drain(..) {
             self.release_texture_key(assets, backend, key);
@@ -602,53 +635,109 @@ impl DynamicMedia {
         self.wheel_item_background_keys.recycle_stale(release_keys);
     }
 
-    pub fn set_banner(
-        &mut self,
-        assets: &mut AssetManager,
-        backend: &mut Backend,
-        path_opt: Option<PathBuf>,
-    ) -> Arc<str> {
-        const FALLBACK_KEY: &str = "banner1.png";
+    pub(crate) fn loaded_banner_key(&self) -> Option<&Arc<str>> {
+        self.current_dynamic_banner.as_ref().map(|banner| &banner.key)
+    }
 
-        if let Some(path) = path_opt {
-            let key = path_texture_key(&path);
-            if let Some(current) = self.current_dynamic_banner.as_ref()
-                && current.path == path
-                && assets.has_texture_key(&current.key)
-            {
-                return current.key.clone();
+    pub(crate) fn outgoing_banner_views(
+        &self,
+        now: Instant,
+    ) -> [Option<WheelBannerFade<'_>>; WHEEL_OUTGOING_BANNERS] {
+        std::array::from_fn(|index| {
+            let banner = self.outgoing_banners.get(index)?;
+            let elapsed = banner.elapsed(now);
+            (elapsed < banner.lifetime).then_some(WheelBannerFade {
+                texture: &banner.key,
+                elapsed_seconds: elapsed.as_secs_f32(),
+            })
+        })
+    }
+
+    /// Retire expired banner textures, or all outgoing textures when changing screens.
+    pub(crate) fn expire_outgoing_banners(
+        &mut self,
+        assets: &mut RenderAssets,
+        backend: &mut Backend,
+        now: Option<Instant>,
+    ) {
+        // Replacement time and lifetime are ordered within a wheel visit.
+        while self.outgoing_banners.first().is_some_and(|banner| {
+            now.is_none_or(|now| banner.elapsed(now) >= banner.lifetime)
+        }) {
+            let banner = self.outgoing_banners.remove(0);
+            self.release_texture_key(assets, backend, banner.key);
+        }
+    }
+
+    pub(crate) fn set_banner(
+        &mut self,
+        assets: &mut RenderAssets,
+        backend: &mut Backend,
+        path: Option<PathBuf>,
+        fade_lifetime: Option<Duration>,
+    ) -> Option<Arc<str>> {
+        if let Some(current) = self.current_dynamic_banner.as_ref()
+            && Some(current.path.as_path()) == path.as_deref()
+            && assets.has_texture_key(&current.key)
+        {
+            return Some(current.key.clone());
+        }
+        let previous = self.current_dynamic_banner.take();
+        let outgoing = match (previous, fade_lifetime) {
+            (Some(previous), Some(lifetime)) => Some((previous.key, lifetime)),
+            (Some(previous), None) => {
+                self.release_texture_key(assets, backend, previous.key);
+                None
             }
-            self.destroy_current_dynamic_banner(assets, backend);
-            match set_banner_texture_for_path(assets, backend, &path) {
-                Ok(key) => {
-                    let key = Arc::<str>::from(key);
-                    self.current_dynamic_banner = Some(DynamicBannerState {
-                        key: key.clone(),
-                        path,
-                    });
-                    key
-                }
+            (None, _) => None,
+        };
+        self.current_dynamic_banner = path.and_then(|path| self.load_dynamic_banner(assets, backend, path));
+        if let Some((key, lifetime)) = outgoing {
+            let evicted = (self.outgoing_banners.len() == WHEEL_OUTGOING_BANNERS)
+                .then(|| self.outgoing_banners.remove(0));
+            self.outgoing_banners.push(OutgoingBanner {
+                key,
+                replaced_at: Instant::now(),
+                lifetime,
+            });
+            if let Some(evicted) = evicted {
+                self.release_texture_key(assets, backend, evicted.key);
+            }
+        }
+        self.loaded_banner_key().cloned()
+    }
+
+    fn load_dynamic_banner(
+        &self,
+        assets: &mut RenderAssets,
+        backend: &mut Backend,
+        path: PathBuf,
+    ) -> Option<DynamicBannerState> {
+        let key = path_texture_key(&path);
+        let reusable = self.outgoing_banners.iter().find(|banner| {
+            banner.key.as_ref() == key && assets.has_texture_key(&banner.key)
+        });
+        let key = if let Some(banner) = reusable {
+            Arc::clone(&banner.key)
+        } else {
+            match set_banner_texture_for_path(assets, backend, &path, banner_cache_options()) {
+                Ok(key) => Arc::from(key),
                 Err(DynamicImageTextureError::Load(e)) => {
-                    warn!(
-                        "Failed to load banner '{}': {e}. Using fallback.",
-                        path.display()
-                    );
-                    Arc::<str>::from(FALLBACK_KEY)
+                    warn!("Failed to load banner '{}': {e}. Using fallback.", path.display());
+                    return None;
                 }
                 Err(DynamicImageTextureError::Create(e)) => {
                     warn!("Failed to create GPU texture for banner '{key}': {e}. Using fallback.");
-                    Arc::<str>::from(FALLBACK_KEY)
+                    return None;
                 }
             }
-        } else {
-            self.destroy_current_dynamic_banner(assets, backend);
-            Arc::<str>::from(FALLBACK_KEY)
-        }
+        };
+        Some(DynamicBannerState { key, path })
     }
 
     pub fn sync_active_banner_video(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         desired_path: Option<&Path>,
         looped: bool,
@@ -685,7 +774,7 @@ impl DynamicMedia {
 
     pub fn sync_active_banner_videos(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         desired_paths: &[&Path],
         looped: bool,
@@ -742,9 +831,97 @@ impl DynamicMedia {
                 });
     }
 
+    pub fn sync_ui_background(
+        &mut self,
+        assets: &mut RenderAssets,
+        backend: &mut Backend,
+        movie: Option<MenuBackgroundMovie>,
+        now: f32,
+    ) {
+        if self
+            .ui_background
+            .as_ref()
+            .is_none_or(|current| current.movie != movie)
+        {
+            self.destroy_current_dynamic_background(assets, backend);
+            self.reset_pending_gameplay_background();
+            self.failed_gameplay_background_key = None;
+            let key = movie.map(|movie| {
+                let path = deadsync_assets::resolve_asset_path(movie.path);
+                let key = path_texture_key(&path);
+                let upload_handle = assets.reserve_texture_handle(key.clone());
+                self.submit_gameplay_background_prep(&path);
+                let ui_key = Arc::<str>::from(key.as_str());
+                self.current_dynamic_background = Some(DynamicBackgroundState::new(
+                    key,
+                    upload_handle,
+                    path,
+                    None,
+                    now,
+                    movie.rate,
+                ));
+                ui_key
+            });
+            self.ui_background = Some(UiBackground {
+                movie,
+                key,
+                visible: false,
+            });
+        }
+        let (Some(movie), Some(ui)) = (movie, self.ui_background.as_mut()) else {
+            return;
+        };
+        let Some(key) = ui.key.as_ref().filter(|key| {
+            !ui.visible && self.failed_gameplay_background_key.as_deref() != Some(key.as_ref())
+        }) else {
+            return;
+        };
+        if self
+            .current_dynamic_background
+            .as_ref()
+            .is_some_and(|state| state.video.is_some())
+        {
+            if assets.has_uploaded_texture_key(key) {
+                ui.visible = true;
+                debug!(
+                    "UI background movie '{}' at {}x, video_active=true",
+                    movie.path, movie.rate
+                );
+            }
+            return;
+        }
+        let key = Arc::clone(key);
+        self.drain_gameplay_background_preps(
+            assets,
+            backend,
+            &key,
+            BgVideoTiming {
+                current_sec: now,
+                start_sec: Some(now),
+                rate: movie.rate,
+            },
+        );
+        if !self.pending_gameplay_background_preps.contains(key.as_ref())
+            && self.failed_gameplay_background_key.as_deref() != Some(key.as_ref())
+            && let Some(state) = self.current_dynamic_background.as_ref()
+            && state.video.is_none()
+        {
+            let path = state.path.clone();
+            self.submit_gameplay_background_prep(&path);
+        }
+    }
+
+    pub fn ui_background_key(&self) -> Option<&Arc<str>> {
+        self.ui_background
+            .as_ref()
+            .filter(|background| background.visible)?
+            .key
+            .as_ref()
+    }
+
     pub fn set_background(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         path_opt: Option<PathBuf>,
         video_started_at_sec: f32,
@@ -752,6 +929,7 @@ impl DynamicMedia {
     ) -> Cow<'static, str> {
         const FALLBACK_KEY: &str = "__black";
 
+        self.ui_background = None;
         self.failed_gameplay_background_key = None;
         self.reset_pending_gameplay_background();
 
@@ -887,7 +1065,7 @@ impl DynamicMedia {
 
     pub fn sync_gameplay_background(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         desired_path: Option<&Path>,
         desired_key: Option<&str>,
@@ -1053,7 +1231,7 @@ impl DynamicMedia {
 
     pub fn sync_active_song_lua_videos(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         paths: &[PathBuf],
     ) {
@@ -1104,6 +1282,8 @@ impl DynamicMedia {
                         SongLuaVideoState {
                             player: prepared.player,
                             upload_handle,
+                            position_seconds: 0.0,
+                            looped: true,
                         },
                     );
                 }
@@ -1120,7 +1300,7 @@ impl DynamicMedia {
 
     pub fn set_gameplay_background_paths(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         song: &SongData,
         gameplay_background_changes: &[SongBackgroundChange],
@@ -1134,7 +1314,7 @@ impl DynamicMedia {
         self.gameplay_background_keys.recycle_stale(stale);
     }
 
-    pub fn clear_gameplay_backgrounds(&mut self, assets: &mut AssetManager, backend: &mut Backend) {
+    pub fn clear_gameplay_backgrounds(&mut self, assets: &mut RenderAssets, backend: &mut Backend) {
         self.destroy_current_dynamic_background(assets, backend);
         for (key, state) in std::mem::take(&mut self.active_song_lua_videos) {
             retire_video_player(state.player);
@@ -1152,7 +1332,7 @@ impl DynamicMedia {
 
     pub fn set_profile_avatar(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         path_opt: Option<PathBuf>,
     ) {
@@ -1162,7 +1342,7 @@ impl DynamicMedia {
 
     pub fn set_profile_avatar_for_side(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         side: profile_data::PlayerSide,
         path_opt: Option<PathBuf>,
@@ -1179,7 +1359,7 @@ impl DynamicMedia {
             }
             self.destroy_current_profile_avatar_for_side(assets, backend, side);
             let key = path.to_string_lossy().into_owned();
-            media_cache::ensure_banner_texture(assets, backend, &path);
+            media_cache::ensure_banner_texture(assets, backend, &path, banner_cache_options);
             self.current_profile_avatars[ix] = Some((key.clone(), path));
             if assets.has_texture_key(&key) {
                 profile::set_avatar_texture_key_for_side(side, Some(key));
@@ -1204,7 +1384,7 @@ impl DynamicMedia {
 
     pub fn queue_video_frames(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         gameplay_time_sec: Option<f32>,
         ui_time_sec: f32,
     ) {
@@ -1217,7 +1397,7 @@ impl DynamicMedia {
                 .map_or(0.0, |start| start.elapsed().as_secs_f32());
             if let Some(frame) = video.player.take_due_frame(play_time) {
                 video.started_at.get_or_insert_with(Instant::now);
-                assets.queue_video_frame_upload(video.upload_handle, frame);
+                queue_video_frame_upload(assets, video.upload_handle, frame);
             }
         }
 
@@ -1229,18 +1409,44 @@ impl DynamicMedia {
             if let Some(video) = state.video.as_mut()
                 && let Some(frame) = video.take_due_frame(play_time)
             {
-                assets.queue_video_frame_upload(state.upload_handle, frame);
+                queue_video_frame_upload(assets, state.upload_handle, frame);
             }
         }
+    }
 
-        let song_lua_play_time = gameplay_time_sec.unwrap_or(0.0).max(0.0);
-        for state in self.active_song_lua_videos.values_mut() {
-            if assets.has_pending_texture_upload_handle(state.upload_handle) {
-                continue;
+    pub fn queue_song_lua_video_frame(
+        &mut self,
+        assets: &mut RenderAssets,
+        path: &Path,
+        position_seconds: f32,
+        looped: bool,
+    ) {
+        let key = path.to_string_lossy();
+        let Some(state) = self.active_song_lua_videos.get_mut(key.as_ref()) else {
+            return;
+        };
+        if !position_seconds.is_finite() {
+            return;
+        }
+        let position_seconds = position_seconds.max(0.0);
+        if position_seconds < state.position_seconds || looped != state.looped {
+            match video::open_player(path, looped) {
+                Ok(player) => retire_video_player(std::mem::replace(&mut state.player, player)),
+                Err(error) => {
+                    warn!(
+                        "Failed to seek song Lua movie '{}': {error}",
+                        path.display()
+                    );
+                    return;
+                }
             }
-            if let Some(frame) = state.player.take_due_frame(song_lua_play_time) {
-                assets.queue_video_frame_upload(state.upload_handle, frame);
-            }
+        }
+        state.position_seconds = position_seconds;
+        state.looped = looped;
+        if !assets.has_pending_texture_upload_handle(state.upload_handle)
+            && let Some(frame) = state.player.take_due_frame(position_seconds)
+        {
+            queue_video_frame_upload(assets, state.upload_handle, frame);
         }
     }
 
@@ -1249,6 +1455,7 @@ impl DynamicMedia {
         self.current_dynamic_banner
             .as_ref()
             .is_some_and(|state| state.key.as_ref() == key)
+            || self.outgoing_banners.iter().any(|banner| banner.key.as_ref() == key)
             || self.active_banner_videos.contains_key(key)
             || self
                 .current_dynamic_cdtitle
@@ -1278,7 +1485,7 @@ impl DynamicMedia {
     #[inline(always)]
     fn take_releasable_texture(
         &self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         key: &str,
     ) -> Option<(TextureHandle, RendererTexture)> {
         if self.texture_key_in_use(key) {
@@ -1290,7 +1497,7 @@ impl DynamicMedia {
 
     fn release_texture_key(
         &self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         key: impl AsRef<str>,
     ) {
@@ -1299,15 +1506,9 @@ impl DynamicMedia {
         }
     }
 
-    fn destroy_current_dynamic_banner(&mut self, assets: &mut AssetManager, backend: &mut Backend) {
-        if let Some(state) = self.current_dynamic_banner.take() {
-            self.release_texture_key(assets, backend, state.key);
-        }
-    }
-
     fn destroy_current_dynamic_cdtitle(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
     ) {
         if let Some((key, _)) = self.current_dynamic_cdtitle.take() {
@@ -1317,9 +1518,10 @@ impl DynamicMedia {
 
     fn destroy_current_dynamic_background(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
     ) {
+        self.ui_background = None;
         if let Some(state) = self.current_dynamic_background.take() {
             self.release_texture_key(assets, backend, retire_dynamic_background_state(state));
         }
@@ -1381,7 +1583,7 @@ impl DynamicMedia {
 
     fn drain_banner_video_preps(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         desired_path: Option<&Path>,
         looped: bool,
     ) {
@@ -1431,7 +1633,7 @@ impl DynamicMedia {
 
     fn drain_banner_video_preps_multi(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         desired_paths: &[&Path],
         looped: bool,
     ) {
@@ -1497,7 +1699,7 @@ impl DynamicMedia {
 
     fn drain_gameplay_background_preps(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         desired_key: &str,
         timing: BgVideoTiming,
@@ -1542,7 +1744,7 @@ impl DynamicMedia {
                         continue;
                     }
                     warn!(
-                        "Failed to start gameplay background video '{}': {msg}. Keeping prewarmed poster.",
+                        "Failed to start background video '{}': {msg}. Keeping fallback artwork.",
                         path.display()
                     );
                     self.failed_gameplay_background_key = Some(key);
@@ -1560,7 +1762,7 @@ impl DynamicMedia {
     }
     fn destroy_current_profile_avatar_for_side(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
         side: profile_data::PlayerSide,
     ) {
@@ -1579,6 +1781,15 @@ impl Default for DynamicMedia {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn queue_video_frame_upload(
+    assets: &mut RenderAssets,
+    handle: TextureHandle,
+    frame: video::VideoFrame,
+) {
+    let (image, recycle_tx) = frame.into_upload_parts();
+    assets.queue_recyclable_yuv420_upload(handle, image, recycle_tx);
 }
 
 #[cfg(test)]
@@ -1854,7 +2065,7 @@ mod tests {
 
     #[test]
     fn shared_dynamic_key_stays_until_last_owner_releases_it() {
-        let mut assets = AssetManager::new();
+        let mut assets = RenderAssets::new();
         let mut media = DynamicMedia::new();
         let key = "shared.mp4".to_string();
         let path = PathBuf::from(&key);
@@ -1882,7 +2093,7 @@ mod tests {
 
     #[test]
     fn last_dynamic_owner_releases_texture_mapping() {
-        let mut assets = AssetManager::new();
+        let mut assets = RenderAssets::new();
         let mut media = DynamicMedia::new();
         let key = "banner.mp4".to_string();
         let path = PathBuf::from(&key);
@@ -1901,6 +2112,39 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_banner_owns_its_texture_until_expiry_even_after_reselection() {
+        let mut assets = RenderAssets::new();
+        let mut media = DynamicMedia::new();
+        let key = Arc::<str>::from("banner.png");
+        assets.reserve_texture_handle(key.to_string());
+        let replaced_at = Instant::now();
+        let lifetime = Duration::from_millis(500);
+        media.outgoing_banners.push(OutgoingBanner {
+            key: Arc::clone(&key),
+            replaced_at,
+            lifetime,
+        });
+        media.take_releasable_texture(&mut assets, &key);
+        assert!(assets.has_texture_key(&key));
+        let outgoing = media.outgoing_banner_views(replaced_at + lifetime / 2);
+        let sample = outgoing[0].unwrap();
+        assert!(Arc::ptr_eq(sample.texture, &key));
+        assert_eq!(sample.elapsed_seconds, 0.25);
+        assert!(media.outgoing_banner_views(replaced_at + lifetime)[0].is_none());
+
+        media.current_dynamic_banner = Some(DynamicBannerState {
+            key: Arc::clone(&key),
+            path: PathBuf::from(key.as_ref()),
+        });
+        let previous = media.outgoing_banners.pop().unwrap();
+        media.take_releasable_texture(&mut assets, &previous.key);
+        assert!(assets.has_texture_key(&key));
+        media.current_dynamic_banner = None;
+        media.take_releasable_texture(&mut assets, &key);
+        assert!(!assets.has_texture_key(&key));
+    }
+
+    #[test]
     fn profile_avatar_counts_as_dynamic_texture_owner() {
         let mut media = DynamicMedia::new();
         let key = "avatar.png".to_string();
@@ -1910,7 +2154,7 @@ mod tests {
 
     #[test]
     fn gameplay_background_pool_counts_as_dynamic_texture_owner() {
-        let mut assets = AssetManager::new();
+        let mut assets = RenderAssets::new();
         let mut media = DynamicMedia::new();
         let key = "queued-bg.mp4".to_string();
 
@@ -1929,7 +2173,7 @@ mod tests {
 
     #[test]
     fn song_lua_video_key_counts_as_dynamic_texture_owner() {
-        let mut assets = AssetManager::new();
+        let mut assets = RenderAssets::new();
         let mut media = DynamicMedia::new();
         let key = "overlay.avi".to_string();
 
@@ -1944,7 +2188,7 @@ mod tests {
 
     #[test]
     fn failed_banner_video_prep_saturates_until_the_request_changes() {
-        let mut assets = AssetManager::new();
+        let mut assets = RenderAssets::new();
         let mut media = DynamicMedia::new();
         let key = "banner.mp4".to_string();
         media
@@ -1972,7 +2216,7 @@ mod tests {
 
     #[test]
     fn banner_completion_bursts_drain_under_a_per_frame_budget() {
-        let mut assets = AssetManager::new();
+        let mut assets = RenderAssets::new();
         let mut media = DynamicMedia::new();
         let paths: Vec<PathBuf> = (0..5)
             .map(|index| PathBuf::from(format!("stale-{index}.mp4")))
@@ -2021,7 +2265,7 @@ mod tests {
 
     #[test]
     fn stale_banner_prep_result_keeps_new_playback_request_pending() {
-        let mut assets = AssetManager::new();
+        let mut assets = RenderAssets::new();
         let mut media = DynamicMedia::new();
         let path = PathBuf::from("banner.mp4");
         media

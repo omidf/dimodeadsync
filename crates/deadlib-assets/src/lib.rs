@@ -38,18 +38,34 @@ pub use font::{
 };
 pub use font_store::FontStore;
 pub use manager::AssetManager;
+pub use manager::AssetView;
 pub use present_dsl::SpriteBuilder;
 pub use registry::{
     GeneratedTexture, TexMeta, generated_texture, generated_texture_shared_key,
     register_generated_texture, register_prepared_generated_texture, register_texture_dims, sprite_sheet_dims, texture_dims,
     texture_registry_generation,
 };
-pub use texture_store::{BoundTexture, TextureStore};
+pub use texture_store::{BoundTexture, TextureBindingContext, TextureStore};
 pub use upload::TextureUploadImage;
 
+/// A PNG bundled into its consumer's executable.
+#[derive(Clone, Copy)]
+pub struct EmbeddedPng {
+    pub key: &'static str,
+    pub bytes: &'static [u8],
+}
+
+/// Application-supplied asset catalog, independent of game or theme policy.
+/// The caller resolves resource paths and selects texture sampling requirements.
+pub struct AssetManifest<T> {
+    pub fonts: &'static [FontAssetSpec],
+    pub textures: T,
+    pub embedded_pngs: &'static [EmbeddedPng],
+    pub texture_needs_repeat_sampler: fn(&str) -> bool,
+}
+
 use deadlib_render_core::{SamplerDesc, SamplerFilter, SamplerWrap};
-use image::{ImageFormat, ImageReader, RgbaImage};
-use log::warn;
+use deadlib_image::RgbaImage;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -145,21 +161,6 @@ fn texture_hint_flags(bytes: &[u8]) -> u16 {
 }
 
 #[inline(always)]
-fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(value)
-}
-
-#[inline(always)]
 const fn skip_parenthetical(bytes: &[u8], start: usize) -> usize {
     let mut depth = 0usize;
     let mut idx = start;
@@ -215,13 +216,13 @@ fn parse_res_dims(section: &[u8]) -> Option<(u32, u32)> {
             break;
         };
         let x_idx = width_start + x_rel;
-        let width = parse_ascii_digits(trim_ascii_ws(&section[width_start..x_idx]));
+        let width = deadlib_text::parse_ascii_u32(trim_ascii_ws(&section[width_start..x_idx]));
 
         let mut height_end = x_idx + 1;
         while height_end < section.len() && section[height_end].is_ascii_digit() {
             height_end += 1;
         }
-        let height = parse_ascii_digits(&section[x_idx + 1..height_end]);
+        let height = deadlib_text::parse_ascii_u32(&section[x_idx + 1..height_end]);
 
         if let (Some(width), Some(height)) = (width, height)
             && width > 0
@@ -242,7 +243,7 @@ pub fn parse_texture_resolution_hint(raw: &str) -> Option<(u32, u32)> {
     while let Some(offset) = if bytes.len() - i < 16 {
         bytes[i..].iter().position(|&b| b == b'(')
     } else {
-        memchr::memchr(b'(', &bytes[i..])
+        deadlib_text::bytes::find(b'(', &bytes[i..])
     } {
         i += offset;
         let end = skip_parenthetical(bytes, i);
@@ -280,7 +281,7 @@ pub fn parse_sprite_sheet_dims(filename: &str) -> (u32, u32) {
                     .iter()
                     .position(|b| matches!(b, b'(' | b'x' | b'X'))
             } else {
-                memchr::memchr3(b'(', b'x', b'X', &bytes[i..])
+                deadlib_text::bytes::find3(b'(', b'x', b'X', &bytes[i..])
             }) else {
                 break;
             };
@@ -307,8 +308,8 @@ pub fn parse_sprite_sheet_dims(filename: &str) -> (u32, u32) {
                 && is_sprite_sheet_left_boundary(bytes, left)
                 && is_sprite_sheet_right_boundary(bytes, right)
                 && let (Some(w), Some(h)) = (
-                    parse_ascii_digits(&bytes[left..i]),
-                    parse_ascii_digits(&bytes[i + 1..right]),
+                    deadlib_text::parse_ascii_u32(&bytes[left..i]),
+                    deadlib_text::parse_ascii_u32(&bytes[i + 1..right]),
                 )
                 && w > 0
                 && h > 0
@@ -365,7 +366,7 @@ pub fn texture_filename_has_multiframe_hint(filename: &str) -> bool {
                 let Some(offset) = (if bytes.len() - i < 16 {
                     bytes[i..].iter().position(|&byte| byte == b' ')
                 } else {
-                    memchr::memchr(b' ', &bytes[i..])
+                    deadlib_text::bytes::find(b' ', &bytes[i..])
                 }) else {
                     break;
                 };
@@ -409,7 +410,7 @@ pub fn strip_sprite_hints(name: &str) -> String {
     let mut copy_from = 0usize;
     let mut out: Option<String> = None;
 
-    while let Some(offset) = memchr::memchr(b' ', &bytes[scan_from..]) {
+    while let Some(offset) = deadlib_text::bytes::find(b' ', &bytes[scan_from..]) {
         let start = scan_from + offset;
         let Some(end) = sprite_hint_end(bytes, start) else {
             scan_from = start + 1;
@@ -490,51 +491,13 @@ pub fn direct_texture_key_path(raw: &str, key: &str) -> Option<PathBuf> {
     None
 }
 
-fn open_image_fallback_mode(
-    path: &Path,
-    warn_mismatch: bool,
-) -> image::ImageResult<image::DynamicImage> {
-    use std::io::{BufReader, Seek};
-
-    let Some(hint) = ImageFormat::from_path(path).ok() else {
-        return ImageReader::open(path)
-            .map_err(image::ImageError::IoError)?
-            .with_guessed_format()?
-            .decode();
-    };
-    let file = std::fs::File::open(path).map_err(image::ImageError::IoError)?;
-    let mut input = BufReader::new(file);
-    if let Ok(img) = ImageReader::with_format(&mut input, hint).decode() {
-        return Ok(img);
-    }
-    // Keep the file and read buffer for the format-guessing retry. If this
-    // input cannot seek, retain the original reopen-and-retry behavior.
-    if input.rewind().is_err() {
-        input = BufReader::new(std::fs::File::open(path).map_err(image::ImageError::IoError)?);
-    }
-
-    let guessed = ImageReader::with_format(input, hint).with_guessed_format()?;
-    let guessed_fmt = guessed.format();
-    if let Some(real_fmt) = guessed_fmt
-        && hint != real_fmt
-        && warn_mismatch
-    {
-        warn!(
-            "Graphic file '{}' is really {:?}",
-            path.to_string_lossy(),
-            real_fmt
-        );
-    }
-    guessed.decode()
+pub fn open_image_fallback(path: &Path) -> deadlib_image_io::ImageResult<RgbaImage> {
+    deadlib_image_io::open_reporting_format(path, |_, format| {
+        deadlib_log::warn!("Graphic file '{}' is really {:?}", path.display(), format);
+    })
 }
 
-pub fn open_image_fallback(path: &Path) -> image::ImageResult<image::DynamicImage> {
-    open_image_fallback_mode(path, true)
-}
-
-pub fn open_image_fallback_quiet(path: &Path) -> image::ImageResult<image::DynamicImage> {
-    open_image_fallback_mode(path, false)
-}
+pub use deadlib_image_io::open as open_image_fallback_quiet;
 
 #[must_use]
 pub fn ascii_ci_hash(input: &str) -> u64 {
@@ -894,7 +857,7 @@ mod tests {
     #[test]
     fn direct_texture_key_path_accepts_absolute_keys() {
         let dir = std::env::temp_dir().join(format!(
-            "deadsync-texture-key-{}-{}",
+            "deadlib-texture-key-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

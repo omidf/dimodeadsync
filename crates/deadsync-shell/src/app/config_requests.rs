@@ -1,27 +1,39 @@
 use deadsync_config as config;
+use deadsync_core::lights;
 use deadsync_profile::compat as profile;
-use deadsync_theme_simply_love::{
-    SimplyLoveAdvancedConfigRequest, SimplyLoveCoinConfigRequest, SimplyLoveCourseConfigRequest,
-    SimplyLoveGameplayConfigRequest, SimplyLoveGameplayPadLights, SimplyLoveGraphOrientation,
-    SimplyLoveGraphOrigin, SimplyLoveLightsConfigRequest, SimplyLoveLightsDriver,
-    SimplyLoveMachineConfigRequest, SimplyLoveNullOrDieConfigRequest, SimplyLoveNullOrDieGraph,
-    SimplyLoveOnlineConfigRequest, SimplyLoveOptionsConfigRequest, SimplyLoveQrLoginPolicy,
-    SimplyLoveSelectMusicConfigRequest, SimplyLoveSrpgShopFolder, SimplyLoveSyncKernel,
-    SimplyLoveSyncKernelTarget, SimplyLoveTournamentConfigRequest,
+use deadsync_theme::app_requests::{
+    AdvancedConfigRequest,
+    CoinConfigRequest,
+    CourseConfigRequest,
+    GameplayConfigRequest,
+    GameplayPadLights,
+    GraphOrientation,
+    GraphOrigin,
+    LightsConfigRequest,
+    LightsDriver,
+    MachineConfigRequest,
+    NullOrDieConfigRequest,
+    NullOrDieGraph,
+    OnlineConfigRequest,
+    OptionsConfigRequest,
+    QrLoginPolicy,
+    SelectMusicConfigRequest,
+    SrpgShopFolder,
+    SyncKernel,
+    SyncKernelTarget,
+    TournamentConfigRequest,
 };
 use null_or_die::{BiasKernel, KernelTarget};
 
 pub(super) fn execute_options(
-    request: SimplyLoveOptionsConfigRequest,
+    request: OptionsConfigRequest,
     input: &mut deadsync_input::keymap::InputState,
 ) {
-    use SimplyLoveOptionsConfigRequest as Request;
+    use OptionsConfigRequest as Request;
 
     match request {
         Request::Game(flag) => config::runtime_update::update_game_flag(flag),
-        Request::ThemeSimplyLove => {
-            config::runtime_update::update_theme_flag(config::theme::ThemeFlag::SimplyLove)
-        }
+        Request::Theme(flag) => config::runtime_update::update_theme_flag(flag),
         Request::Language(flag) => {
             config::runtime_update::update_language_flag(flag);
             let locale = deadsync_assets::language::resolve_locale(flag);
@@ -56,7 +68,11 @@ pub(super) fn execute_options(
             config::runtime_update::update_smx_default_pad_config(preset)
         }
         Request::SmxDefaultLightBrightness(percent) => {
-            profile::update_machine_default_light_brightness_from_config(percent);
+            config::runtime_update::update_smx_default_light_brightness(percent);
+            profile::update_machine_default_light_brightness(
+                percent,
+                &crate::local_profiles::machine_player_options_fallback(),
+            );
         }
         Request::SmxPadGifsPack(pack) => config::runtime_update::update_smx_pad_gifs_pack(pack),
         Request::SmxJudgeGifsPack(pack) => config::runtime_update::update_smx_judge_gifs_pack(pack),
@@ -74,8 +90,8 @@ pub(super) fn execute_options(
     }
 }
 
-pub(super) fn execute_coin(request: SimplyLoveCoinConfigRequest) {
-    use SimplyLoveCoinConfigRequest as Request;
+pub(super) fn execute_coin(request: CoinConfigRequest) {
+    use CoinConfigRequest as Request;
 
     match request {
         Request::Mode(mode) => config::runtime_update::update_coin_mode(mode),
@@ -100,28 +116,28 @@ pub(super) fn execute_coin(request: SimplyLoveCoinConfigRequest) {
     }
 }
 
-pub(super) fn execute_lights(request: SimplyLoveLightsConfigRequest) {
-    use SimplyLoveLightsConfigRequest as Request;
+pub(super) fn execute_lights(request: LightsConfigRequest) {
+    use LightsConfigRequest as Request;
 
     match request {
         Request::Driver(driver) => config::runtime_update::update_lights_driver(match driver {
-            SimplyLoveLightsDriver::Off => deadsync_lights::DriverKind::Off,
-            SimplyLoveLightsDriver::Snek => deadsync_lights::DriverKind::Snek,
-            SimplyLoveLightsDriver::Litboard => deadsync_lights::DriverKind::Litboard,
-            SimplyLoveLightsDriver::Win32Serial => deadsync_lights::DriverKind::Win32Serial,
-            SimplyLoveLightsDriver::Fusion => deadsync_lights::DriverKind::Fusion,
-            SimplyLoveLightsDriver::Gpb => deadsync_lights::DriverKind::Gpb,
-            SimplyLoveLightsDriver::PacDrive => deadsync_lights::DriverKind::PacDrive,
-            SimplyLoveLightsDriver::PiuioLeds => deadsync_lights::DriverKind::PiuioLeds,
-            SimplyLoveLightsDriver::Itgio => deadsync_lights::DriverKind::Itgio,
-            SimplyLoveLightsDriver::HidBlueDot => deadsync_lights::DriverKind::HidBlueDot,
-            SimplyLoveLightsDriver::Stac2 => deadsync_lights::DriverKind::Stac2,
-            SimplyLoveLightsDriver::MinimaidHid => deadsync_lights::DriverKind::MinimaidHid,
+            LightsDriver::Off => lights::DriverKind::Off,
+            LightsDriver::Snek => lights::DriverKind::Snek,
+            LightsDriver::Litboard => lights::DriverKind::Litboard,
+            LightsDriver::Win32Serial => lights::DriverKind::Win32Serial,
+            LightsDriver::Fusion => lights::DriverKind::Fusion,
+            LightsDriver::Gpb => lights::DriverKind::Gpb,
+            LightsDriver::PacDrive => lights::DriverKind::PacDrive,
+            LightsDriver::PiuioLeds => lights::DriverKind::PiuioLeds,
+            LightsDriver::Itgio => lights::DriverKind::Itgio,
+            LightsDriver::HidBlueDot => lights::DriverKind::HidBlueDot,
+            LightsDriver::Stac2 => lights::DriverKind::Stac2,
+            LightsDriver::MinimaidHid => lights::DriverKind::MinimaidHid,
         }),
         Request::GameplayPadLights(mode) => {
             config::runtime_update::update_lights_gameplay_pad_lights(match mode {
-                SimplyLoveGameplayPadLights::Input => deadsync_lights::GameplayPadLightMode::Input,
-                SimplyLoveGameplayPadLights::Chart => deadsync_lights::GameplayPadLightMode::Chart,
+                GameplayPadLights::Input => lights::GameplayPadLightMode::Input,
+                GameplayPadLights::Chart => lights::GameplayPadLightMode::Chart,
             })
         }
         Request::SimplifyBass(enabled) => {
@@ -130,8 +146,8 @@ pub(super) fn execute_lights(request: SimplyLoveLightsConfigRequest) {
     }
 }
 
-pub(super) fn execute_advanced(request: SimplyLoveAdvancedConfigRequest) {
-    use SimplyLoveAdvancedConfigRequest as Request;
+pub(super) fn execute_advanced(request: AdvancedConfigRequest) {
+    use AdvancedConfigRequest as Request;
 
     match request {
         Request::DefaultFailType(fail_type) => {
@@ -150,8 +166,8 @@ pub(super) fn execute_advanced(request: SimplyLoveAdvancedConfigRequest) {
     }
 }
 
-pub(super) fn execute_course(request: SimplyLoveCourseConfigRequest) {
-    use SimplyLoveCourseConfigRequest as Request;
+pub(super) fn execute_course(request: CourseConfigRequest) {
+    use CourseConfigRequest as Request;
 
     match request {
         Request::ShowRandom(enabled) => config::runtime_update::update_show_random_courses(enabled),
@@ -170,8 +186,8 @@ pub(super) fn execute_course(request: SimplyLoveCourseConfigRequest) {
     }
 }
 
-pub(super) fn execute_gameplay(request: SimplyLoveGameplayConfigRequest) {
-    use SimplyLoveGameplayConfigRequest as Request;
+pub(super) fn execute_gameplay(request: GameplayConfigRequest) {
+    use GameplayConfigRequest as Request;
 
     match request {
         Request::BackgroundBrightnessTenths(tenths) => {
@@ -204,8 +220,8 @@ pub(super) fn execute_gameplay(request: SimplyLoveGameplayConfigRequest) {
     }
 }
 
-pub(super) fn execute_tournament(request: SimplyLoveTournamentConfigRequest) {
-    use SimplyLoveTournamentConfigRequest as Request;
+pub(super) fn execute_tournament(request: TournamentConfigRequest) {
+    use TournamentConfigRequest as Request;
 
     match request {
         Request::Enabled(enabled) => {
@@ -221,8 +237,8 @@ pub(super) fn execute_tournament(request: SimplyLoveTournamentConfigRequest) {
     }
 }
 
-pub(super) fn execute_machine(request: SimplyLoveMachineConfigRequest) {
-    use SimplyLoveMachineConfigRequest as Request;
+pub(super) fn execute_machine(request: MachineConfigRequest) {
+    use MachineConfigRequest as Request;
 
     match request {
         Request::ShowSelectProfile(enabled) => {
@@ -252,6 +268,7 @@ pub(super) fn execute_machine(request: SimplyLoveMachineConfigRequest) {
             config::runtime_update::update_machine_show_eval_summary(enabled);
         }
         Request::EasterEggs(enabled) => config::runtime_update::update_machine_easter_eggs(enabled),
+        Request::ChristmasMode(enabled) => config::runtime_update::update_christmas_mode(enabled),
         Request::NiceSound(enabled) => config::runtime_update::update_machine_nice_sound(enabled),
         Request::ShowNameEntry(enabled) => {
             config::runtime_update::update_machine_show_name_entry(enabled)
@@ -299,29 +316,29 @@ pub(super) fn execute_machine(request: SimplyLoveMachineConfigRequest) {
     }
 }
 
-pub(super) fn execute_null_or_die(request: SimplyLoveNullOrDieConfigRequest) {
-    use SimplyLoveNullOrDieConfigRequest as Request;
+pub(super) fn execute_null_or_die(request: NullOrDieConfigRequest) {
+    use NullOrDieConfigRequest as Request;
 
     match request {
         Request::SyncGraph(graph) => {
             config::runtime_update::update_null_or_die_sync_graph(match graph {
-                SimplyLoveNullOrDieGraph::Frequency => config::theme::SyncGraphMode::Frequency,
-                SimplyLoveNullOrDieGraph::BeatIndex => config::theme::SyncGraphMode::BeatIndex,
-                SimplyLoveNullOrDieGraph::PostKernelFingerprint => {
+                NullOrDieGraph::Frequency => config::theme::SyncGraphMode::Frequency,
+                NullOrDieGraph::BeatIndex => config::theme::SyncGraphMode::BeatIndex,
+                NullOrDieGraph::PostKernelFingerprint => {
                     config::theme::SyncGraphMode::PostKernelFingerprint
                 }
             })
         }
         Request::GraphOrientation(orientation) => {
             config::runtime_update::update_null_or_die_graph_orientation(match orientation {
-                SimplyLoveGraphOrientation::Vertical => null_or_die::GraphOrientation::Vertical,
-                SimplyLoveGraphOrientation::Horizontal => null_or_die::GraphOrientation::Horizontal,
+                GraphOrientation::Vertical => null_or_die::GraphOrientation::Vertical,
+                GraphOrientation::Horizontal => null_or_die::GraphOrientation::Horizontal,
             });
         }
         Request::GraphOrigin(origin) => {
             config::runtime_update::update_null_or_die_graph_origin(match origin {
-                SimplyLoveGraphOrigin::Bottom => config::null_or_die::GraphOrigin::Bottom,
-                SimplyLoveGraphOrigin::Top => config::null_or_die::GraphOrigin::Top,
+                GraphOrigin::Bottom => config::null_or_die::GraphOrigin::Bottom,
+                GraphOrigin::Top => config::null_or_die::GraphOrigin::Top,
             })
         }
         Request::ConfidencePercent(percent) => {
@@ -347,14 +364,14 @@ pub(super) fn execute_null_or_die(request: SimplyLoveNullOrDieConfigRequest) {
         }
         Request::KernelTarget(target) => {
             config::runtime_update::update_null_or_die_kernel_target(match target {
-                SimplyLoveSyncKernelTarget::Digest => KernelTarget::Digest,
-                SimplyLoveSyncKernelTarget::Accumulator => KernelTarget::Accumulator,
+                SyncKernelTarget::Digest => KernelTarget::Digest,
+                SyncKernelTarget::Accumulator => KernelTarget::Accumulator,
             })
         }
         Request::Kernel(kernel) => {
             config::runtime_update::update_null_or_die_kernel_type(match kernel {
-                SimplyLoveSyncKernel::Rising => BiasKernel::Rising,
-                SimplyLoveSyncKernel::Loudest => BiasKernel::Loudest,
+                SyncKernel::Rising => BiasKernel::Rising,
+                SyncKernel::Loudest => BiasKernel::Loudest,
             })
         }
         Request::FullSpectrogram(enabled) => {
@@ -363,8 +380,8 @@ pub(super) fn execute_null_or_die(request: SimplyLoveNullOrDieConfigRequest) {
     }
 }
 
-pub(super) fn execute_online(request: SimplyLoveOnlineConfigRequest) {
-    use SimplyLoveOnlineConfigRequest as Request;
+pub(super) fn execute_online(request: OnlineConfigRequest) {
+    use OnlineConfigRequest as Request;
 
     match request {
         Request::TwitchChat(options) => config::runtime_update::update_twitch_chat(options),
@@ -383,9 +400,9 @@ pub(super) fn execute_online(request: SimplyLoveOnlineConfigRequest) {
         Request::ShowSrpgShop(enabled) => config::runtime_update::update_show_srpg_shop(enabled),
         Request::SrpgShopFolder(folder) => {
             config::runtime_update::update_srpg_shop_folder(match folder {
-                SimplyLoveSrpgShopFolder::Unlocks => config::theme::SrpgShopFolder::Unlocks,
-                SimplyLoveSrpgShopFolder::Shops => config::theme::SrpgShopFolder::Shops,
-                SimplyLoveSrpgShopFolder::Faction => config::theme::SrpgShopFolder::Faction,
+                SrpgShopFolder::Unlocks => config::theme::SrpgShopFolder::Unlocks,
+                SrpgShopFolder::Shops => config::theme::SrpgShopFolder::Shops,
+                SrpgShopFolder::Faction => config::theme::SrpgShopFolder::Faction,
             })
         }
         Request::EnableBoogieStats(enabled) => {
@@ -402,11 +419,11 @@ pub(super) fn execute_online(request: SimplyLoveOnlineConfigRequest) {
         }
         Request::GrooveStatsQrLogin(policy) => {
             config::runtime_update::update_groovestats_qr_login_when(match policy {
-                SimplyLoveQrLoginPolicy::Always => config::theme::GrooveStatsQrLoginWhen::Always,
-                SimplyLoveQrLoginPolicy::Sometimes => {
+                QrLoginPolicy::Always => config::theme::GrooveStatsQrLoginWhen::Always,
+                QrLoginPolicy::Sometimes => {
                     config::theme::GrooveStatsQrLoginWhen::Sometimes
                 }
-                SimplyLoveQrLoginPolicy::Disabled => {
+                QrLoginPolicy::Disabled => {
                     config::theme::GrooveStatsQrLoginWhen::Disabled
                 }
             });
@@ -442,19 +459,19 @@ pub(super) fn execute_online(request: SimplyLoveOnlineConfigRequest) {
         }
         Request::ArrowCloudQrLogin(policy) => {
             config::runtime_update::update_arrowcloud_qr_login_when(match policy {
-                SimplyLoveQrLoginPolicy::Always => config::theme::ArrowCloudQrLoginWhen::Always,
-                SimplyLoveQrLoginPolicy::Sometimes => {
+                QrLoginPolicy::Always => config::theme::ArrowCloudQrLoginWhen::Always,
+                QrLoginPolicy::Sometimes => {
                     config::theme::ArrowCloudQrLoginWhen::Sometimes
                 }
-                SimplyLoveQrLoginPolicy::Disabled => config::theme::ArrowCloudQrLoginWhen::Disabled,
+                QrLoginPolicy::Disabled => config::theme::ArrowCloudQrLoginWhen::Disabled,
             });
         }
         Request::ShareRips(enabled) => config::runtime_update::update_share_rips(enabled),
     }
 }
 
-pub(super) fn execute_select_music(request: SimplyLoveSelectMusicConfigRequest) {
-    use SimplyLoveSelectMusicConfigRequest as Request;
+pub(super) fn execute_select_music(request: SelectMusicConfigRequest) {
+    use SelectMusicConfigRequest as Request;
 
     match request {
         Request::ShowBanners(enabled) => {

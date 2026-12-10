@@ -1,22 +1,40 @@
 use crate::TransitionState;
-use deadlib_input_native::{GpSystemEvent, PadBackend};
-use deadlib_platform::input::{PadEvent, RawKeyboardEvent};
+use crate::input_delivery::InputDeliveryGuard;
+use deadlib_platform::input::{KeyCode, PadEvent, RawKeyboardEvent};
 use deadsync_gameplay::{
     GameplayOffsetAdjustKey, GameplayRawKeyInput, GameplayRawModifierKey, RawKeyAction,
 };
 use deadsync_input::VirtualAction;
+use deadsync_input::devices::{GamepadBackend, GamepadSystemEvent};
 use deadsync_profile::PlayerSide;
 use deadsync_theme::views::GamepadSystemView;
-use deadsync_theme_simply_love::screens::SimplyLoveScreen as Screen;
+use deadsync_theme::Screen as Screen;
 use std::time::Instant;
-use winit::keyboard::KeyCode;
 
 /// Events forwarded from platform input backends into the application loop.
 #[derive(Debug, Clone)]
 pub enum UserEvent {
-    Pad(PadEvent),
-    Key(RawKeyboardEvent),
-    GamepadSystem(GpSystemEvent),
+    Pad(PadEvent, InputDeliveryGuard),
+    Key(RawKeyboardEvent, InputDeliveryGuard),
+    GamepadSystem(GamepadSystemEvent),
+}
+
+/// Convert a focused window's physical key event into the same input format
+/// used by native backends. The window event has no original OS timestamp,
+/// so use the time at which the application receives the event.
+#[cfg(any(test, target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn window_keyboard_event(
+    key_event: &deadlib_window::event::KeyEvent<'_>,
+    timestamp: Instant,
+    host_nanos: u64,
+) -> Option<RawKeyboardEvent> {
+    Some(RawKeyboardEvent {
+        code: key_event.code?,
+        pressed: key_event.pressed,
+        repeat: key_event.repeat,
+        timestamp,
+        host_nanos,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -160,16 +178,16 @@ pub enum AppRawKeyShortcut {
     ToggleTranslatedTitles,
 }
 
-pub fn gamepad_system_event_plan(screen: Screen, ev: &GpSystemEvent) -> GamepadSystemEventPlan {
+pub fn gamepad_system_event_plan(screen: Screen, ev: &GamepadSystemEvent) -> GamepadSystemEventPlan {
     let forward_to_sandbox = matches!(screen, Screen::Sandbox);
     match ev {
-        GpSystemEvent::StartupComplete => GamepadSystemEventPlan {
+        GamepadSystemEvent::StartupComplete => GamepadSystemEventPlan {
             forward_to_sandbox,
             refresh_smx_underglow: false,
             log_message: None,
             user_message: None,
         },
-        GpSystemEvent::Connected {
+        GamepadSystemEvent::Connected {
             name,
             id,
             backend,
@@ -184,7 +202,7 @@ pub fn gamepad_system_event_plan(screen: Screen, ev: &GpSystemEvent) -> GamepadS
             );
             GamepadSystemEventPlan {
                 forward_to_sandbox,
-                refresh_smx_underglow: *backend == PadBackend::Smx,
+                refresh_smx_underglow: *backend == GamepadBackend::Smx,
                 log_message: Some(format!(
                     "Gamepad connected: {} (ID: {}) via {:?}",
                     name,
@@ -194,7 +212,7 @@ pub fn gamepad_system_event_plan(screen: Screen, ev: &GpSystemEvent) -> GamepadS
                 user_message: (!*initial).then_some(message),
             }
         }
-        GpSystemEvent::Disconnected {
+        GamepadSystemEvent::Disconnected {
             name,
             id,
             backend,
@@ -209,7 +227,7 @@ pub fn gamepad_system_event_plan(screen: Screen, ev: &GpSystemEvent) -> GamepadS
             );
             GamepadSystemEventPlan {
                 forward_to_sandbox,
-                refresh_smx_underglow: *backend == PadBackend::Smx,
+                refresh_smx_underglow: *backend == GamepadBackend::Smx,
                 log_message: Some(format!(
                     "Gamepad disconnected: {} (ID: {}) via {:?}",
                     name,
@@ -222,28 +240,9 @@ pub fn gamepad_system_event_plan(screen: Screen, ev: &GpSystemEvent) -> GamepadS
     }
 }
 
-const fn pad_backend_name(backend: PadBackend) -> &'static str {
-    match backend {
-        #[cfg(windows)]
-        PadBackend::WindowsRawInput => "Windows Raw Input",
-        #[cfg(windows)]
-        PadBackend::WindowsWgi => "Windows Gaming Input",
-        #[cfg(target_os = "linux")]
-        PadBackend::LinuxEvdev => "Linux evdev",
-        #[cfg(target_os = "freebsd")]
-        PadBackend::FreeBsdHidraw => "FreeBSD hidraw",
-        #[cfg(target_os = "freebsd")]
-        PadBackend::FreeBsdEvdev => "FreeBSD evdev",
-        #[cfg(target_os = "macos")]
-        PadBackend::MacOsIohid => "macOS IOHID",
-        PadBackend::Smx => "StepManiaX",
-        PadBackend::Reflex => "RE:Flex",
-    }
-}
-
-pub fn gamepad_system_view(ev: &GpSystemEvent) -> GamepadSystemView {
+pub fn gamepad_system_view(ev: &GamepadSystemEvent) -> GamepadSystemView {
     match ev {
-        GpSystemEvent::Connected {
+        GamepadSystemEvent::Connected {
             name,
             id,
             vendor_id,
@@ -255,10 +254,10 @@ pub fn gamepad_system_view(ev: &GpSystemEvent) -> GamepadSystemView {
             id: usize::from(*id),
             vendor_id: *vendor_id,
             product_id: *product_id,
-            backend: pad_backend_name(*backend),
+            backend: backend.name(),
             initial: *initial,
         },
-        GpSystemEvent::Disconnected {
+        GamepadSystemEvent::Disconnected {
             name,
             id,
             backend,
@@ -266,10 +265,10 @@ pub fn gamepad_system_view(ev: &GpSystemEvent) -> GamepadSystemView {
         } => GamepadSystemView::Disconnected {
             name: name.clone(),
             id: usize::from(*id),
-            backend: pad_backend_name(*backend),
+            backend: backend.name(),
             initial: *initial,
         },
-        GpSystemEvent::StartupComplete => GamepadSystemView::StartupComplete,
+        GamepadSystemEvent::StartupComplete => GamepadSystemView::StartupComplete,
     }
 }
 
@@ -473,7 +472,7 @@ pub const fn app_raw_key_shortcut(
 
 #[inline(always)]
 pub fn screen_accepts_queued_input(screen: Screen, transition: &TransitionState) -> bool {
-    if screen == Screen::Menu && transition.menu_input_open() {
+    if screen == Screen::Menu && transition.is_idle_or_arriving() {
         return true;
     }
     deadsync_config::frame_pacing::queued_input_allowed(
@@ -680,8 +679,82 @@ pub const fn allowed_gameplay_raw_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deadlib_platform::input::{PadCode, PadId};
-    use winit::keyboard::KeyCode;
+    use deadlib_platform::input::{KeyCode, PadCode, PadId};
+
+    #[test]
+    fn window_keyboard_edges_use_the_configured_input_mapping() {
+        use deadsync_input::{InputBinding, Keymap, keymap::InputState};
+        use deadlib_window::event::KeyEvent;
+
+        let mut keymap = Keymap::default();
+        keymap.bind(VirtualAction::p1_left, &[InputBinding::Key(KeyCode::KeyA)]);
+        let mut input = InputState::new(&keymap, 0.0);
+        let start = Instant::now();
+        let mut last_press = None;
+        for (index, pressed, repeat) in [
+            (0, true, false),
+            (1, true, true),
+            (2, false, false),
+            (3, true, false),
+        ] {
+            let timestamp = start + std::time::Duration::from_millis(index);
+            let host_nanos = 1_000_000 * index;
+            let raw = window_keyboard_event(
+                &KeyEvent {
+                    code: Some(KeyCode::KeyA),
+                    pressed,
+                    repeat,
+                    text: None,
+                },
+                timestamp,
+                host_nanos,
+            )
+            .unwrap();
+            let events: Vec<_> = input.map_key(input.key_event(raw), || timestamp).collect();
+            if repeat {
+                assert!(events.is_empty(), "auto-repeat must not emit another edge");
+                continue;
+            }
+            // Menu aliases may also be emitted; the configured gameplay
+            // action must appear exactly once for each physical edge.
+            let mut mapped = events
+                .iter()
+                .filter(|event| event.action == VirtualAction::p1_left);
+            let event = mapped.next().unwrap();
+            assert!(mapped.next().is_none());
+            assert_eq!(event.pressed, pressed);
+            assert_eq!(event.timestamp, timestamp);
+            assert_eq!(event.timestamp_host_nanos, host_nanos);
+            assert_eq!(input.is_down(event), event.pressed);
+            if event.pressed {
+                last_press = Some(*event);
+            }
+        }
+        input.clear();
+        assert!(
+            !input.is_down(&last_press.unwrap()),
+            "focus loss clears holds"
+        );
+    }
+
+    #[test]
+    fn window_keyboard_event_ignores_unidentified_physical_keys() {
+        use deadlib_window::event::KeyEvent;
+
+        assert!(
+            window_keyboard_event(
+                &KeyEvent {
+                    code: None,
+                    pressed: true,
+                    repeat: false,
+                    text: None,
+                },
+                Instant::now(),
+                0,
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn gameplay_raw_key_event_ignores_repeats_and_unhandled_keys() {
@@ -752,7 +825,7 @@ mod tests {
     fn queued_input_routes_during_title_menu_arrival() {
         assert!(screen_accepts_queued_input(
             Screen::Menu,
-            &TransitionState::ActorsFadeIn { elapsed: 0.0 },
+            &TransitionState::ActorsFadeIn { elapsed: 0.0, duration: 0.65 },
         ));
         assert!(screen_accepts_queued_input(
             Screen::Menu,
@@ -763,7 +836,7 @@ mod tests {
         ));
         assert!(!screen_accepts_queued_input(
             Screen::Options,
-            &TransitionState::ActorsFadeIn { elapsed: 0.0 },
+            &TransitionState::ActorsFadeIn { elapsed: 0.0, duration: 0.65 },
         ));
         assert!(!screen_accepts_queued_input(
             Screen::Menu,
@@ -1402,7 +1475,7 @@ mod tests {
     #[test]
     fn gamepad_system_startup_only_forwards_to_sandbox() {
         assert_eq!(
-            gamepad_system_event_plan(Screen::Menu, &GpSystemEvent::StartupComplete),
+            gamepad_system_event_plan(Screen::Menu, &GamepadSystemEvent::StartupComplete),
             GamepadSystemEventPlan {
                 forward_to_sandbox: false,
                 refresh_smx_underglow: false,
@@ -1411,7 +1484,7 @@ mod tests {
             }
         );
         assert!(
-            gamepad_system_event_plan(Screen::Sandbox, &GpSystemEvent::StartupComplete)
+            gamepad_system_event_plan(Screen::Sandbox, &GamepadSystemEvent::StartupComplete)
                 .forward_to_sandbox
         );
     }
@@ -1420,12 +1493,12 @@ mod tests {
     fn gamepad_connect_plan_refreshes_smx_and_hides_initial_overlay() {
         let initial = gamepad_system_event_plan(
             Screen::Menu,
-            &GpSystemEvent::Connected {
+            &GamepadSystemEvent::Connected {
                 name: "Pad".to_string(),
                 id: PadId(7),
                 vendor_id: None,
                 product_id: None,
-                backend: PadBackend::Smx,
+                backend: GamepadBackend::Smx,
                 initial: true,
             },
         );
@@ -1437,12 +1510,12 @@ mod tests {
 
         let live = gamepad_system_event_plan(
             Screen::Menu,
-            &GpSystemEvent::Connected {
+            &GamepadSystemEvent::Connected {
                 name: "Pad".to_string(),
                 id: PadId(7),
                 vendor_id: None,
                 product_id: None,
-                backend: PadBackend::Smx,
+                backend: GamepadBackend::Smx,
                 initial: false,
             },
         );
@@ -1455,10 +1528,10 @@ mod tests {
     fn gamepad_disconnect_plan_matches_connection_policy() {
         let plan = gamepad_system_event_plan(
             Screen::Sandbox,
-            &GpSystemEvent::Disconnected {
+            &GamepadSystemEvent::Disconnected {
                 name: "Gone".to_string(),
                 id: PadId(3),
-                backend: PadBackend::Smx,
+                backend: GamepadBackend::Smx,
                 initial: false,
             },
         );

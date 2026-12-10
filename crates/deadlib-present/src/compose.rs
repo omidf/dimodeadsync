@@ -2,8 +2,8 @@ use crate::actors::{self, SizeSpec};
 use crate::{anim, font, space};
 use deadlib_render_core as renderer;
 use deadlib_render_core::{BlendMode, RenderFrame};
-use glam::{Mat4 as Matrix4, Vec2 as Vector2, Vec3 as Vector3, Vec4 as Vector4};
-use smallvec::SmallVec;
+use deadlib_math::{Mat4 as Matrix4, Vec2 as Vector2, Vec3 as Vector3, Vec4 as Vector4};
+use deadlib_collection::SmallVec;
 use space::Metrics;
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, hash_map::Entry};
@@ -55,6 +55,9 @@ struct DrawItem {
     blend: BlendMode,
     camera: u8,
     kind: DrawKind,
+    vertex_color_encoding: actors::VertexColorEncoding,
+    // Sprite shadow tint semantics survive conversion to mesh geometry.
+    sprite_shadow: bool,
 }
 
 impl DrawItem {
@@ -73,6 +76,8 @@ impl DrawItem {
             blend: BlendMode::Alpha,
             camera: 0,
             kind: DrawKind::Sprite,
+            vertex_color_encoding: actors::VertexColorEncoding::Float,
+            sprite_shadow: true,
         }
     }
 }
@@ -110,6 +115,7 @@ struct FrameBuilder {
     items: Vec<DrawItem>,
     meshes: Vec<Option<MeshPayload>>,
     textured_meshes: Vec<Option<TexturedMeshPayload>>,
+    has_encoded_vertex_colors: bool,
 }
 
 impl FrameBuilder {
@@ -122,6 +128,7 @@ impl FrameBuilder {
         self.items.clear();
         self.meshes.clear();
         self.textured_meshes.clear();
+        self.has_encoded_vertex_colors = false;
     }
 
     fn reserve(&mut self, additional: usize) {
@@ -129,6 +136,7 @@ impl FrameBuilder {
     }
 
     fn append_retained(&mut self, cached: &Self, sprite_start: u32, order_counter: &mut u32) {
+        self.has_encoded_vertex_colors |= cached.has_encoded_vertex_colors;
         let mesh_start = saturating_u32(self.meshes.len());
         let textured_mesh_start = saturating_u32(self.textured_meshes.len());
         self.meshes.extend(cached.meshes.iter().cloned());
@@ -156,6 +164,16 @@ impl FrameBuilder {
         self.items.swap(left, right);
     }
 
+    fn encode_vertex_colors(&mut self, start: usize, encoding: actors::VertexColorEncoding) {
+        if encoding == actors::VertexColorEncoding::Float {
+            return;
+        }
+        self.has_encoded_vertex_colors = true;
+        for item in &mut self.items[start..] {
+            item.vertex_color_encoding = encoding;
+        }
+    }
+
     #[inline(always)]
     fn push_sprite(
         &mut self,
@@ -174,6 +192,8 @@ impl FrameBuilder {
             blend,
             camera,
             kind: DrawKind::Sprite,
+            vertex_color_encoding: actors::VertexColorEncoding::Float,
+            sprite_shadow: true,
         });
     }
 
@@ -197,6 +217,8 @@ impl FrameBuilder {
             blend,
             camera,
             kind: DrawKind::Mesh,
+            vertex_color_encoding: actors::VertexColorEncoding::Float,
+            sprite_shadow: false,
         });
     }
 
@@ -220,6 +242,8 @@ impl FrameBuilder {
             blend,
             camera,
             kind: DrawKind::TexturedMesh,
+            vertex_color_encoding: actors::VertexColorEncoding::Float,
+            sprite_shadow: false,
         });
     }
 
@@ -372,6 +396,8 @@ impl FrameBuilder {
             camera,
             kind,
             payload_index,
+            vertex_color_encoding: old.vertex_color_encoding,
+            sprite_shadow: old.sprite_shadow,
         };
     }
 
@@ -433,6 +459,7 @@ enum EditablePayload {
 enum MeshVertices {
     Shared(Arc<[renderer::MeshVertex]>),
     Reusable(Arc<Vec<renderer::MeshVertex>>),
+    ReusableRange(Arc<Vec<renderer::MeshVertex>>, std::ops::Range<usize>),
 }
 
 impl AsRef<[renderer::MeshVertex]> for MeshVertices {
@@ -441,6 +468,7 @@ impl AsRef<[renderer::MeshVertex]> for MeshVertices {
         match self {
             Self::Shared(vertices) => vertices.as_ref(),
             Self::Reusable(vertices) => vertices.as_slice(),
+            Self::ReusableRange(vertices, range) => vertices.get(range.clone()).unwrap_or(&[]),
         }
     }
 }
@@ -1352,17 +1380,25 @@ where
         sequence.base_camera = base_camera;
     }
 
-    let sort_fallback = !builder
+    pack_draw_vertex_colors(
+        &mut builder,
+        &mut sprite_instances,
+        &mut scratch.recycled_text_mesh_vertices,
+    );
+    let needs_draw_order = !builder
         .items
         .windows(2)
         .all(|pair| pair[0].sort_key() <= pair[1].sort_key());
-    if sort_fallback {
+    if needs_draw_order {
         let sort_started = scratch.collect_frame_stats.then(Instant::now);
-        sort_composed_draw_items(&mut builder.items, scratch);
+        let used_prepared = scratch.draw_layer_order.apply(&mut builder.items);
+        if !used_prepared {
+            sort_composed_draw_items(&mut builder.items, scratch);
+        }
         if let Some(started) = sort_started {
             scratch.frame_stats.sort_us = elapsed_us_since(started);
+            scratch.frame_stats.sort_fallback = !used_prepared;
         }
-        scratch.frame_stats.sort_fallback = scratch.collect_frame_stats;
     }
     scratch.masks = masks;
     scratch.texture_cache = texture_cache;
@@ -1387,9 +1423,9 @@ where
     tmesh_geometries.clear();
     ops.clear();
     tmesh_geom_map.clear();
-    // Fallback sorting can fragment sprite runs. Count the gather plan while
+    // Reordering can fragment sprite runs. Count the gather plan while
     // finalizing so the hot path never rescans the completed operation list.
-    let gather_plan = if sort_fallback {
+    let gather_plan = if needs_draw_order {
         finish_frame::<true>(
             &mut builder,
             &mut mesh_vertices,
@@ -1408,7 +1444,7 @@ where
             &mut tmesh_geom_map,
         )
     };
-    if sort_fallback {
+    if needs_draw_order {
         let gather = if sprite_gather_is_profitable(gather_plan) {
             let mut sorted_sprite_instances = std::mem::take(&mut scratch.sorted_sprite_instances);
             gather_finalized_sprites(
@@ -1458,9 +1494,10 @@ pub struct ComposeScratch {
     ops: Vec<renderer::DrawOp>,
     render_target_frames: Vec<renderer::RenderTargetFrame>,
     render_target_scratches: Vec<Self>,
-    tmesh_geom_map: HashMap<TMeshGeomKey, u32, rustc_hash::FxBuildHasher>,
+    tmesh_geom_map: HashMap<TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>,
     cameras: Vec<Matrix4>,
     masks: Vec<WorldRect>,
+    draw_layer_order: DrawLayerOrder,
     z_counts: Vec<usize>,
     z_perm: Vec<usize>,
     sparse_z_keys: Vec<usize>,
@@ -1508,6 +1545,7 @@ pub struct ComposeStorageStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ComposeFrameStats {
     pub sort_us: u32,
+    /// The general sorter was needed for this frame.
     pub sort_fallback: bool,
     pub sprite_gathered: u32,
     pub sprite_runs_before: u32,
@@ -1544,6 +1582,9 @@ impl ComposeScratch {
         lookup_floor: usize,
     ) {
         reserve_vec_headroom(&mut self.frame_builder.items, draw_floor);
+        let ordered_capacity = self.frame_builder.items.capacity().min(MAX_PREPARED_LAYER_ITEMS);
+        let ordered_items = &mut self.draw_layer_order.ordered_items;
+        ordered_items.reserve_exact(ordered_capacity.saturating_sub(ordered_items.len()));
         reserve_vec_headroom(&mut self.frame_builder.textured_meshes, textured_mesh_floor);
         reserve_vec_headroom(&mut self.sprite_instances, draw_floor);
         reserve_vec_headroom(&mut self.sorted_sprite_instances, sorted_sprite_floor);
@@ -1653,7 +1694,10 @@ impl ComposeScratch {
         });
         ComposeStorageStats {
             capacities: [
-                saturating_u32(self.frame_builder.items.capacity()),
+                saturating_u32(
+                    self.frame_builder.items.capacity()
+                        .saturating_add(self.draw_layer_order.ordered_items.capacity()),
+                ),
                 saturating_u32(self.frame_builder.meshes.capacity()),
                 saturating_u32(self.frame_builder.textured_meshes.capacity()),
                 saturating_u32(self.sprite_instances.capacity()),
@@ -1732,7 +1776,7 @@ struct CachedRetainedFrame {
 /// bounded by the immutable child count supplied by the screen.
 #[derive(Default)]
 struct RetainedFrameCache {
-    entries: HashMap<RetainedFrameKey, CachedRetainedFrame, rustc_hash::FxBuildHasher>,
+    entries: HashMap<RetainedFrameKey, CachedRetainedFrame, deadlib_hash::FxBuildHasher>,
     stats: RetainedFrameCacheStats,
 }
 
@@ -1817,7 +1861,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
     tmesh_instances: &mut Vec<renderer::TexturedMeshInstanceRaw>,
     tmesh_geometries: &mut Vec<renderer::TexturedMeshGeometry>,
     ops: &mut Vec<renderer::DrawOp>,
-    geom_map: &mut HashMap<TMeshGeomKey, u32, rustc_hash::FxBuildHasher>,
+    geom_map: &mut HashMap<TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>,
 ) -> SpriteGatherStats {
     if ops.capacity() < builder.items.len() {
         ops.reserve(builder.items.len());
@@ -1891,6 +1935,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                     mesh_vertices,
                     &transform,
                     payload.tint,
+                    item.vertex_color_encoding,
                     payload.vertices.as_ref(),
                 );
                 let mut object_count = 1usize;
@@ -1915,6 +1960,7 @@ fn finish_frame<const TRACK_SPRITE_RUNS: bool>(
                         mesh_vertices,
                         &payload.transform,
                         payload.tint,
+                        next.vertex_color_encoding,
                         payload.vertices.as_ref(),
                     );
                     object_count += 1;
@@ -2032,7 +2078,7 @@ fn push_tmesh_geometry(
     cache_key: renderer::TMeshCacheKey,
     identity: Option<TMeshGeomKey>,
     geometries: &mut Vec<renderer::TexturedMeshGeometry>,
-    geom_map: &mut HashMap<TMeshGeomKey, u32, rustc_hash::FxBuildHasher>,
+    geom_map: &mut HashMap<TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>,
 ) -> u32 {
     if let Some(identity) = identity {
         let admit = geom_map.len() < FRAME_TMESH_GEOMS_MAX;
@@ -2082,6 +2128,7 @@ fn append_mesh_vertices(
     out: &mut Vec<renderer::MeshVertex>,
     transform: &Matrix4,
     tint: [f32; 4],
+    encoding: actors::VertexColorEncoding,
     vertices: &[renderer::MeshVertex],
 ) {
     if transform.x_axis == Vector4::X
@@ -2090,6 +2137,7 @@ fn append_mesh_vertices(
         && transform.w_axis.z == 0.0
         && transform.w_axis.w == 1.0
         && tint == [1.0; 4]
+        && encoding == actors::VertexColorEncoding::Float
     {
         let translate_x = transform.w_axis.x;
         let translate_y = transform.w_axis.y;
@@ -2104,14 +2152,81 @@ fn append_mesh_vertices(
         let pos = *transform * Vector4::new(vertex.pos[0], vertex.pos[1], 0.0, 1.0);
         renderer::MeshVertex {
             pos: [pos.x, pos.y],
-            color: [
-                vertex.color[0] * tint[0],
-                vertex.color[1] * tint[1],
-                vertex.color[2] * tint[2],
-                vertex.color[3] * tint[3],
-            ],
+            color: match encoding {
+                actors::VertexColorEncoding::Float => mul_rgba(vertex.color, tint),
+                actors::VertexColorEncoding::RageVColor => rage_vertex_color(mul_rgba(vertex.color, tint)),
+                actors::VertexColorEncoding::RageMultiVertex => rage_multi_vertex_color(vertex.color, tint),
+            },
         }
     }));
+}
+
+const MAX_PREPARED_LAYER_RUNS: usize = 128;
+const MAX_PREPARED_LAYER_ITEMS: usize = 4096;
+
+/// A pass usually emits the same sequence of layer runs even as draw counts
+/// vary. Keep their submission order and refresh only the live run boundaries.
+#[derive(Default)]
+struct DrawLayerOrder {
+    source_layers: Vec<i16>,
+    ordered_runs: Vec<usize>,
+    ordered_items: Vec<DrawItem>,
+}
+
+impl DrawLayerOrder {
+    fn apply(&mut self, items: &mut Vec<DrawItem>) -> bool {
+        if !(32..=MAX_PREPARED_LAYER_ITEMS).contains(&items.len()) {
+            return false;
+        }
+        let mut layers = [0i16; MAX_PREPARED_LAYER_RUNS];
+        let mut ends = [0usize; MAX_PREPARED_LAYER_RUNS + 1];
+        let mut count = 0;
+        for run in
+            items.chunk_by(|previous, next| previous.z == next.z && previous.order <= next.order)
+        {
+            let z = run[0].z;
+            // Consecutive runs of the same layer signal an order inversion.
+            if count == layers.len() || (count != 0 && layers[count - 1] == z) {
+                return false;
+            }
+            layers[count] = z;
+            ends[count + 1] = ends[count] + run.len();
+            count += 1;
+        }
+        if self.source_layers != layers[..count] {
+            self.source_layers.clear();
+            self.source_layers.extend_from_slice(&layers[..count]);
+            self.ordered_runs.clear();
+            self.ordered_runs.extend(0..count);
+            self.ordered_runs
+                .sort_unstable_by_key(|&run| (layers[run], run));
+            return false;
+        }
+
+        self.ordered_items.clear();
+        self.ordered_items.reserve(items.len());
+        for &run in &self.ordered_runs {
+            let slice = &items[ends[run]..ends[run + 1]];
+            // Separate runs of one layer can still interleave their order
+            // values, for example when an actor appends a shadow.
+            if self
+                .ordered_items
+                .last()
+                .is_some_and(|previous| previous.sort_key() > slice[0].sort_key())
+            {
+                return false;
+            }
+            self.ordered_items.extend_from_slice(slice);
+        }
+        // Preserve emitter headroom if a scene prewarmed a larger buffer.
+        if self.ordered_items.capacity() < items.capacity() {
+            items.copy_from_slice(&self.ordered_items);
+        } else {
+            std::mem::swap(items, &mut self.ordered_items);
+        }
+        self.ordered_items.clear();
+        true
+    }
 }
 
 // Discover, count, and validate the usual small layer set in one pass.
@@ -2814,7 +2929,7 @@ struct SharedLayoutEntry {
     layout_index: usize,
 }
 
-type TextLayoutHasher = rustc_hash::FxBuildHasher;
+type TextLayoutHasher = deadlib_hash::FxBuildHasher;
 type OwnedLayoutMap = HashMap<Box<str>, OwnedLayoutEntry, TextLayoutHasher>;
 type SharedAliasEntries = SmallVec<[SharedLayoutEntry; 1]>;
 type SharedAliasMap = HashMap<usize, SharedAliasEntries, TextLayoutHasher>;
@@ -2886,7 +3001,7 @@ impl TextureLookupCache {
 
     #[inline(always)]
     fn key_fingerprint(key: &str) -> u64 {
-        let mut hasher = rustc_hash::FxHasher::default();
+        let mut hasher = deadlib_hash::FxHasher::default();
         key.hash(&mut hasher);
         hasher.finish()
     }
@@ -3278,7 +3393,7 @@ pub struct TextLayoutFrameStats {
 /// Persistent bitmap-text layout storage owned by one presentation caller.
 ///
 /// The cache is single-threaded (`&mut self`) and lives for whatever scope its
-/// owner chooses; `DeadSync` uses separate UI and song-lifetime gameplay instances.
+/// owner chooses, such as separate UI and gameplay lifetimes.
 /// Callers prewarm before a live interval, then either freeze exactly or allow a
 /// bounded late reserve. A retained miss builds once, while overflow builds an
 /// uncached result without eviction, scans, or destructor cascades. `clear()` or
@@ -4197,7 +4312,7 @@ fn font_chain_key(font: &font::Font, fonts: &font::FontMap) -> u64 {
 
 #[inline(always)]
 fn text_layout_mesh_seed(key: TextLayoutKey, text: &str) -> u64 {
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = deadlib_hash::FxHasher::default();
     key.hash(&mut hasher);
     text.hash(&mut hasher);
     let seed = hasher.finish();
@@ -4215,7 +4330,7 @@ fn text_batch_cache_key(
     stroke: bool,
     align: actors::TextAlign,
 ) -> u64 {
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = deadlib_hash::FxHasher::default();
     layout_seed.hash(&mut hasher);
     texture_page.hash(&mut hasher);
     stroke.hash(&mut hasher);
@@ -4259,6 +4374,15 @@ fn cached_glyph(
 #[inline(always)]
 fn glyph_has_fill_quad(glyph: &CachedGlyph) -> bool {
     glyph.draw_quad && glyph.size[0].abs() >= 1e-6 && glyph.size[1].abs() >= 1e-6
+}
+
+#[inline(always)]
+fn glyph_mesh_page(glyph: &CachedGlyph, stroke: bool) -> Option<TextPageId> {
+    if stroke {
+        glyph.stroke_page
+    } else {
+        glyph_has_fill_quad(glyph).then_some(glyph.texture_page)
+    }
 }
 
 #[inline(always)]
@@ -4759,14 +4883,7 @@ fn visit_text_mesh_quads(
         let line_glyphs =
             &glyphs[line.glyph_start..line.glyph_start.saturating_add(line.glyph_len)];
         for glyph in line_glyphs {
-            let texture_page = if stroke {
-                glyph.stroke_page
-            } else if glyph_has_fill_quad(glyph) {
-                Some(glyph.texture_page)
-            } else {
-                None
-            };
-            if let Some(texture_page) = texture_page {
+            if let Some(texture_page) = glyph_mesh_page(glyph, stroke) {
                 visit(
                     texture_page,
                     pen_x_logical as f32 + glyph.offset[0],
@@ -4890,13 +5007,33 @@ fn push_transient_text_mesh_quad(
     out.extend(CORNERS.map(|corner| corners[corner]));
 }
 
+/// BitmapText applies horizontal crop to whole glyphs rather than to a
+/// rectangle: the left and right fractions select a run of the laid-out
+/// glyphs, counted across lines. `None` draws every glyph.
+fn text_glyph_crop_range(crop: [f32; 2], glyphs: usize) -> Option<std::ops::Range<usize>> {
+    let [left, right] = crop;
+    if left == 0.0 && right == 0.0 {
+        return None;
+    }
+    if left + right >= 1.0 {
+        return Some(0..0);
+    }
+    let count = glyphs as f32;
+    let index = |value: f32| (lrint_ties_even(value).max(0.0) as usize).min(glyphs);
+    let start = index(left * count);
+    let end = index(count - right * count);
+    Some(start..end.max(start))
+}
+
 fn build_transient_text_mesh_builders(
     layout: &CachedTextLayout,
+    visible_glyphs: usize,
     text_align: actors::TextAlign,
     attributes: &[actors::TextAttribute],
     jitter_seed: Option<u32>,
     distortion: f32,
     stroke: bool,
+    glyph_range: Option<&std::ops::Range<usize>>,
     builders: &mut Vec<TextMeshBatchBuilder>,
     recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
     attr_scratch: &mut TextAttrScratch,
@@ -4919,19 +5056,22 @@ fn build_transient_text_mesh_builders(
         .flatten();
 
     for line in &layout.lines {
+        if line.glyph_start >= visible_glyphs {
+            break;
+        }
         pen_y_logical += layout.font_height;
         let baseline_local_logical = pen_y_logical as f32;
         let mut pen_x_logical =
             start_x_logical(text_align, block_w_logical_even, line.width_i32 as f32);
-        let line_glyphs =
-            &layout.glyphs[line.glyph_start..line.glyph_start.saturating_add(line.glyph_len)];
-        for glyph in line_glyphs {
-            let texture_page = if stroke {
-                glyph.stroke_page
-            } else if glyph_has_fill_quad(glyph) {
-                Some(glyph.texture_page)
-            } else {
+        let glyph_end = (line.glyph_start + line.glyph_len).min(visible_glyphs);
+        let line_glyphs = &layout.glyphs[line.glyph_start..glyph_end];
+        for (index, glyph) in line_glyphs.iter().enumerate() {
+            let cropped =
+                glyph_range.is_some_and(|range| !range.contains(&(line.glyph_start + index)));
+            let texture_page = if cropped {
                 None
+            } else {
+                glyph_mesh_page(glyph, stroke)
             };
             let Some(texture_page) = texture_page else {
                 pen_x_logical += glyph.advance_i32;
@@ -5007,6 +5147,27 @@ fn build_cached_text_layout(
         layout_seed,
         CachedTextLayout::empty(),
     )
+}
+
+/// Logical width and height of a wrapped bitmap text block at unit zoom.
+pub fn measure_wrapped_text(
+    font: &font::Font,
+    fonts: &font::FontMap,
+    text: &str,
+    wrap_width_pixels: i32,
+) -> [i32; 2] {
+    let layout = build_cached_text_layout(
+        font,
+        fonts,
+        text,
+        font.line_spacing,
+        wrap_width_pixels,
+        0,
+    );
+    [
+        quantize_up_even_i32(layout.max_logical_width_i),
+        text_block_height_i(layout.font_height, layout.line_spacing, layout.lines.len()),
+    ]
 }
 
 fn rebuild_cached_text_layout(
@@ -5315,6 +5476,8 @@ fn capture_retained_frame(
             }
         };
         item.order = 0;
+        cached_builder.has_encoded_vertex_colors |=
+            item.vertex_color_encoding != actors::VertexColorEncoding::Float;
         cached_builder.items.push(item);
     }
     Some(CachedRetainedFrame {
@@ -5657,23 +5820,41 @@ fn push_shadow_objects_for_range(
                     .expect("draw item references live textured-mesh payload");
                 let mut instance = source.instance;
                 let mut shadow_tint = color;
-                shadow_tint[0] *= instance.tint[0];
-                shadow_tint[1] *= instance.tint[1];
-                shadow_tint[2] *= instance.tint[2];
+                let native_sprite =
+                    item.vertex_color_encoding == actors::VertexColorEncoding::RageVColor;
+                if !native_sprite && !item.sprite_shadow {
+                    shadow_tint[0] *= instance.tint[0];
+                    shadow_tint[1] *= instance.tint[1];
+                    shadow_tint[2] *= instance.tint[2];
+                }
                 shadow_tint[3] *= instance.tint[3];
                 instance.tint = shadow_tint;
                 instance.set_transform(t_world * instance.transform());
-                let vertices = match &source.vertices {
-                    renderer::TexturedMeshVertices::Shared(vertices) => {
-                        renderer::TexturedMeshVertices::Shared(Arc::clone(vertices))
+                let vertices = if native_sprite {
+                    let mut vertices = take_recycled_text_mesh_vertices(recycled_vertices);
+                    vertices.extend_from_slice(&source.vertices);
+                    // Sprite::DrawTexture uses the first corner's diffuse alpha
+                    // for all four shadow corners, separately for each fade quad.
+                    for quad in vertices.chunks_mut(6) {
+                        let alpha = quad[0].color[3];
+                        for vertex in quad {
+                            vertex.color = [1.0, 1.0, 1.0, alpha];
+                        }
                     }
-                    renderer::TexturedMeshVertices::Reusable(vertices) => {
-                        renderer::TexturedMeshVertices::Reusable(Arc::clone(vertices))
-                    }
-                    renderer::TexturedMeshVertices::Transient(vertices) => {
-                        let mut copy = take_recycled_text_mesh_vertices(recycled_vertices);
-                        copy.extend_from_slice(vertices);
-                        renderer::TexturedMeshVertices::Transient(copy)
+                    renderer::TexturedMeshVertices::Transient(vertices)
+                } else {
+                    match &source.vertices {
+                        renderer::TexturedMeshVertices::Shared(vertices) => {
+                            renderer::TexturedMeshVertices::Shared(Arc::clone(vertices))
+                        }
+                        renderer::TexturedMeshVertices::Reusable(vertices) => {
+                            renderer::TexturedMeshVertices::Reusable(Arc::clone(vertices))
+                        }
+                        renderer::TexturedMeshVertices::Transient(vertices) => {
+                            let mut copy = take_recycled_text_mesh_vertices(recycled_vertices);
+                            copy.extend_from_slice(vertices);
+                            renderer::TexturedMeshVertices::Transient(copy)
+                        }
                     }
                 };
                 out.push_textured_mesh(
@@ -5685,17 +5866,23 @@ fn push_shadow_objects_for_range(
                     TexturedMeshPayload {
                         instance,
                         vertices,
-                        geom_cache_key: source.geom_cache_key,
+                        geom_cache_key: if native_sprite {
+                            renderer::INVALID_TMESH_CACHE_KEY
+                        } else {
+                            source.geom_cache_key
+                        },
                         depth_test: source.depth_test,
                         depth_write: source.depth_write,
                         depth_test_on_fail: source.depth_test_on_fail,
                         clear_depth: source.clear_depth,
                         clear_depth_after: source.clear_depth_after,
-                        sampler: None,
+                        sampler: source.sampler,
                     },
                 );
             }
         }
+        out.items.last_mut().expect("shadow emitted a draw").sprite_shadow = item.sprite_shadow;
+        out.encode_vertex_colors(out.len() - 1, item.vertex_color_encoding);
     }
 }
 
@@ -5756,6 +5943,98 @@ impl ComposeStyle {
 #[inline(always)]
 fn mul_rgba(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
+}
+
+fn rage_vertex_color(color: [f32; 4]) -> [f32; 4] {
+    // RageTypes.h::FTOC truncates 256 bins, then clamps to an unsigned byte.
+    // Keep this at draw submission: actor/tween colors remain floating point.
+    color.map(|channel| f32::from((channel * 256.0) as u8) / 255.0)
+}
+
+fn rage_multi_vertex_color(color: [f32; 4], tint: [f32; 4]) -> [f32; 4] {
+    // ActorMultiVertex::SetVertexColor stores FTOC bytes. DrawPrimitives then
+    // multiplies those bytes by the final float diffuse and truncates again,
+    // without FTOC's 256 scale. A white channel therefore modulates 255.
+    std::array::from_fn(|axis| {
+        let byte = (color[axis] * 256.0) as u8;
+        f32::from((f32::from(byte) * tint[axis]) as u8) / 255.0
+    })
+}
+
+fn pack_draw_vertex_colors(
+    builder: &mut FrameBuilder,
+    sprites: &mut [renderer::SpriteInstanceRaw],
+    recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
+) {
+    if !std::mem::take(&mut builder.has_encoded_vertex_colors) {
+        return;
+    }
+    // Every parent/proxy tint and generated shadow is now present. Visibility
+    // decisions used the original float alpha, even when its packed byte is 0.
+    for item in &mut builder.items {
+        if item.kind == DrawKind::Mesh {
+            // Colored meshes are copied to the final vertex buffer below;
+            // encode during that copy, preserving their shared source buffers.
+            continue;
+        }
+        let encoding = std::mem::take(&mut item.vertex_color_encoding);
+        if encoding == actors::VertexColorEncoding::Float {
+            continue;
+        }
+        match item.kind {
+            DrawKind::Sprite => {
+                let sprite = &mut sprites[item.payload_index as usize];
+                sprite.tint = rage_vertex_color(sprite.tint);
+            }
+            DrawKind::TexturedMesh => {
+                let mesh = builder.textured_meshes[item.payload_index as usize]
+                    .as_mut()
+                    .expect("draw item references live textured-mesh payload");
+                // Binary corner colors commute with packing. Ordinary sprite
+                // quads, glow, and full-length fades retain their shared geometry.
+                let glow = mesh.instance.texture_mask > 0.5;
+                let modulate = encoding == actors::VertexColorEncoding::RageMultiVertex && !glow;
+                if mesh.vertices.iter().all(|vertex| {
+                    vertex
+                        .color
+                        .iter()
+                        .all(|&channel| channel == 1.0 || (!glow && channel == 0.0))
+                }) {
+                    mesh.instance.tint = if modulate {
+                        rage_multi_vertex_color([1.0; 4], mesh.instance.tint)
+                    } else {
+                        rage_vertex_color(mesh.instance.tint)
+                    };
+                    continue;
+                }
+                let source = std::mem::replace(
+                    &mut mesh.vertices,
+                    renderer::TexturedMeshVertices::Transient(Vec::new()),
+                );
+                let mut vertices = match source {
+                    renderer::TexturedMeshVertices::Transient(vertices) => vertices,
+                    source => {
+                        let mut vertices = take_recycled_text_mesh_vertices(recycled_vertices);
+                        vertices.extend_from_slice(&source);
+                        vertices
+                    }
+                };
+                for vertex in &mut vertices {
+                    vertex.color = if glow {
+                        rage_vertex_color(mesh.instance.tint)
+                    } else if modulate {
+                        rage_multi_vertex_color(vertex.color, mesh.instance.tint)
+                    } else {
+                        rage_vertex_color(mul_rgba(vertex.color, mesh.instance.tint))
+                    };
+                }
+                mesh.vertices = renderer::TexturedMeshVertices::Transient(vertices);
+                mesh.instance.tint = [1.0; 4];
+                mesh.geom_cache_key = renderer::INVALID_TMESH_CACHE_KEY;
+            }
+            DrawKind::Mesh => unreachable!("colored meshes are packed while finalizing the frame"),
+        }
+    }
 }
 
 #[inline(always)]
@@ -6038,6 +6317,7 @@ fn build_flat_sprite<T: TextureContext + ?Sized>(
                 item.order = *order_counter;
                 *order_counter = order_counter.saturating_add(1);
             }
+            out.encode_vertex_colors(before, sprite.vertex_color_encoding);
         },
     );
 }
@@ -6169,15 +6449,17 @@ fn build_flat_draws<T: TextureContext + ?Sized>(
                     };
                     build_textured_mesh_actor(
                         TexturedMeshActorView {
-                            align: [0.0, 0.0],
+                            placement: TexturedMeshPlacement::Flat {
+                                direct_affine: mesh.direct_affine_placement,
+                            },
                             offset: mesh.offset,
                             world_z: mesh.world_z,
-                            size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
                             environment: mesh.environment.as_ref(),
                             local_transform: mesh.local_transform,
                             texture: &mesh.texture,
                             tint: tints.apply(mesh.tint),
                             glow: tints.apply(mesh.glow),
+                            vertex_color_encoding: mesh.vertex_color_encoding,
                             vertices,
                             geom_cache_key: mesh.geom_cache_key,
                             uv_scale: mesh.uv_scale,
@@ -6441,11 +6723,13 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
         let (builders, recycled_vertices, attr_scratch) = scratch.transient_text_mesh_scratch();
         build_transient_text_mesh_builders(
             layout,
+            layout.glyphs.len(),
             text.align_text,
             &[],
             None,
             0.0,
             false,
+            None,
             builders,
             recycled_vertices,
             attr_scratch,
@@ -6465,11 +6749,13 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
             stroke_start = Some(out.len());
             build_transient_text_mesh_builders(
                 layout,
+                layout.glyphs.len(),
                 text.align_text,
                 &[],
                 None,
                 0.0,
                 true,
+                None,
                 builders,
                 recycled_vertices,
                 attr_scratch,
@@ -6493,6 +6779,7 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
             prepared_meshes,
             text.align_text,
             false,
+            None,
             &placement,
             [1.0; 4],
             Matrix4::IDENTITY,
@@ -6508,6 +6795,7 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
                 prepared_meshes,
                 text.align_text,
                 true,
+                None,
                 &placement,
                 stroke_color,
                 Matrix4::IDENTITY,
@@ -6550,16 +6838,26 @@ fn build_flat_prepared_text<T: TextureContext + ?Sized>(
     }
 }
 
+enum TexturedMeshPlacement {
+    Flat {
+        direct_affine: bool,
+    },
+    Actor {
+        align: [f32; 2],
+        size: [SizeSpec; 2],
+    },
+}
+
 struct TexturedMeshActorView<'a> {
     environment: Option<&'a actors::MeshEnvironment>,
-    align: [f32; 2],
+    placement: TexturedMeshPlacement,
     offset: [f32; 2],
     world_z: f32,
-    size: [actors::SizeSpec; 2],
     local_transform: Matrix4,
     texture: &'a actors::MeshTexture,
     tint: [f32; 4],
     glow: [f32; 4],
+    vertex_color_encoding: actors::VertexColorEncoding,
     vertices: TexturedMeshActorVertices<'a>,
     geom_cache_key: renderer::TMeshCacheKey,
     uv_scale: [f32; 2],
@@ -6710,16 +7008,27 @@ fn textured_mesh_actor_view(actor: &actors::Actor) -> Option<TexturedMeshActorVi
         | actors::Actor::ReusableTexturedMesh { environment, .. } => environment.as_ref(),
         _ => None,
     };
+    let vertex_color_encoding = match actor {
+        actors::Actor::TexturedMesh {
+            vertex_color_encoding,
+            ..
+        }
+        | actors::Actor::ReusableTexturedMesh {
+            vertex_color_encoding,
+            ..
+        } => *vertex_color_encoding,
+        _ => actors::VertexColorEncoding::Float,
+    };
     Some(TexturedMeshActorView {
         environment,
-        align,
+        placement: TexturedMeshPlacement::Actor { align, size },
         offset,
         world_z,
-        size,
         local_transform,
         texture,
         tint,
         glow,
+        vertex_color_encoding,
         vertices,
         geom_cache_key,
         uv_scale,
@@ -6763,6 +7072,66 @@ fn sphere_view(camera: Option<&Matrix4>, m: &Metrics) -> Matrix4 {
     Matrix4::from_cols(x, y, z, Vector4::W).transpose()
 }
 
+/// Whether a retained local matrix admits the flat placement shortcut with
+/// the same float bits as the full matrix product.
+#[must_use]
+pub fn flat_mesh_supports_affine_placement(local: &Matrix4) -> bool {
+    local.is_finite()
+        && local.w_axis.w == 1.0
+        && [local.x_axis, local.y_axis, local.z_axis]
+            .iter()
+            .all(|axis| {
+                axis.w.to_bits() == 0
+                // In a zero result, either nonnegative input guarantees one
+                // positive zero term in every lane of the original product.
+                && (!axis.x.is_sign_negative() || !axis.z.is_sign_negative())
+            })
+}
+
+#[inline(always)]
+fn place_flat_mesh_affine(
+    local: Matrix4,
+    parent: SmRect,
+    m: &Metrics,
+    offset: [f32; 2],
+    world_z: f32,
+) -> Option<Matrix4> {
+    let translation = Vector4::new(
+        m.left + (parent.x + offset[0]),
+        m.top - (parent.y + offset[1]),
+        world_z,
+        0.0,
+    );
+    if !translation.is_finite() {
+        return None;
+    }
+    let flip_y = Vector4::new(1.0, -1.0, 1.0, 1.0);
+    let reflect_basis = |axis| axis * flip_y + Vector4::ZERO;
+    Some(Matrix4::from_cols(
+        reflect_basis(local.x_axis),
+        reflect_basis(local.y_axis),
+        reflect_basis(local.z_axis),
+        local.w_axis * flip_y + (translation + Vector4::ZERO),
+    ))
+}
+
+#[inline(always)]
+fn textured_mesh_world_placement(
+    placement: &TexturedMeshPlacement,
+    parent: SmRect,
+    m: &Metrics,
+    offset: [f32; 2],
+    world_z: f32,
+) -> Matrix4 {
+    let (align, size) = match placement {
+        TexturedMeshPlacement::Flat { .. } => ([0.0; 2], [SizeSpec::Px(0.0); 2]),
+        TexturedMeshPlacement::Actor { align, size } => (*align, *size),
+    };
+    let rect = place_rect(parent, align, offset, size);
+    Matrix4::from_translation(Vector3::new(m.left + rect.x, m.top - rect.y, world_z))
+        * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     mesh: TexturedMeshActorView<'_>,
@@ -6789,12 +7158,21 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     }
 
     let offset = x_fold.map_or(mesh.offset, |fold| fold.offset(mesh.offset));
-    let rect = place_rect(parent, mesh.align, offset, mesh.size);
-    let base_x = m.left + rect.x;
-    let base_y = m.top - rect.y;
-    let transform = Matrix4::from_translation(Vector3::new(base_x, base_y, mesh.world_z))
-        * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0))
-        * mesh.local_transform;
+    let placement =
+        || textured_mesh_world_placement(&mesh.placement, parent, m, offset, mesh.world_z);
+    let transform = if matches!(
+        mesh.placement,
+        TexturedMeshPlacement::Flat {
+            direct_affine: true
+        }
+    ) && mesh.environment.is_none()
+        && let Some(transform) =
+            place_flat_mesh_affine(mesh.local_transform, parent, m, offset, mesh.world_z)
+    {
+        transform
+    } else {
+        placement() * mesh.local_transform
+    };
     let texture_handle = mesh.texture.texture_handle().unwrap_or_else(|| {
         let key = mesh
             .texture
@@ -6806,13 +7184,11 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     let mut additive_texture = 0;
     let mut additive_uv = [1.0, 1.0, 0.0, 0.0];
     if let Some(environment) = mesh.environment {
-        let placement = Matrix4::from_translation(Vector3::new(base_x, base_y, mesh.world_z))
-            * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0));
         let view = environment
             .camera
             .filter(|(projection, _)| camera_matrix == Some(projection))
             .map_or_else(|| sphere_view(camera_matrix, m), |(_, view)| view);
-        let eye = view * placement * environment.transform;
+        let eye = view * placement() * environment.transform;
         sphere_rows = [
             eye.row(0).to_array(),
             eye.row(1).to_array(),
@@ -6828,6 +7204,7 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
     let layer = base_z.saturating_add(mesh.z);
     let base_order = *order_counter;
     *order_counter = base_order.saturating_add(1);
+    let start = out.len();
     // A glow-only mesh has no diffuse pass, just like a glow-only Sprite.
     if mesh.tint[3] > 0.0 {
         out.push_textured_mesh(
@@ -6894,6 +7271,7 @@ fn build_textured_mesh_actor<T: TextureContext + ?Sized>(
             },
         );
     }
+    out.encode_vertex_colors(start, mesh.vertex_color_encoding);
 }
 
 #[inline(always)]
@@ -6976,6 +7354,7 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             shadow_len,
             shadow_color,
             effect,
+            vertex_color_encoding,
         } => {
             if !*visible {
                 return;
@@ -7125,6 +7504,7 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                             o
                         };
                     }
+                    out.encode_vertex_colors(before, *vertex_color_encoding);
                     if !glow_pass && has_shadow(*shadow_len) {
                         push_shadow_objects_for_range(
                             out,
@@ -7133,7 +7513,11 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                             before,
                             end,
                             *shadow_len,
-                            mul_rgba(*shadow_color, style.tint),
+                            if *vertex_color_encoding == actors::VertexColorEncoding::RageVColor {
+                                *shadow_color
+                            } else {
+                                mul_rgba(*shadow_color, style.tint)
+                            },
                         );
                     }
                 },
@@ -7145,12 +7529,16 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             offset,
             size,
             tint,
+            vertex_color_encoding,
             vertices,
             visible,
             blend,
             z,
         } => {
-            if !*visible || vertices.is_empty() {
+            let tint = mul_rgba(style.tint, *tint);
+            if !*visible || vertices.is_empty()
+                || (*vertex_color_encoding != actors::VertexColorEncoding::Float && tint[3] <= 0.0)
+            {
                 return;
             }
 
@@ -7171,10 +7559,11 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                 camera,
                 MeshPayload {
                     transform,
-                    tint: mul_rgba(style.tint, *tint),
+                    tint,
                     vertices: MeshVertices::Shared(Arc::clone(vertices)),
                 },
             );
+            out.encode_vertex_colors(out.len() - 1, *vertex_color_encoding);
         }
 
         actors::Actor::ReusableMesh {
@@ -7182,12 +7571,21 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             offset,
             size,
             tint,
+            vertex_color_encoding,
             vertices,
+            vertex_range,
             visible,
             blend,
             z,
         } => {
-            if !*visible || vertices.is_empty() {
+            let tint = mul_rgba(style.tint, *tint);
+            if !*visible
+                || vertices.is_empty()
+                || vertex_range
+                    .as_ref()
+                    .is_some_and(|range| range.is_empty() || range.end > vertices.len())
+                || (*vertex_color_encoding != actors::VertexColorEncoding::Float && tint[3] <= 0.0)
+            {
                 return;
             }
 
@@ -7208,10 +7606,16 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                 camera,
                 MeshPayload {
                     transform,
-                    tint: mul_rgba(style.tint, *tint),
-                    vertices: MeshVertices::Reusable(Arc::clone(vertices)),
+                    tint,
+                    vertices: match vertex_range {
+                        Some(range) => {
+                            MeshVertices::ReusableRange(Arc::clone(vertices), range.clone())
+                        }
+                        None => MeshVertices::Reusable(Arc::clone(vertices)),
+                    },
                 },
             );
+            out.encode_vertex_colors(out.len() - 1, *vertex_color_encoding);
         }
 
         actors::Actor::TexturedMesh { .. } | actors::Actor::ReusableTexturedMesh { .. } => {
@@ -7244,6 +7648,9 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             );
             let end = out.len();
             if has_shadow(*len) {
+                let native_sprite = out.items[start..end].iter().all(|item| {
+                    item.vertex_color_encoding == actors::VertexColorEncoding::RageVColor
+                });
                 push_shadow_objects_for_range(
                     out,
                     sprite_instances,
@@ -7251,7 +7658,11 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                     start,
                     end,
                     *len,
-                    mul_rgba(*color, style.tint),
+                    if native_sprite {
+                        *color
+                    } else {
+                        mul_rgba(*color, style.tint)
+                    },
                 );
             }
         }
@@ -7340,15 +7751,38 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             }
         }
 
-        actors::Actor::SharedCamera { view_proj, children } => {
+        actors::Actor::SharedCamera {
+            view_proj,
+            children,
+        } => {
             cameras.push(*view_proj);
             let id = cameras.len().saturating_sub(1).try_into().unwrap_or(0u8);
             build_actor_list(
                 children,
-                SmRect { x: 0.0, y: 0.0, w: m.right - m.left, h: m.top - m.bottom },
-                m, fonts, scratch, base_z, id, style, None, cameras, masks,
-                order_counter, out, sprite_instances, text_cache, texture_cache,
-                texture_ctx, actor_textures, total_elapsed, None,
+                SmRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: m.right - m.left,
+                    h: m.top - m.bottom,
+                },
+                m,
+                fonts,
+                scratch,
+                base_z,
+                id,
+                style,
+                None,
+                cameras,
+                masks,
+                order_counter,
+                out,
+                sprite_instances,
+                text_cache,
+                texture_cache,
+                texture_ctx,
+                actor_textures,
+                total_elapsed,
+                None,
             );
         }
 
@@ -7377,6 +7811,7 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
             jitter,
             distortion,
             clip,
+            glyph_crop,
             mask_dest,
             blend,
             shadow_len,
@@ -7400,6 +7835,15 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                 let layout = resolved.layout;
                 let prepared_meshes = resolved.prepared_meshes;
                 if layout.lines.is_empty() {
+                    return;
+                }
+                let visible_glyphs = attributes.visible_glyphs(layout.glyphs.len());
+                if visible_glyphs == 0 {
+                    return;
+                }
+                let partial_text = visible_glyphs < layout.glyphs.len();
+                let glyph_range = text_glyph_crop_range(*glyph_crop, layout.glyphs.len());
+                if glyph_range.as_ref().is_some_and(|range| range.is_empty()) {
                     return;
                 }
                 let mut effect_color = *color;
@@ -7445,9 +7889,10 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                             .and_then(|meshes| meshes.batches(*align_text, false))
                             .is_none();
                     if !transient_frame_inline
-                        && attributes.is_empty()
+                        && attributes.as_slice().is_empty()
                         && !*jitter
                         && text_distortion <= 1e-6
+                        && glyph_range.is_none()
                     {
                         push_resolved_text_mesh_batches(
                             out,
@@ -7455,6 +7900,10 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                             prepared_meshes,
                             *align_text,
                             false,
+                            partial_text.then(|| TextMeshReveal {
+                                glyphs: &layout.glyphs[..visible_glyphs],
+                                recycled_vertices: &mut scratch.recycled_text_mesh_vertices,
+                            }),
                             &placement,
                             [1.0; 4],
                             *local_transform,
@@ -7481,6 +7930,10 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                                 prepared_meshes,
                                 *align_text,
                                 true,
+                                partial_text.then(|| TextMeshReveal {
+                                    glyphs: &layout.glyphs[..visible_glyphs],
+                                    recycled_vertices: &mut scratch.recycled_text_mesh_vertices,
+                                }),
                                 &placement,
                                 stroke_rgba,
                                 *local_transform,
@@ -7506,11 +7959,13 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                             scratch.transient_text_mesh_scratch();
                         build_transient_text_mesh_builders(
                             layout,
+                            visible_glyphs,
                             *align_text,
                             attributes.as_slice(),
                             jitter.then(|| (total_elapsed * 8.0) as u32),
                             text_distortion,
                             false,
+                            glyph_range.as_ref(),
                             builders,
                             recycled_vertices,
                             attr_scratch,
@@ -7539,14 +7994,20 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                         if needs_stroke {
                             let stroke_start = out.len();
                             let stroke_start_sprite = sprite_instances.len();
-                            if transient_frame_inline || text_distortion > 1e-6 {
+                            if transient_frame_inline
+                                || partial_text
+                                || text_distortion > 1e-6
+                                || glyph_range.is_some()
+                            {
                                 build_transient_text_mesh_builders(
                                     layout,
+                                    visible_glyphs,
                                     *align_text,
                                     &[],
                                     None,
                                     text_distortion,
                                     true,
+                                    glyph_range.as_ref(),
                                     builders,
                                     recycled_vertices,
                                     attr_scratch,
@@ -7569,6 +8030,7 @@ fn build_actor_recursive<'a, T: TextureContext + ?Sized>(
                                     prepared_meshes,
                                     *align_text,
                                     true,
+                                    None,
                                     &placement,
                                     stroke_rgba,
                                     *local_transform,
@@ -8164,43 +8626,53 @@ fn calculate_uvs<T: TextureContext + ?Sized>(
     (uv_scale, uv_offset)
 }
 
-#[inline(always)]
-fn fold_sprite_xy_rot(
-    mut flip_x: bool,
-    mut flip_y: bool,
-    mut size_x: f32,
-    mut size_y: f32,
-    rot_x_deg: f32,
-    rot_y_deg: f32,
-) -> (bool, bool, f32, f32) {
-    // Sprite instances only preserve 2D rotation in the fast path. Fold SM's
-    // X/Y rotations into foreshortening plus texture flips so Y=180 mirrors
-    // horizontally instead of becoming an accidental in-plane 180-degree turn.
-    if rot_x_deg == 0.0 && rot_y_deg == 0.0 {
-        return (flip_x, flip_y, size_x, size_y);
-    }
+fn sprite_rotation_matrix(rot_x_deg: f32, rot_y_deg: f32, rot_z_deg: f32) -> Matrix4 {
+    // RageMatrixRotationXYZ, conjugated into this presenter's Y-up geometry.
+    // Sprite X/Y retain native angles; callers already convert Z to world space.
+    // Keep the native coefficients instead of accumulating three matrix products.
+    let [x, y, z] = [-rot_x_deg, rot_y_deg, rot_z_deg]
+        .map(|degrees| degrees * (std::f32::consts::PI / 180.0));
+    let (sx, cx) = (x.sin(), x.cos());
+    let (sy, cy) = (y.sin(), y.cos());
+    let (sz, cz) = (z.sin(), z.cos());
+    Matrix4::from_cols_array(&[
+        cz * cy, cz * sy * sx + sz * cx, cz * sy * cx + sz * -sx, 0.0,
+        -sz * cy, -sz * sy * sx + cz * cx, -sz * sy * cx + cz * -sx, 0.0,
+        -sy, cy * sx, cy * cx, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ])
+}
 
-    let cos_y = if rot_y_deg == 0.0 {
-        1.0
-    } else {
-        rot_y_deg.to_radians().cos()
-    };
-    size_x *= cos_y.abs();
-    if cos_y.is_sign_negative() {
-        flip_x = !flip_x;
+fn sprite_edge_fade(
+    crop: [f32; 4],
+    visible_size: [f32; 2],
+    fade: [f32; 4],
+    flips: [bool; 2],
+) -> [f32; 4] {
+    // Crop and flips cannot make a zero fade nonzero.
+    if fade.iter().all(|&value| value <= 0.0) {
+        return [0.0; 4];
     }
-
-    let cos_x = if rot_x_deg == 0.0 {
-        1.0
-    } else {
-        rot_x_deg.to_radians().cos()
-    };
-    size_y *= cos_x.abs();
-    if cos_x.is_sign_negative() {
-        flip_y = !flip_y;
+    // Sprite::DrawPrimitives specifies fades before crop. Negative crop can
+    // cancel a fade; opposing fades shrink together to fit the visible area.
+    let mut result = std::array::from_fn::<_, 4, _>(|index| {
+        (fade[index].clamp(0.0, 1.0) + crop[index].min(0.0)).max(0.0)
+    });
+    for axis in 0..2 {
+        let first = axis * 2;
+        let sum = result[first] + result[first + 1];
+        if sum > 0.0 && visible_size[axis] < sum {
+            let scale = visible_size[axis] / sum;
+            result[first] *= scale;
+            result[first + 1] *= scale;
+        }
+        result[first] = (result[first] / visible_size[axis]).clamp(0.0, 1.0);
+        result[first + 1] = (result[first + 1] / visible_size[axis]).clamp(0.0, 1.0);
+        if flips[axis] {
+            result.swap(first, first + 1);
+        }
     }
-
-    (flip_x, flip_y, size_x, size_y)
+    result
 }
 
 // The first tint is diffuse; the optional second tint is glow. Finish each
@@ -8296,8 +8768,6 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
         )
     };
 
-    let (flip_x, flip_y, size_x, size_y) =
-        fold_sprite_xy_rot(flip_x, flip_y, size_x, size_y, rot_x_deg, rot_y_deg);
     let texture_handle = match texture_handle {
         Some(handle) => handle,
         None => {
@@ -8306,7 +8776,14 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
         }
     };
 
-    if skew[0].abs() > f32::EPSILON || skew[1].abs() > f32::EPSILON {
+    let edge_fade = sprite_edge_fade(
+        [cropleft, cropright, croptop, cropbottom],
+        [sx_crop, sy_crop],
+        [fadeleft, faderight, fadetop, fadebottom],
+        [flip_x, flip_y],
+    );
+    let has_xy_rotation = rot_x_deg != 0.0 || rot_y_deg != 0.0;
+    if has_xy_rotation || skew[0].abs() > f32::EPSILON || skew[1].abs() > f32::EPSILON {
         let offset_sin = local_offset_rot_sin_cos[0];
         let offset_cos = local_offset_rot_sin_cos[1];
         let offset_world = Vector2::new(
@@ -8320,11 +8797,16 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
         let skew_y = Matrix4::from_cols_array(&[
             1.0, skew[1], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ]);
+        let rotation = if has_xy_rotation {
+            sprite_rotation_matrix(rot_x_deg, rot_y_deg, rot_z_deg)
+        } else {
+            Matrix4::from_rotation_z(rot_z_deg.to_radians())
+        };
         let transform = Matrix4::from_translation(Vector3::new(
             base_center.x + offset_world.x,
             base_center.y + offset_world.y,
             world_z,
-        )) * Matrix4::from_rotation_z(rot_z_deg.to_radians())
+        )) * rotation
             * skew_x
             * skew_y
             * Matrix4::from_translation(Vector3::new(crop_offset.x, crop_offset.y, 0.0))
@@ -8337,6 +8819,7 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
             [0.0, 0.0],
             false,
         );
+        let vertices = sprite_mesh_vertices(edge_fade);
         for (pass, &tint) in tints.iter().enumerate() {
             if tint[3] <= 0.0 {
                 continue;
@@ -8353,27 +8836,19 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
                 camera,
                 TexturedMeshPayload {
                     instance,
-                    vertices: renderer::TexturedMeshVertices::Shared(Arc::clone(
-                        skewed_sprite_vertices(),
-                    )),
+                    vertices: renderer::TexturedMeshVertices::Shared(Arc::clone(&vertices)),
                     geom_cache_key: renderer::INVALID_TMESH_CACHE_KEY,
                     depth_test: false,
                     depth_write: false,
                     depth_test_on_fail: false,
                     clear_depth: false,
                     clear_depth_after: false,
-                    // Mesh draws otherwise select repeat addressing. A target
-                    // sprite must retain the target's clamp/nearest sampling.
-                    sampler: renderer::is_render_target_texture(texture_handle).then_some(renderer::MeshSampler {
-                        filter: if renderer::render_target_uses_nearest(texture_handle) {
-                            renderer::SamplerFilter::Nearest
-                        } else {
-                            renderer::SamplerFilter::Linear
-                        },
-                        wrap: renderer::SamplerWrap::Clamp,
-                    }),
+                    // Changing geometry must not change a Sprite's texture
+                    // filtering, addressing, or render-target nearest tag.
+                    sampler: Some(renderer::MeshSampler::Texture),
                 },
             );
+            out.items.last_mut().expect("sprite emitted a mesh").sprite_shadow = true;
             finish_pass(out, sprite_instances, before, before_sprite, pass != 0);
         }
         return;
@@ -8384,51 +8859,17 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
     } else {
         rot_z_deg.to_radians().sin_cos()
     };
-
-    // Crop and flips cannot make a zero fade nonzero.
-    let edge_fade = if fadeleft <= 0.0 && faderight <= 0.0 && fadetop <= 0.0 && fadebottom <= 0.0 {
-        [0.0; 4]
+    // Sprite::DrawTexture crops local vertices before Actor's rotation. Keep
+    // that original pivot when the cropped quad uses the fast sprite path.
+    let (center_x, center_y) = if rot_z_deg == 0.0 {
+        (center_x, center_y)
     } else {
-        let fl = fadeleft.clamp(0.0, 1.0);
-        let fr = faderight.clamp(0.0, 1.0);
-        let ft = fadetop.clamp(0.0, 1.0);
-        let fb = fadebottom.clamp(0.0, 1.0);
-
-        // StepMania parity (Sprite::DrawPrimitives edge-fade behavior):
-        // - Fade distances are specified in the *pre-crop* [0..1] space.
-        // - Visible (post-crop) fraction is `(1 - crop_a - crop_b)`.
-        // - Negative crop values can "cancel" fade (used by Simply Love transitions).
-        let mut fl_size = (fl + cropleft.min(0.0)).max(0.0);
-        let mut fr_size = (fr + cropright.min(0.0)).max(0.0);
-        let mut ft_size = (ft + croptop.min(0.0)).max(0.0);
-        let mut fb_size = (fb + cropbottom.min(0.0)).max(0.0);
-
-        let sum_x = fl_size + fr_size;
-        if sum_x > 0.0 && sx_crop < sum_x {
-            let s = sx_crop / sum_x;
-            fl_size *= s;
-            fr_size *= s;
-        }
-
-        let sum_y = ft_size + fb_size;
-        if sum_y > 0.0 && sy_crop < sum_y {
-            let s = sy_crop / sum_y;
-            ft_size *= s;
-            fb_size *= s;
-        }
-
-        let mut fl_eff = (fl_size / sx_crop).clamp(0.0, 1.0);
-        let mut fr_eff = (fr_size / sx_crop).clamp(0.0, 1.0);
-        let mut ft_eff = (ft_size / sy_crop).clamp(0.0, 1.0);
-        let mut fb_eff = (fb_size / sy_crop).clamp(0.0, 1.0);
-
-        if flip_x {
-            std::mem::swap(&mut fl_eff, &mut fr_eff);
-        }
-        if flip_y {
-            std::mem::swap(&mut ft_eff, &mut fb_eff);
-        }
-        [fl_eff, fr_eff, ft_eff, fb_eff]
+        let crop_x = center_x - base_center.x;
+        let crop_y = center_y - base_center.y;
+        (
+            cos_z.mul_add(crop_x, -sin_z * crop_y) + base_center.x,
+            sin_z.mul_add(crop_x, cos_z * crop_y) + base_center.y,
+        )
     };
 
     let mut instance = renderer::SpriteInstanceRaw {
@@ -8457,7 +8898,55 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
     }
 }
 
-fn skewed_sprite_vertices() -> &'static Arc<[renderer::TexturedMeshVertex]> {
+fn sprite_mesh_vertices(edge_fade: [f32; 4]) -> Arc<[renderer::TexturedMeshVertex]> {
+    if !edge_fade.iter().any(|&value| value > 0.0) {
+        return Arc::clone(unit_sprite_vertices());
+    }
+    let axis_breaks = |left: f32, right: f32| {
+        let mut values = [0.0, 1.0, 1.0, 1.0];
+        if left > 0.0 { values[2] = left; }
+        if right > 0.0 { values[3] = 1.0 - right; }
+        values.sort_unstable_by(f32::total_cmp);
+        values
+    };
+    let xs = axis_breaks(edge_fade[0], edge_fade[1]);
+    let ys = axis_breaks(edge_fade[2], edge_fade[3]);
+    let vertex = |u: f32, v: f32| {
+        let mut alpha: f32 = 1.0;
+        for (distance, fade) in [u, 1.0 - u, v, 1.0 - v].into_iter().zip(edge_fade) {
+            if fade > 0.0 { alpha = alpha.min((distance / fade).clamp(0.0, 1.0)); }
+        }
+        renderer::TexturedMeshVertex {
+            pos: [u - 0.5, 0.5 - v, 0.0],
+            uv: [u, v],
+            color: [1.0, 1.0, 1.0, alpha],
+            ..renderer::TexturedMeshVertex::default()
+        }
+    };
+    // The sprite shader takes the minimum of four linear edge ramps. At most
+    // nine cells reproduce that surface; each corner cell's diagonal follows
+    // the meeting of its two ramps. Diffuse/glow share this bounded geometry.
+    let mut vertices = [renderer::TexturedMeshVertex::default(); 54];
+    let mut count = 0;
+    for y in ys.windows(2).filter(|pair| pair[0] < pair[1]) {
+        for x in xs.windows(2).filter(|pair| pair[0] < pair[1]) {
+            let [a, b, c, d] = [
+                vertex(x[0], y[0]), vertex(x[1], y[0]),
+                vertex(x[1], y[1]), vertex(x[0], y[1]),
+            ];
+            let cell = if a.color[3] + c.color[3] >= b.color[3] + d.color[3] {
+                [a, b, c, a, c, d]
+            } else {
+                [a, b, d, b, c, d]
+            };
+            vertices[count..count + 6].copy_from_slice(&cell);
+            count += 6;
+        }
+    }
+    Arc::from(&vertices[..count])
+}
+
+fn unit_sprite_vertices() -> &'static Arc<[renderer::TexturedMeshVertex]> {
     static VERTICES: OnceLock<Arc<[renderer::TexturedMeshVertex]>> = OnceLock::new();
     VERTICES.get_or_init(|| {
         let white = [1.0; 4];
@@ -8561,6 +9050,11 @@ const fn quantize_up_even_i32(v: i32) -> i32 {
     }
 }
 
+struct TextMeshReveal<'a> {
+    glyphs: &'a [CachedGlyph],
+    recycled_vertices: &'a mut Vec<Vec<renderer::TexturedMeshVertex>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
     out: &mut FrameBuilder,
@@ -8568,6 +9062,7 @@ fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
     prepared_meshes: Option<&PreparedTextMeshes>,
     align: actors::TextAlign,
     stroke: bool,
+    mut reveal: Option<TextMeshReveal<'_>>,
     placement: &TextLayoutPlacement,
     tint: [f32; 4],
     local_transform: Matrix4,
@@ -8575,7 +9070,9 @@ fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
     texture_generation: u64,
     texture_ctx: &T,
 ) {
-    if let Some(batches) = prepared_meshes.and_then(|meshes| meshes.batches(align, stroke)) {
+    if reveal.is_none()
+        && let Some(batches) = prepared_meshes.and_then(|meshes| meshes.batches(align, stroke))
+    {
         push_prepared_text_mesh_batches(
             out,
             layout,
@@ -8594,17 +9091,70 @@ fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
     } else {
         layout.fill_batches(align)
     };
-    push_text_mesh_batches(
-        out,
-        layout,
-        batches,
-        placement,
-        tint,
-        local_transform,
-        m,
-        texture_generation,
-        texture_ctx,
-    );
+    if batches.is_empty() || tint[3] <= 0.0 {
+        return;
+    }
+    let transform = Matrix4::from_translation(Vector3::new(
+        m.left + placement.block_center_x,
+        m.top - placement.block_center_y,
+        0.0,
+    )) * Matrix4::from_scale(Vector3::new(placement.sx, -placement.sy, 1.0))
+        * local_transform;
+
+    out.reserve(batches.len());
+    for batch in batches {
+        let revealed = reveal.as_mut().map(|reveal| {
+            let vertex_count = 6 * reveal
+                .glyphs
+                .iter()
+                .filter(|glyph| glyph_mesh_page(glyph, stroke) == Some(batch.texture_page))
+                .count();
+            (vertex_count, &mut *reveal.recycled_vertices)
+        });
+        let (vertices, geom_cache_key) = match revealed {
+            // Batches follow the order in which their pages first appear in the text.
+            Some((0, _)) => break,
+            Some((vertex_count, recycled_vertices)) if vertex_count < batch.vertices.len() => {
+                let mut vertices = take_recycled_text_mesh_vertices(recycled_vertices);
+                vertices.extend_from_slice(&batch.vertices[..vertex_count]);
+                (
+                    renderer::TexturedMeshVertices::Transient(vertices),
+                    renderer::INVALID_TMESH_CACHE_KEY,
+                )
+            }
+            _ => (
+                renderer::TexturedMeshVertices::Shared(Arc::clone(&batch.vertices)),
+                batch.geom_cache_key,
+            ),
+        };
+        out.push_textured_mesh(
+            layout
+                .texture_page(batch.texture_page)
+                .texture_handle(texture_generation, texture_ctx),
+            0,
+            0,
+            BlendMode::Alpha,
+            0,
+            TexturedMeshPayload {
+                instance: renderer::TexturedMeshInstanceRaw::new(
+                    transform,
+                    tint,
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                    false,
+                ),
+                vertices,
+                geom_cache_key,
+                depth_test: false,
+                depth_write: false,
+                depth_test_on_fail: false,
+                clear_depth: false,
+                clear_depth_after: false,
+                sampler: None,
+            },
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8622,6 +9172,7 @@ fn push_prepared_text_mesh_batches<T: TextureContext + ?Sized>(
     if batches.is_empty() || tint[3] <= 0.0 {
         return;
     }
+
     let transform = Matrix4::from_translation(Vector3::new(
         m.left + placement.block_center_x,
         m.top - placement.block_center_y,
@@ -8649,60 +9200,6 @@ fn push_prepared_text_mesh_batches<T: TextureContext + ?Sized>(
                     false,
                 ),
                 vertices: renderer::TexturedMeshVertices::Reusable(Arc::clone(&batch.vertices)),
-                geom_cache_key: batch.geom_cache_key,
-                depth_test: false,
-                depth_write: false,
-                depth_test_on_fail: false,
-                clear_depth: false,
-                clear_depth_after: false,
-                sampler: None,
-            },
-        );
-    }
-}
-
-fn push_text_mesh_batches<T: TextureContext + ?Sized>(
-    out: &mut FrameBuilder,
-    layout: &CachedTextLayout,
-    batches: &[CachedTextMeshBatch],
-    placement: &TextLayoutPlacement,
-    tint: [f32; 4],
-    local_transform: Matrix4,
-    m: &Metrics,
-    texture_generation: u64,
-    texture_ctx: &T,
-) {
-    if batches.is_empty() || tint[3] <= 0.0 {
-        return;
-    }
-
-    let transform = Matrix4::from_translation(Vector3::new(
-        m.left + placement.block_center_x,
-        m.top - placement.block_center_y,
-        0.0,
-    )) * Matrix4::from_scale(Vector3::new(placement.sx, -placement.sy, 1.0))
-        * local_transform;
-
-    out.reserve(batches.len());
-    for batch in batches {
-        out.push_textured_mesh(
-            layout
-                .texture_page(batch.texture_page)
-                .texture_handle(texture_generation, texture_ctx),
-            0,
-            0,
-            BlendMode::Alpha,
-            0,
-            TexturedMeshPayload {
-                instance: renderer::TexturedMeshInstanceRaw::new(
-                    transform,
-                    tint,
-                    [1.0, 1.0],
-                    [0.0, 0.0],
-                    [0.0, 0.0],
-                    false,
-                ),
-                vertices: renderer::TexturedMeshVertices::Shared(Arc::clone(&batch.vertices)),
                 geom_cache_key: batch.geom_cache_key,
                 depth_test: false,
                 depth_write: false,
@@ -9388,6 +9885,7 @@ fn clipped_sprite_object_to_world_rect(
 #[derive(Clone, Copy)]
 struct ClipVertex {
     pos: [f32; 2],
+    world_z: f32,
     uv: [f32; 2],
     color: [f32; 4],
 }
@@ -9507,6 +10005,7 @@ fn lerp_clip(a: ClipVertex, b: ClipVertex, t: f32) -> ClipVertex {
             (b.pos[0] - a.pos[0]).mul_add(t, a.pos[0]),
             (b.pos[1] - a.pos[1]).mul_add(t, a.pos[1]),
         ],
+        world_z: (b.world_z - a.world_z).mul_add(t, a.world_z),
         uv: [
             (b.uv[0] - a.uv[0]).mul_add(t, a.uv[0]),
             (b.uv[1] - a.uv[1]).mul_add(t, a.uv[1]),
@@ -9729,7 +10228,13 @@ fn clip_textured_mesh_to_world_rect_inner<const FMA: bool>(
             clip,
             texture_mask,
             recycled_vertices,
-            |pos| affine_world_xy_3d(&transform, pos),
+            |pos| {
+                let xy = affine_world_xy_3d(&transform, pos);
+                let z = transform.z_axis.z.mul_add(
+                    pos[2], transform.y_axis.z.mul_add(pos[1], transform.x_axis.z * pos[0]),
+                ) + transform.w_axis.z;
+                [xy[0], xy[1], z]
+            },
         )
     } else {
         clip_textured_mesh_to_world_rect_with::<FMA>(
@@ -9741,7 +10246,11 @@ fn clip_textured_mesh_to_world_rect_inner<const FMA: bool>(
             clip,
             texture_mask,
             recycled_vertices,
-            |pos| world_xy_3d(&transform, pos),
+            |pos| {
+                let clip = transform * Vector4::new(pos[0], pos[1], pos[2], 1.0);
+                let inv_w = if clip.w.abs() > f32::EPSILON { clip.w.recip() } else { 1.0 };
+                [clip.x * inv_w, clip.y * inv_w, clip.z * inv_w]
+            },
         )
     }
 }
@@ -9757,7 +10266,7 @@ fn clip_textured_mesh_to_world_rect_with<const FMA: bool>(
     clip: WorldRect,
     texture_mask: bool,
     mut recycled_vertices: Option<&mut Vec<Vec<renderer::TexturedMeshVertex>>>,
-    mut world_xy: impl FnMut([f32; 3]) -> [f32; 2],
+    mut world_xyz: impl FnMut([f32; 3]) -> [f32; 3],
 ) -> Option<ClippedSpriteObject> {
     if vertices.len() < 3 {
         return None;
@@ -9765,9 +10274,9 @@ fn clip_textured_mesh_to_world_rect_with<const FMA: bool>(
 
     let mut out: Option<Vec<renderer::TexturedMeshVertex>> = None;
     for tri in vertices.as_chunks::<3>().0 {
-        let p0 = world_xy(tri[0].pos);
-        let p1 = world_xy(tri[1].pos);
-        let p2 = world_xy(tri[2].pos);
+        let p0 = world_xyz(tri[0].pos);
+        let p1 = world_xyz(tri[1].pos);
+        let p2 = world_xyz(tri[2].pos);
         let left = p0[0].min(p1[0]).min(p2[0]);
         let right = p0[0].max(p1[0]).max(p2[0]);
         let bottom = p0[1].min(p1[1]).min(p2[1]);
@@ -9789,7 +10298,7 @@ fn clip_textured_mesh_to_world_rect_with<const FMA: bool>(
                 ]
                 .map(|(pos, uv, color)| renderer::TexturedMeshVertex {
                     normal: [0.0; 4],
-                    pos: [pos[0], pos[1], 0.0],
+                    pos,
                     uv,
                     tex_matrix_scale: [1.0, 1.0],
                     color,
@@ -9800,17 +10309,20 @@ fn clip_textured_mesh_to_world_rect_with<const FMA: bool>(
 
         let poly = [
             ClipVertex {
-                pos: p0,
+                pos: [p0[0], p0[1]],
+                world_z: p0[2],
                 uv: uv0,
                 color: tri[0].color,
             },
             ClipVertex {
-                pos: p1,
+                pos: [p1[0], p1[1]],
+                world_z: p1[2],
                 uv: uv1,
                 color: tri[1].color,
             },
             ClipVertex {
-                pos: p2,
+                pos: [p2[0], p2[1]],
+                world_z: p2[2],
                 uv: uv2,
                 color: tri[2].color,
             },
@@ -9831,7 +10343,7 @@ fn clip_textured_mesh_to_world_rect_with<const FMA: bool>(
             out.extend([base, clipped[i], clipped[i + 1]].map(|vertex| {
                 renderer::TexturedMeshVertex {
                     normal: [0.0; 4],
-                    pos: [vertex.pos[0], vertex.pos[1], 0.0],
+                    pos: [vertex.pos[0], vertex.pos[1], vertex.world_z],
                     uv: vertex.uv,
                     tex_matrix_scale: [1.0, 1.0],
                     color: vertex.color,
@@ -9975,21 +10487,25 @@ fn clip_rotated_sprite_to_world_rect_inner<const FMA: bool>(
                 offset_world,
                 [-0.5_f32, -0.5_f32],
             ),
+            world_z: center[2],
             uv: [uv_offset[0], uv_offset[1] + uv_scale[1]],
             color: [1.0; 4],
         },
         ClipVertex {
             pos: sprite_world_xy(center, size, rot_sin_cos, offset_world, [0.5_f32, -0.5_f32]),
+            world_z: center[2],
             uv: [uv_offset[0] + uv_scale[0], uv_offset[1] + uv_scale[1]],
             color: [1.0; 4],
         },
         ClipVertex {
             pos: sprite_world_xy(center, size, rot_sin_cos, offset_world, [0.5_f32, 0.5_f32]),
+            world_z: center[2],
             uv: [uv_offset[0] + uv_scale[0], uv_offset[1]],
             color: [1.0; 4],
         },
         ClipVertex {
             pos: sprite_world_xy(center, size, rot_sin_cos, offset_world, [-0.5_f32, 0.5_f32]),
+            world_z: center[2],
             uv: [uv_offset[0], uv_offset[1]],
             color: [1.0; 4],
         },
@@ -10015,7 +10531,7 @@ fn clip_rotated_sprite_to_world_rect_inner<const FMA: bool>(
         for v in [base, clipped[i], clipped[i + 1]] {
             out.push(renderer::TexturedMeshVertex {
                 normal: [0.0; 4],
-                pos: [v.pos[0], v.pos[1], 0.0],
+                pos: [v.pos[0], v.pos[1], v.world_z],
                 uv: v.uv,
                 tex_matrix_scale: [1.0, 1.0],
                 color: v.color,
@@ -10053,6 +10569,10 @@ mod tests {
         include!("compose_sprite_passes.rs");
     }
 
+    mod native_vertex_colors {
+        include!("compose_native_vertex_colors.rs");
+    }
+
     use super::{
         ActorSegment, ActorXFold, ByteIndex, CachedGlyph, CachedTextLayout, CachedTextMeshBatch,
         CachedTextMeshVariants, CachedTextPage, ComposeScratch, DrawItem, EditableDraw,
@@ -10064,7 +10584,7 @@ mod tests {
         build_screen_segments_cached_with_scratch_and_texture_context_and_actor_resources,
         build_transient_text_mesh_builders, clip_object_to_world_masks,
         clip_sprite_object_to_world_rect, clipped_sprite_object_to_world_rect, finish_frame,
-        fold_sprite_xy_rot, font_chain_key, gather_finalized_sprites, mul_rgba,
+        font_chain_key, gather_finalized_sprites, mul_rgba,
         prewarm_cached_prepared_inline_text_slot, prewarm_frame_inline_text_slot,
         prewarm_prepared_inline_text_slot, prewarm_u32_text_slot, push_shadow_objects_for_range,
         resolve_sprite_size_like_sm, sort_composed_draw_items, sort_draw_items, str_ptr,
@@ -10084,7 +10604,7 @@ mod tests {
         RenderFrame, SpriteInstanceRaw, SpriteRun, TMeshCacheKey, TexturedMeshGeometry,
         TexturedMeshInstanceRaw, TexturedMeshRun, TexturedMeshVertex, render_target_texture_handle,
     };
-    use glam::{Mat4 as Matrix4, Vec3 as Vector3};
+    use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -10458,6 +10978,7 @@ mod tests {
 
     fn test_sprite(source: SpriteSource) -> Actor {
         Actor::Sprite {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [4.0, 8.0],
             world_z: 0.0,
@@ -10607,6 +11128,7 @@ mod tests {
     #[test]
     fn build_screen_reserves_recycled_buffers_from_len() {
         let actor = Actor::Mesh {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
             size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
@@ -10652,6 +11174,8 @@ mod tests {
             color: [0.8, 0.6, 0.4, 0.5],
         }]);
         let actors = [Actor::ReusableMesh {
+            vertex_range: None,
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
             size: [SizeSpec::Px(1.0), SizeSpec::Px(1.0)],
@@ -10674,6 +11198,42 @@ mod tests {
             [run.vertex_start as usize..(run.vertex_start + run.vertex_count) as usize];
         assert_eq!(composed.len(), vertices.len());
         assert_eq!(composed[0].color, [0.4, 0.15, 0.4, 0.375]);
+    }
+
+    #[test]
+    fn reusable_mesh_draws_only_the_selected_triangles() {
+        let vertices = Arc::new(
+            (0..12)
+                .map(|x| MeshVertex {
+                    pos: [x as f32, 0.0],
+                    color: [1.0; 4],
+                })
+                .collect(),
+        );
+        let actors = [Actor::ReusableMesh {
+            align: [0.0; 2],
+            offset: [-3.0, 0.0],
+            size: [SizeSpec::Px(12.0), SizeSpec::Px(1.0)],
+            tint: [1.0; 4],
+            vertex_color_encoding: Default::default(),
+            vertices,
+            vertex_range: Some(3..9),
+            visible: true,
+            blend: BlendMode::Alpha,
+            z: 4,
+        }];
+        let metrics = Metrics {
+            left: 0.0,
+            right: 100.0,
+            top: 100.0,
+            bottom: 0.0,
+        };
+        let frame = build_screen(&actors, [0.0; 4], &metrics, &font::FontMap::default(), 0.0);
+        let run = mesh_run(&frame, 0);
+        assert_eq!(run.vertex_count, 6);
+        for (index, vertex) in frame.mesh_vertices.iter().enumerate() {
+            assert_eq!(vertex.pos[0], index as f32);
+        }
     }
 
     #[test]
@@ -10718,7 +11278,7 @@ mod tests {
         let mut geometries = Vec::new();
         let mut ops = Vec::new();
         let mut geometry_map =
-            HashMap::<super::TMeshGeomKey, u32, rustc_hash::FxBuildHasher>::default();
+            HashMap::<super::TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>::default();
 
         super::finish_frame::<false>(
             &mut builder,
@@ -10744,7 +11304,7 @@ mod tests {
             ]))
         };
         let mut geometries = Vec::new();
-        let mut map = HashMap::<super::TMeshGeomKey, u32, rustc_hash::FxBuildHasher>::default();
+        let mut map = HashMap::<super::TMeshGeomKey, u32, deadlib_hash::FxBuildHasher>::default();
 
         for key in 1..=super::FRAME_TMESH_GEOMS_MAX as u64 {
             let identity = super::TMeshGeomKey::Cached(key);
@@ -10814,6 +11374,7 @@ mod tests {
             },
         ]);
         let mesh = Actor::Mesh {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [3.0, 4.0],
             size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
@@ -10919,6 +11480,7 @@ mod tests {
             },
         ]);
         let source = [Actor::Mesh {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [3.0, 4.0],
             size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
@@ -10929,6 +11491,7 @@ mod tests {
             z: 7,
         }];
         let materialized = [Actor::Mesh {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [3.0, 4.0],
             size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
@@ -11024,7 +11587,7 @@ mod tests {
             bottom: -450.0,
         };
         let source_view_proj =
-            glam::camera::rh::proj::opengl::orthographic(-427.0, 427.0, -240.0, 240.0, -1.0, 1.0);
+            deadlib_math::Mat4::orthographic_rh_gl(-427.0, 427.0, -240.0, 240.0, -1.0, 1.0);
         let nested_view_proj =
             Matrix4::from_translation(Vector3::new(0.25, -0.5, 0.0)) * source_view_proj;
         let transform = Matrix4::from_translation(Vector3::new(-800.0, 450.0, 0.0))
@@ -11052,7 +11615,7 @@ mod tests {
             &font::FontMap::default(),
             0.0,
         );
-        let root_view_proj = glam::camera::rh::proj::opengl::orthographic(
+        let root_view_proj = deadlib_math::Mat4::orthographic_rh_gl(
             metrics.left,
             metrics.right,
             metrics.bottom,
@@ -11086,6 +11649,94 @@ mod tests {
             "actor segments must not embed retained 4x4 camera matrices: {} bytes",
             std::mem::size_of::<ActorSegment<'_>>()
         );
+    }
+
+    #[test]
+    fn flat_mesh_placement_matches_actor_matrix_arithmetic() {
+        use super::{
+            SmRect, TexturedMeshPlacement, flat_mesh_supports_affine_placement,
+            place_flat_mesh_affine, place_rect, textured_mesh_world_placement,
+        };
+        use deadlib_math::Vec4;
+
+        let mut affine = Matrix4::from_rotation_x(0.31)
+            * Matrix4::from_rotation_z(-1.6)
+            * Matrix4::from_scale(Vector3::new(-1.25, 0.5, 2.0));
+        affine.w_axis = Vec4::new(-0.0, 2.0, -3.0, 1.0);
+        let mut signed_zero_basis = Matrix4::IDENTITY;
+        signed_zero_basis.x_axis = Vec4::new(-1.0, 0.0, -2.0, 0.0);
+        let mut projective = affine;
+        projective.x_axis.w = -0.03125;
+        projective.y_axis.w = 0.0625;
+        projective.w_axis.w = 0.75;
+        let mut nonfinite = affine;
+        nonfinite.z_axis.x = f32::INFINITY;
+        let local_transforms = [
+            (Matrix4::IDENTITY, true),
+            (affine, true),
+            (signed_zero_basis, false),
+            (projective, false),
+            (nonfinite, false),
+        ];
+        let size = [SizeSpec::Px(0.0); 2];
+
+        for origin in [[-0.0; 2], [30.5, -205.0], [-15.0, 5.0]] {
+            let parent = SmRect {
+                x: origin[0],
+                y: origin[1],
+                w: 640.0,
+                h: 480.0,
+            };
+            let metrics = Metrics {
+                left: origin[0],
+                top: origin[1],
+                right: 640.0,
+                bottom: -480.0,
+            };
+            for offset in [
+                [-0.0, 0.0],
+                [1.125, -120.32],
+                [-98.51, 300.0],
+                [f32::INFINITY, 22.5],
+                [22.5, f32::NAN],
+            ] {
+                for world_z in [-0.0, 0.0, 17.4, -10.125, f32::NEG_INFINITY] {
+                    let rect = place_rect(parent, [0.0; 2], offset, size);
+                    let translation =
+                        Vector3::new(metrics.left + rect.x, metrics.top - rect.y, world_z);
+                    let expected = Matrix4::from_translation(translation)
+                        * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0));
+                    for (local, direct_affine) in local_transforms {
+                        assert_eq!(flat_mesh_supports_affine_placement(&local), direct_affine);
+                        let fast = direct_affine
+                            .then(|| {
+                                place_flat_mesh_affine(local, parent, &metrics, offset, world_z)
+                            })
+                            .flatten();
+                        assert_eq!(fast.is_some(), direct_affine && translation.is_finite());
+                        let actual = fast
+                            .unwrap_or_else(|| {
+                                textured_mesh_world_placement(
+                                    &TexturedMeshPlacement::Flat { direct_affine },
+                                    parent,
+                                    &metrics,
+                                    offset,
+                                    world_z,
+                                ) * local
+                            })
+                            .to_cols_array();
+                        let expected = (expected * local).to_cols_array();
+                        for (actual, expected) in actual.into_iter().zip(expected) {
+                            if expected.is_nan() {
+                                assert!(actual.is_nan());
+                            } else {
+                                assert_eq!(actual.to_bits(), expected.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -11124,6 +11775,7 @@ mod tests {
             },
         ]);
         let sprite = FlatSprite {
+            vertex_color_encoding: Default::default(),
             center: [32.0, 48.0],
             world_z: 7.0,
             size: [64.0, 64.0],
@@ -11141,10 +11793,12 @@ mod tests {
             z: 8,
         };
         let mesh = FlatTexturedMesh {
+            vertex_color_encoding: Default::default(),
             environment: Some(environment.clone()),
             offset: [16.0, 20.0],
             world_z: 9.0,
             local_transform: Matrix4::from_rotation_z(0.25),
+            direct_affine_placement: true,
             texture: "flat-model.png".into(),
             tint: [0.4, 0.5, 0.6, 0.7],
             glow: [0.8, 0.9, 1.0, 0.2],
@@ -11163,6 +11817,7 @@ mod tests {
             z: 9,
         };
         let actor_sprite = Actor::Sprite {
+            vertex_color_encoding: Default::default(),
             align: [0.5, 0.5],
             offset: sprite.center,
             world_z: sprite.world_z,
@@ -11203,6 +11858,7 @@ mod tests {
             effect: EffectState::default(),
         };
         let actor_mesh = Actor::TexturedMesh {
+            vertex_color_encoding: Default::default(),
             environment: Some(environment.clone()),
             align: [0.0, 0.0],
             offset: mesh.offset,
@@ -11272,13 +11928,24 @@ mod tests {
             );
         assert_test_frames_equal(&expected, &actual);
 
-        // Both diffuse and glow passes retain culling through flat draws.
-        assert_eq!(actual.tmesh_instances.len(), 4);
+        // Both Model passes retain culling/environment state through flat draws.
+        // The tilted Sprite also emits diffuse/glow meshes, with no Model state.
+        assert!(actual.sprite_instances.is_empty());
+        assert_eq!(actual.tmesh_instances.len(), 6);
+        let model_texture = TestDrawTextureContext.texture_handle("flat-model.png");
+        let model_instances: Vec<_> = actual.ops.iter().filter_map(|op| match op {
+            DrawOp::TexturedMesh(run) if run.texture_handle == model_texture => Some(run),
+            _ => None,
+        }).flat_map(|run| {
+            let start = run.instance_start as usize;
+            &actual.tmesh_instances[start..start + run.instance_count as usize]
+        }).collect();
+        assert_eq!(model_instances.len(), 4);
         let expected_eye = eye
             * Matrix4::from_translation(Vector3::new(16.0, 80.0, 9.0))
             * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0))
             * environment.transform;
-        for instance in &actual.tmesh_instances {
+        for instance in &model_instances {
             if instance.texture_mask > 0.5 {
                 assert_eq!(instance.sphere_rows, [[0.0; 4]; 3]);
                 assert_eq!(instance.additive_texture, 0);
@@ -11294,7 +11961,22 @@ mod tests {
                 assert_ne!(instance.additive_texture, 0);
             }
         }
-        assert!(actual.tmesh_instances.iter().all(|i| i.cull_mode == 1.0));
+        assert!(model_instances.iter().all(|i| i.cull_mode == 1.0));
+        let sprite_texture = TestDrawTextureContext.texture_handle("flat-note.png");
+        let mut sprite_instances = 0;
+        for run in actual.ops.iter().filter_map(|op| match op {
+            DrawOp::TexturedMesh(run) if run.texture_handle == sprite_texture => Some(run),
+            _ => None,
+        }) {
+            let start = run.instance_start as usize;
+            for instance in &actual.tmesh_instances[start..start + run.instance_count as usize] {
+                assert_eq!(instance.cull_mode, 0.0);
+                assert_eq!(instance.sphere_rows, [[0.0; 4]; 3]);
+                assert_eq!(instance.additive_texture, 0);
+                sprite_instances += 1;
+            }
+        }
+        assert_eq!(sprite_instances, 2);
         let root_camera = Matrix4::from_scale(Vector3::new(0.8, 0.9, 1.0));
         let camera_suffix = Matrix4::from_rotation_z(0.2);
         let tint = [0.7, 0.8, 0.9, 0.6];
@@ -11364,6 +12046,7 @@ mod tests {
             },
         ]);
         let mesh = |tint, blend, z| Actor::Mesh {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [3.0, 4.0],
             size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
@@ -11476,6 +12159,7 @@ mod tests {
             },
         ]);
         let mesh = |x| Actor::Mesh {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [x, 4.0],
             size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
@@ -11757,6 +12441,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -12074,11 +12759,13 @@ mod tests {
         assert_ne!(fill[0].geom_cache_key, fill[1].geom_cache_key);
         build_transient_text_mesh_builders(
             &layout,
+            layout.glyphs.len(),
             TextAlign::Center,
             &[],
             None,
             0.0,
             false,
+            None,
             &mut builders,
             &mut recycled,
             &mut TextAttrScratch::default(),
@@ -12101,11 +12788,13 @@ mod tests {
         );
         build_transient_text_mesh_builders(
             &layout,
+            layout.glyphs.len(),
             TextAlign::Center,
             &[],
             None,
             0.0,
             true,
+            None,
             &mut builders,
             &mut recycled,
             &mut TextAttrScratch::default(),
@@ -12114,6 +12803,73 @@ mod tests {
         for (builder, batch) in builders.iter().zip(stroke) {
             assert_eq!(builder.texture_page, batch.texture_page);
             assert_eq!(builder.vertices.as_slice(), batch.vertices.as_ref());
+        }
+    }
+
+    #[test]
+    fn glyph_reveal_keeps_the_full_layout_and_draws_a_prefix_across_lines() {
+        let a = Arc::<str>::from("fill_a");
+        let b = Arc::<str>::from("fill_b");
+        let stroke_a = Arc::<str>::from("stroke_a");
+        let stroke_b = Arc::<str>::from("stroke_b");
+        let mut font = test_split_stroke_font(&a, &b, &stroke_a, &stroke_b);
+        font.ascii_glyphs[usize::from(b' ')] = Some(test_glyph(&b));
+        let fonts = font::FontMap::from_iter([("test", font)]);
+        let metrics = Metrics::centered(100.0, 100.0);
+        let mut actor = test_stroked_text_actor();
+        let Actor::Text {
+            content, align_text, ..
+        } = &mut actor
+        else {
+            unreachable!("test text actor remains text");
+        };
+        *content = TextContent::Shared(Arc::from(" A\nABA"));
+        *align_text = TextAlign::Center;
+        let mut cache = TextLayoutCache::default();
+        let mut scratch = ComposeScratch::default();
+        let mut draw = |actor: &Actor| {
+            build_screen_cached_with_scratch(
+                std::slice::from_ref(actor),
+                [0.0; 4],
+                &metrics,
+                &fonts,
+                0.0,
+                &mut cache,
+                &mut scratch,
+            )
+        };
+        let full = draw(&actor);
+        assert_eq!(full.ops.len(), 4);
+        for (fraction, a_vertices, b_vertices) in [(0.2, 0, 0), (0.6, 12, 0), (0.8, 12, 6)] {
+            let Actor::Text { attributes, .. } = &mut actor else {
+                unreachable!("test text actor remains text");
+            };
+            *attributes = TextAttributes::GlyphReveal(fraction);
+            let frame = draw(&actor);
+            let mut index = 0;
+            for full_index in 0..full.ops.len() {
+                let (full_run, full_instance, full_geometry) = tmesh_draw(&full, full_index);
+                let count = match full_geometry.vertices.len() {
+                    18 => a_vertices,
+                    6 => b_vertices,
+                    len => panic!("unexpected full text batch length {len}"),
+                };
+                if count == 0 {
+                    continue;
+                }
+                let (run, instance, geometry) = tmesh_draw(&frame, index);
+                assert_eq!(run.texture_handle, full_run.texture_handle);
+                assert_eq!(instance, full_instance);
+                assert_eq!(geometry.vertices.as_ref(), &full_geometry.vertices[..count]);
+                let expected_key = if count == full_geometry.vertices.len() {
+                    full_geometry.cache_key
+                } else {
+                    INVALID_TMESH_CACHE_KEY
+                };
+                assert_eq!(geometry.cache_key, expected_key);
+                index += 1;
+            }
+            assert_eq!(frame.ops.len(), index);
         }
     }
 
@@ -12166,6 +12922,7 @@ mod tests {
                     items: builder.items.clone(),
                     meshes: builder.meshes.clone(),
                     textured_meshes: builder.textured_meshes.clone(),
+                    has_encoded_vertex_colors: builder.has_encoded_vertex_colors,
                 },
                 sprites.clone(),
             );
@@ -13085,26 +13842,6 @@ mod tests {
         assert_px_size(plain, [256.0, 128.0]);
         assert_px_size(repeated, [256.0, 128.0]);
         assert_px_size(zoomed, [5120.0, 2560.0]);
-    }
-
-    #[test]
-    fn sprite_rotationy_180_folds_to_horizontal_flip() {
-        let (flip_x, flip_y, size_x, size_y) =
-            fold_sprite_xy_rot(false, false, 22.0, 10.0, 0.0, 180.0);
-        assert!(flip_x);
-        assert!(!flip_y);
-        assert!((size_x - 22.0).abs() < 0.0001);
-        assert!((size_y - 10.0).abs() < 0.0001);
-    }
-
-    #[test]
-    fn sprite_rotationx_180_folds_to_vertical_flip() {
-        let (flip_x, flip_y, size_x, size_y) =
-            fold_sprite_xy_rot(false, false, 22.0, 10.0, 180.0, 0.0);
-        assert!(!flip_x);
-        assert!(flip_y);
-        assert!((size_x - 22.0).abs() < 0.0001);
-        assert!((size_y - 10.0).abs() < 0.0001);
     }
 
     #[test]
@@ -14224,6 +14961,52 @@ mod tests {
     }
 
     #[test]
+    fn prepared_draw_layers_preserve_order_with_changing_run_lengths() {
+        use super::DrawLayerOrder;
+
+        let frame = |lengths: [usize; 5]| {
+            [10, -10, 0, 10, -10]
+                .into_iter()
+                .zip(lengths)
+                .flat_map(|(z, len)| std::iter::repeat_n(z, len))
+                .enumerate()
+                .map(|(index, z)| DrawItem::synthetic(z, index as u32, index as u32))
+                .collect::<Vec<_>>()
+        };
+        let mut plan = DrawLayerOrder::default();
+        let mut cold = frame([8; 5]);
+        assert!(!plan.apply(&mut cold));
+        assert_eq!(cold, frame([8; 5]));
+
+        for lengths in [[8; 5], [23, 1, 15, 24, 6], [1, 20, 30, 40, 50]] {
+            let mut draws = frame(lengths);
+            draws.reserve(512);
+            let capacity = draws.capacity();
+            let mut expected = draws.clone();
+            sort_composed_draw_items(&mut expected, &mut ComposeScratch::default());
+            assert!(plan.apply(&mut draws));
+            assert_eq!(draws, expected);
+            assert!(draws.capacity() >= capacity);
+        }
+
+        let mut inverted = frame([8; 5]);
+        // The two runs of Z=10 are sorted individually, but their painter
+        // orders overlap. The plan must leave the input for the fallback.
+        inverted[24].order = 0;
+        let original = inverted.clone();
+        assert!(!plan.apply(&mut inverted));
+        assert_eq!(inverted, original);
+        inverted[24].order = 25;
+        inverted[25].order = 24;
+        let original = inverted.clone();
+        assert!(!plan.apply(&mut inverted));
+        assert_eq!(inverted, original);
+
+        let mut heavy = frame([super::MAX_PREPARED_LAYER_ITEMS; 5]);
+        assert!(!plan.apply(&mut heavy));
+    }
+
+    #[test]
     fn composed_render_sort_preserves_monotonic_draw_order_within_layers() {
         const Z_VALUES: [i16; 7] = [-30_000, -8, 0, 1, 90, 2_101, 32_000];
         let mut items = (0usize..512)
@@ -14315,6 +15098,7 @@ mod tests {
             bottom: 0.0,
         };
         let mesh = Actor::TexturedMesh {
+            vertex_color_encoding: Default::default(),
             environment: None,
             align: [0.0, 0.0],
             offset: [10.0, 20.0],
@@ -14365,6 +15149,7 @@ mod tests {
             bottom: 0.0,
         };
         let sprite = Actor::Sprite {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [12.0, 18.0],
             world_z: 0.0,
@@ -14476,6 +15261,7 @@ mod tests {
             bottom: 0.0,
         };
         let mesh = Actor::Mesh {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
             size: [SizeSpec::Px(1.0), SizeSpec::Px(1.0)],
@@ -14519,6 +15305,7 @@ mod tests {
         };
         for alpha in [0.0, 1.0] {
             let mesh = Actor::TexturedMesh {
+                vertex_color_encoding: Default::default(),
                 environment: None,
                 align: [0.0; 2],
                 offset: [0.0; 2],
@@ -14578,15 +15365,15 @@ mod tests {
     #[test]
     fn mesh_batches_preserve_sampler_changes() {
         use deadlib_render_core::{MeshSampler, SamplerFilter, SamplerWrap};
-        let nearest = Some(MeshSampler {
+        let nearest = Some(MeshSampler::Override {
             filter: SamplerFilter::Nearest,
             wrap: SamplerWrap::Repeat,
         });
-        let linear = Some(MeshSampler {
+        let linear = Some(MeshSampler::Override {
             filter: SamplerFilter::Linear,
             wrap: SamplerWrap::Repeat,
         });
-        let clamp = Some(MeshSampler {
+        let clamp = Some(MeshSampler::Override {
             filter: SamplerFilter::Linear,
             wrap: SamplerWrap::Clamp,
         });
@@ -14784,6 +15571,7 @@ mod tests {
         };
         let vertices = Arc::new(vec![TexturedMeshVertex::default(); 6]);
         let actor = Actor::ReusableTexturedMesh {
+            vertex_color_encoding: Default::default(),
             environment: None,
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
@@ -14836,10 +15624,12 @@ mod tests {
         };
         let vertices = Arc::new(vec![TexturedMeshVertex::default(); 6]);
         let draws = [FlatDraw::TexturedMesh(FlatTexturedMesh {
+            vertex_color_encoding: Default::default(),
             environment: None,
             offset: [0.0, 0.0],
             world_z: 0.0,
             local_transform: Matrix4::IDENTITY,
+            direct_affine_placement: true,
             texture: "flat-reusable".into(),
             tint: [1.0; 4],
             glow: [1.0, 1.0, 1.0, 0.0],
@@ -14907,6 +15697,7 @@ mod tests {
             z: 0,
         }];
         let draws = [FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
             center: [12.0, 24.0],
             world_z: 0.0,
             size: [16.0, 32.0],
@@ -14987,6 +15778,7 @@ mod tests {
             blend: Some(BlendMode::Add),
         }];
         let draws = [FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
             center: [12.0, 24.0],
             world_z: 0.0,
             size: [16.0, 32.0],
@@ -15056,7 +15848,7 @@ mod tests {
             bottom: 0.0,
         };
         let enclosing = Matrix4::from_rotation_z(0.2);
-        let source_camera = Matrix4::from_translation(glam::Vec3::new(0.125, -0.25, 0.0));
+        let source_camera = Matrix4::from_translation(deadlib_math::Vec3::new(0.125, -0.25, 0.0));
         let source = SpriteSource::static_texture("nested-proxy-sprite");
         let mut child = test_sprite(source.clone());
         let Actor::Sprite { z, .. } = &mut child else {
@@ -15084,6 +15876,7 @@ mod tests {
             blend: Some(BlendMode::Add),
         }];
         let draws = [FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
             center: [12.0, 24.0],
             world_z: 0.0,
             size: [16.0, 32.0],
@@ -15144,7 +15937,7 @@ mod tests {
             bottom: 0.0,
         };
         let enclosing = Matrix4::from_rotation_z(0.2);
-        let hud_camera = Matrix4::from_translation(glam::Vec3::new(0.125, -0.25, 0.0));
+        let hud_camera = Matrix4::from_translation(deadlib_math::Vec3::new(0.125, -0.25, 0.0));
         let field_camera = Matrix4::from_rotation_x(0.15);
         let source = SpriteSource::static_texture("paired-proxy-sprite");
         let hud_actor = test_sprite(source.clone());
@@ -15193,6 +15986,7 @@ mod tests {
         }];
         let draw = |center, z| {
             FlatDraw::Sprite(FlatSprite {
+                vertex_color_encoding: Default::default(),
                 center,
                 world_z: 0.0,
                 size: [16.0, 32.0],
@@ -15256,10 +16050,11 @@ mod tests {
             top: 100.0,
             bottom: 0.0,
         };
-        let camera = Matrix4::from_translation(glam::Vec3::new(0.125, -0.25, 0.0));
+        let camera = Matrix4::from_translation(deadlib_math::Vec3::new(0.125, -0.25, 0.0));
         let specs = [(0.0, 200), (1.0, 95), (2.0, 196), (3.0, 195), (4.0, 196)];
         let draws = specs.map(|(x, z)| {
             FlatDraw::Sprite(FlatSprite {
+                vertex_color_encoding: Default::default(),
                 center: [x + 8.0, 24.0],
                 world_z: 0.0,
                 size: [16.0, 32.0],
@@ -15360,10 +16155,12 @@ mod tests {
             bottom: 0.0,
         };
         let mesh = FlatTexturedMesh {
+            vertex_color_encoding: Default::default(),
             environment: None,
             offset: [0.0; 2],
             world_z: 0.0,
             local_transform: Matrix4::IDENTITY,
+            direct_affine_placement: true,
             texture: "proxy-mesh".into(),
             tint: [0.0; 4],
             glow: [0.0; 4],
@@ -15471,6 +16268,7 @@ mod tests {
             bottom: 0.0,
         };
         let mesh = Actor::TexturedMesh {
+            vertex_color_encoding: Default::default(),
             environment: None,
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
@@ -15525,6 +16323,7 @@ mod tests {
             bottom: 0.0,
         };
         let sprite = Actor::Sprite {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
             world_z: 0.0,
@@ -15619,6 +16418,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -15633,6 +16433,76 @@ mod tests {
         assert_eq!(instance.tint, [0.5, 0.75, 1.0, 1.0]);
         assert_eq!(geometry.vertices.len(), 12);
         assert_ne!(geometry.cache_key, INVALID_TMESH_CACHE_KEY);
+    }
+
+    // BitmapText crop hides whole glyphs, counted across lines, and leaves
+    // the remaining glyphs where the full text laid them out.
+    #[test]
+    fn text_glyph_crop_hides_glyphs_without_moving_the_rest() {
+        let metrics = Metrics {
+            left: 0.0,
+            right: 200.0,
+            top: 100.0,
+            bottom: 0.0,
+        };
+        let fonts = font::FontMap::from_iter([("test", test_font())]);
+        let draw = |glyph_crop: [f32; 2]| {
+            let actors = [Actor::Text {
+                align: [0.5, 0.5],
+                offset: [100.0, 50.0],
+                local_transform: Matrix4::IDENTITY,
+                color: [1.0; 4],
+                stroke_color: None,
+                glow: [0.0; 4],
+                font: "test",
+                content: TextContent::static_str("AB\nBA"),
+                attributes: TextAttributes::default(),
+                align_text: TextAlign::Center,
+                z: 0,
+                scale: [1.0, 1.0],
+                fit_width: None,
+                fit_height: None,
+                line_spacing: None,
+                wrap_width_pixels: None,
+                max_width: None,
+                max_height: None,
+                max_w_pre_zoom: false,
+                max_h_pre_zoom: false,
+                jitter: false,
+                distortion: 0.0,
+                clip: None,
+                glyph_crop,
+                mask_dest: false,
+                blend: BlendMode::Alpha,
+                shadow_len: [0.0, 0.0],
+                shadow_color: [0.0, 0.0, 0.0, 0.5],
+                effect: EffectState::default(),
+            }];
+            let render = build_screen(&actors, [0.0, 0.0, 0.0, 1.0], &metrics, &fonts, 0.0);
+            let positions = |index| {
+                let (_, _, geometry) = tmesh_draw(&render, index);
+                geometry
+                    .vertices
+                    .iter()
+                    .map(|vertex| vertex.pos)
+                    .collect::<Vec<_>>()
+            };
+            (0..render.ops.len()).flat_map(positions).collect::<Vec<_>>()
+        };
+
+        let full = draw([0.0, 0.0]);
+        assert_eq!(full.len(), 24, "four glyphs, six vertices each");
+        // The right half is the second line: a typewriter reveal shows the
+        // first line in place before any of the second.
+        assert_eq!(draw([0.0, 0.5]), full[..12]);
+        assert_eq!(draw([0.5, 0.0]), full[12..]);
+        assert_eq!(draw([0.25, 0.25]), full[6..18]);
+        // Fractions round to whole glyphs; a crop that leaves less than half
+        // a glyph shows none.
+        assert_eq!(draw([0.0, 0.7]), full[..6]);
+        assert_eq!(draw([0.0, 0.9]), Vec::<[f32; 3]>::new());
+        assert_eq!(draw([0.0, 1.0]), Vec::<[f32; 3]>::new());
+        assert_eq!(draw([0.6, 0.6]), Vec::<[f32; 3]>::new());
     }
 
     #[test]
@@ -15667,6 +16537,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: Some([10.0, 20.0, 4.0, 10.0]),
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -15714,6 +16585,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: Some([0.0, 0.0, 200.0, 100.0]),
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -15759,6 +16631,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -15813,6 +16686,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -15875,6 +16749,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -15925,6 +16800,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -15978,6 +16854,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -16043,6 +16920,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],

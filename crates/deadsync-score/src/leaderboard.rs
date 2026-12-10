@@ -1,7 +1,7 @@
-use chrono::{Local, TimeZone};
+use deadlib_os::calendar::{DateFormat, LocalDateTime};
 use deadsync_core::input::InputSource;
 use deadsync_core::song_time::{SongTimeNs, song_time_ns_invalid};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -12,6 +12,28 @@ use std::time::{Duration, Instant};
 use crate::{LocalReplayEdge, ScoreImportEndpoint};
 
 pub const PLAYER_LEADERBOARD_ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+
+pub struct CabinetSongRecord {
+    pub title: Arc<str>,
+    pub chart_type: Arc<str>,
+    pub difficulty: Arc<str>,
+    pub initials: String,
+    pub percent: f64,
+    pub leaderboard: Vec<LeaderboardEntry>,
+}
+
+pub struct CabinetCourseRecord {
+    pub title: Arc<str>,
+    /// Cabinet initials and percentage on the 0–100 scale.
+    pub best: Option<(String, f64)>,
+}
+
+#[derive(Default)]
+pub struct CabinetRecords {
+    pub songs: Vec<CabinetSongRecord>,
+    pub marathon: Vec<CabinetCourseRecord>,
+    pub survival: Vec<CabinetCourseRecord>,
+}
 
 #[derive(Debug, Clone)]
 pub struct LeaderboardEntry {
@@ -45,6 +67,26 @@ pub struct MachineReplayEntry {
     pub replay: Vec<ReplayEdge>,
 }
 
+/// The recorded score and input needed to request replay playback.
+#[derive(Clone, Debug)]
+pub struct StageReplayRequest {
+    pub replay: Vec<ReplayEdge>,
+    pub name: String,
+    pub score: f64,
+    pub replay_beat0_time_ns: SongTimeNs,
+}
+
+impl From<MachineReplayEntry> for StageReplayRequest {
+    fn from(entry: MachineReplayEntry) -> Self {
+        Self {
+            replay: entry.replay,
+            name: entry.name,
+            score: entry.score,
+            replay_beat0_time_ns: entry.replay_beat0_time_ns,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct MachineLeaderboardPlay {
     pub name: String,
@@ -65,39 +107,9 @@ pub struct MachineReplayPlay {
 }
 
 pub(crate) fn local_score_date_string(played_at_ms: i64) -> String {
-    let Some(dt) = Local.timestamp_millis_opt(played_at_ms).single() else {
-        return String::new();
-    };
-    format_local_score_datetime(dt.fixed_offset())
-}
-
-fn format_local_score_datetime(dt: chrono::DateTime<chrono::FixedOffset>) -> String {
-    use chrono::format::{Item, Numeric, Pad};
-    const ITEMS: [Item<'static>; 11] = [
-        Item::Numeric(Numeric::Year, Pad::Zero),
-        Item::Literal("-"),
-        Item::Numeric(Numeric::Month, Pad::Zero),
-        Item::Literal("-"),
-        Item::Numeric(Numeric::Day, Pad::Zero),
-        Item::Literal(" "),
-        Item::Numeric(Numeric::Hour, Pad::Zero),
-        Item::Literal(":"),
-        Item::Numeric(Numeric::Minute, Pad::Zero),
-        Item::Literal(":"),
-        Item::Numeric(Numeric::Second, Pad::Zero),
-    ];
-    let Some(local) = dt.naive_utc().checked_add_offset(*dt.offset()) else {
-        // DateTime formatting also supports local dates just outside NaiveDate's
-        // range. Preserve that behavior at the representable UTC boundaries.
-        return dt.format("%Y-%m-%d %H:%M:%S").to_string();
-    };
-    // Include room for Chrono's signed, six-digit years.
-    let mut out = String::with_capacity(22);
-    local
-        .format_with_items(ITEMS.iter())
-        .write_to(&mut out)
-        .expect("write local score date to String");
-    out
+    LocalDateTime::from_millis(played_at_ms).map_or_else(String::new, |dt| {
+        dt.format(DateFormat::Timestamp).as_str().to_owned()
+    })
 }
 
 const LEADERBOARD_MONTH_ABBR: [&str; 12] = [
@@ -1048,9 +1060,15 @@ pub struct PlayerLeaderboardCacheEntry {
     pub retry_after: Option<Instant>,
 }
 
+pub type PlayerLeaderboardCacheMap = deadlib_collection::HashMap<
+    PlayerLeaderboardCacheKey,
+    PlayerLeaderboardCacheEntry,
+    deadlib_hash::RandomFxBuildHasher,
+>;
+
 #[derive(Default)]
 pub struct PlayerLeaderboardCacheState {
-    pub by_key: hashbrown::HashMap<PlayerLeaderboardCacheKey, PlayerLeaderboardCacheEntry>,
+    pub by_key: PlayerLeaderboardCacheMap,
     pub in_flight: HashMap<PlayerLeaderboardCacheKey, usize>,
     pub pending_refresh: HashMap<PlayerLeaderboardCacheKey, usize>,
     pub invalidated_after: HashMap<PlayerLeaderboardCacheKey, Instant>,
@@ -1130,7 +1148,7 @@ impl PlayerLeaderboardCacheState {
         now: Instant,
     ) -> PlayerLeaderboardRequestDecision
     where
-        Q: std::hash::Hash + hashbrown::Equivalent<PlayerLeaderboardCacheKey> + ?Sized,
+        Q: std::hash::Hash + deadlib_collection::Equivalent<PlayerLeaderboardCacheKey> + ?Sized,
     {
         let entry = self.by_key.get(key_ref);
         let requested_max_entries =
@@ -1787,7 +1805,9 @@ pub fn player_leaderboard_cache_key_ref<'a>(
     })
 }
 
-impl hashbrown::Equivalent<PlayerLeaderboardCacheKey> for PlayerLeaderboardCacheKeyRef<'_> {
+impl deadlib_collection::Equivalent<PlayerLeaderboardCacheKey>
+    for PlayerLeaderboardCacheKeyRef<'_>
+{
     fn equivalent(&self, key: &PlayerLeaderboardCacheKey) -> bool {
         self.chart_hash == key.chart_hash
             && self.api_key == key.api_key
@@ -1799,7 +1819,7 @@ impl hashbrown::Equivalent<PlayerLeaderboardCacheKey> for PlayerLeaderboardCache
 
 #[must_use]
 pub fn cached_player_leaderboard_itl_self_rank(
-    by_key: &hashbrown::HashMap<PlayerLeaderboardCacheKey, PlayerLeaderboardCacheEntry>,
+    by_key: &PlayerLeaderboardCacheMap,
     chart_hash: &str,
     profile_snapshot: &GameplayScoreboxProfileSnapshot,
 ) -> Option<u32> {
@@ -1813,7 +1833,7 @@ pub fn cached_player_leaderboard_itl_self_rank(
 
 #[must_use]
 pub fn cached_player_leaderboard_srpg_self_score(
-    by_key: &hashbrown::HashMap<PlayerLeaderboardCacheKey, PlayerLeaderboardCacheEntry>,
+    by_key: &PlayerLeaderboardCacheMap,
     chart_hash: &str,
     profile_snapshot: &GameplayScoreboxProfileSnapshot,
 ) -> Option<u32> {

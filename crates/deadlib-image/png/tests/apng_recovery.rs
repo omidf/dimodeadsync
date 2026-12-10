@@ -1,7 +1,7 @@
 use deadlib_image_png::{
     AnimationPolicy, DecodeEvent, DecodeOptions, DecodeStatus, Error, Image, ImageKind, Limits,
-    Png, RowSamples, Samples, StreamDecoder, decode, decode_reader, decode_with_options, encode,
-    encode_writer,
+    MetadataPolicy, Png, RowSamples, Samples, StreamDecoder, decode, decode_reader,
+    decode_with_options, encode, encode_writer,
 };
 use std::io::{self, Read};
 #[allow(dead_code)]
@@ -164,6 +164,71 @@ fn stream_options(
                 return Ok((offset, errors));
             }
         }
+    }
+}
+
+#[test]
+fn image_data_tail_counts_toward_stream_progress_and_crc() {
+    let fixture = Fixture::new(deadlib_image_png::ColorType::Rgba, 8, false, false);
+    let expected = decode(&fixtures::file(&fixture.chunks)).unwrap();
+    let options = DecodeOptions::default();
+    for kind in [b"IDAT", b"fdAT"] {
+        let mut chunks = fixture.chunks.clone();
+        let last = chunks
+            .iter()
+            .rposition(|chunk| &chunk.kind == kind)
+            .unwrap();
+        chunks[last].data.extend((0..257).map(|n| (n * 17) as u8));
+        let wire = fixtures::file(&chunks);
+        for fragment in [1, 7, wire.len()] {
+            assert_eq!(
+                decode_reader(Fragments(&wire, fragment), &options).unwrap(),
+                expected
+            );
+            assert_eq!(
+                stream_options(&wire, fragment, &fixture, options).unwrap(),
+                (wire.len(), 0)
+            );
+        }
+
+        chunks[last].bad_crc = true;
+        let wire = fixtures::file(&chunks);
+        for fragment in [1, wire.len()] {
+            assert_eq!(
+                decode_reader(Fragments(&wire, fragment), &options),
+                Err(Error::Checksum)
+            );
+        }
+    }
+}
+
+#[test]
+fn reader_recovers_after_a_good_row_in_the_same_fdat() {
+    let fixture = Fixture::new(deadlib_image_png::ColorType::Rgba, 8, false, false);
+    let mut sections = fixture.chunks.clone();
+    let control = sections.iter_mut().find(|c| &c.kind == b"fcTL").unwrap();
+    control.data[8..12].copy_from_slice(&2u32.to_be_bytes());
+    let fdat = sections.iter_mut().find(|c| &c.kind == b"fdAT").unwrap();
+    fdat.data.truncate(4);
+    // One valid RGBA row, then a row whose filter byte is out of range.
+    fdat.data
+        .extend(chunks::stored(&[0, 1, 2, 3, 4, 5, 9, 8, 7, 6]));
+    let wire = fixtures::file(&sections);
+    let expected = decode_with_options(&wire, &recovery()).unwrap();
+    assert_eq!(
+        expected.animation_error,
+        Some(Error::Invalid("scanline filter"))
+    );
+    assert_static(&expected, &fixture);
+    for fragment in [1, 7, wire.len()] {
+        assert_eq!(
+            decode_reader(Fragments(&wire, fragment), &recovery()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            decode_reader(Fragments(&wire, fragment), &DecodeOptions::default()),
+            Err(Error::Invalid("scanline filter"))
+        );
     }
 }
 
@@ -418,10 +483,15 @@ fn recovery_never_accepts_bad_core_png_or_bypasses_limits() {
         .data
         .clear();
     let mut cases = Vec::new();
+    let mut strict_metadata_cases = Vec::new();
     for kind in [*b"IHDR", *b"IDAT", *b"IEND", *b"tEXt"] {
         let mut c = base.clone();
         c.iter_mut().find(|c| c.kind == kind).unwrap().bad_crc = true;
-        cases.push(fixtures::file(&c));
+        if &kind == b"tEXt" {
+            strict_metadata_cases.push(fixtures::file(&c));
+        } else {
+            cases.push(fixtures::file(&c));
+        }
     }
     let mut c = base.clone();
     c.iter_mut()
@@ -444,7 +514,7 @@ fn recovery_never_accepts_bad_core_png_or_bypasses_limits() {
     cases.push(fixtures::file(&c));
     let mut c = base.clone();
     c.insert(2, Chunk::new(*b"gAMA", vec![0; 4]));
-    cases.push(fixtures::file(&c));
+    strict_metadata_cases.push(fixtures::file(&c));
     let mut c = base.clone();
     let end = c.len() - 1;
     c.insert(end, Chunk::new(*b"IDAT", Vec::new()));
@@ -455,10 +525,23 @@ fn recovery_never_accepts_bad_core_png_or_bypasses_limits() {
     let mut trailing = fixtures::file(&base);
     trailing.extend(b"tail");
     cases.push(trailing);
-    for wire in cases {
-        assert!(decode_with_options(&wire, &recovery()).is_err());
-        assert!(decode_reader(Fragments(&wire, 1), &recovery()).is_err());
-        let mut decoder = StreamDecoder::new(recovery());
+    // Animation recovery must also respect explicitly strict metadata checks.
+    for (wire, metadata_policy) in cases
+        .into_iter()
+        .map(|wire| (wire, MetadataPolicy::Recover))
+        .chain(
+            strict_metadata_cases
+                .into_iter()
+                .map(|wire| (wire, MetadataPolicy::Strict)),
+        )
+    {
+        let options = DecodeOptions {
+            metadata_policy,
+            ..recovery()
+        };
+        assert!(decode_with_options(&wire, &options).is_err());
+        assert!(decode_reader(Fragments(&wire, 1), &options).is_err());
+        let mut decoder = StreamDecoder::new(options);
         let mut offset = 0;
         loop {
             match decoder.process(&wire[offset..]) {
@@ -596,6 +679,13 @@ fn all_truncations_io_errors_and_multiple_fdat_boundaries() {
             chunks.insert(last + 1, Chunk::new(*b"fdAT", second));
             if let Some(part) = bad {
                 chunks[last + part].bad_crc = true;
+            } else {
+                chunks[last + 1].data[..4].copy_from_slice(&(sequence + 2).to_be_bytes());
+                chunks.insert(
+                    last + 1,
+                    Chunk::new(*b"fdAT", (sequence + 1).to_be_bytes().to_vec()),
+                );
+                chunks.insert(last + 1, Chunk::new(*b"vpAg", vec![3, 1, 4]));
             }
             let wire = fixtures::file(&chunks);
             let png = decode_with_options(&wire, &recovery()).unwrap();
@@ -603,6 +693,8 @@ fn all_truncations_io_errors_and_multiple_fdat_boundaries() {
                 assert_static(&png, &fixture);
             } else {
                 assert_eq!(png, decode(&wire).unwrap());
+                let metadata = png.ancillary.iter().find(|c| &c.kind == b"vpAg").unwrap();
+                assert_eq!(metadata.data, [3, 1, 4]);
             }
             for fragment in [1, 2, 7, wire.len()] {
                 assert_eq!(
@@ -643,6 +735,10 @@ fn palette_strictness_keeps_static_and_animation_errors_distinct() {
         };
         let png = decode_with_options(&wire, &strict_pixels).unwrap();
         assert_static(&png, &fixture);
+        assert_eq!(
+            decode_reader(Fragments(&wire, 7), &strict_pixels).unwrap(),
+            png
+        );
         for fragment in [1, 2, 7, wire.len()] {
             assert_eq!(
                 stream_options(&wire, fragment, &fixture, strict_pixels).unwrap(),

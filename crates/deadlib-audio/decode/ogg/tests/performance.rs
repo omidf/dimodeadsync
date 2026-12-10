@@ -121,7 +121,7 @@ fn demux_reset_reuses_capacity_and_restarts_packet_numbering() {
         assert_eq!(number, 101);
         demux.finish().unwrap();
     };
-    decode();
+    allocations::assert_no_churn(&mut decode);
     allocations::assert_no_churn(decode);
 }
 
@@ -244,12 +244,19 @@ fn benchmark_container() {
     for (label, size, count, target) in [
         ("small", 24, 32, 8192),
         ("audio", 300, 256, 8192),
+        ("wide", 640, 256, 8192),
         ("dense", 1, 1020, 8192),
         ("spanning", 200_000, 4, 8192),
     ] {
         let bytes = stream(size, count, target);
         let parsed = pages(&bytes);
         let iterations = if label == "spanning" { 300 } else { 30_000 };
+        let lacing_bytes = parsed.iter().map(|&(_, page)| page.lacing().len()).sum();
+        measure(&format!("count/{label}"), iterations, lacing_bytes, || {
+            for &(_, page) in &parsed {
+                black_box(black_box(page).completed_packets());
+            }
+        });
         measure(
             &format!("fragments/{label}"),
             iterations,
@@ -262,6 +269,24 @@ fn benchmark_container() {
                 }
             },
         );
+        for chunk in [17, 512, 4096] {
+            measure(
+                &format!("decoder/{label}/{chunk}"),
+                (4_000_000 / bytes.len()).max(1),
+                bytes.len(),
+                || {
+                    let mut decoder = PageDecoder::new();
+                    for mut input in black_box(bytes.as_slice()).chunks(chunk) {
+                        while !input.is_empty() {
+                            let progress = decoder.push(input).unwrap();
+                            black_box(progress.page);
+                            input = &input[progress.consumed..];
+                        }
+                    }
+                    decoder.finish().unwrap();
+                },
+            );
+        }
         let mut demux = Demuxer::default();
         measure(&format!("demux/{label}"), iterations, bytes.len(), || {
             demux.reset();
@@ -311,6 +336,34 @@ fn benchmark_container() {
                 black_box(page);
             }
         });
+        measure(
+            &format!("index/{label}"),
+            (4_000_000 / bytes.len()).max(1),
+            bytes.len(),
+            || {
+                black_box(
+                    OggIndex::read(black_box(bytes.as_slice()), IndexOptions::default()).unwrap(),
+                );
+            },
+        );
+        measure(
+            &format!("index-events/{label}"),
+            (4_000_000 / bytes.len()).max(1),
+            bytes.len(),
+            || {
+                black_box(
+                    OggIndex::read_with_events(
+                        black_box(bytes.as_slice()),
+                        IndexOptions::default(),
+                        |event| {
+                            black_box(event);
+                            Ok::<(), Error>(())
+                        },
+                    )
+                    .unwrap(),
+                );
+            },
+        );
         measure(&format!("writer/{label}"), iterations, size * count, || {
             let data = black_box(&bytes[..size.min(bytes.len())]);
             let mut writer = PacketWriter::new(ObservedWriter::default(), 7);
@@ -323,7 +376,124 @@ fn benchmark_container() {
             black_box(writer.into_inner().0);
         });
     }
-    for size in [128, 1024, 8192, 65025] {
+    measure("writer/tiny-pages", 500, 4096, || {
+        let mut writer = PacketWriter::with_options(
+            ObservedWriter::default(),
+            7,
+            WriteOptions {
+                target_page_body: 1,
+            },
+        );
+        writer.write_packet(b"header", 0, false).unwrap();
+        let data = black_box(&[37]);
+        for number in 1..=4096 {
+            writer.write_packet(data, number, number == 4096).unwrap();
+        }
+        black_box(writer.into_inner().0);
+    });
+    let many_pages = stream(1, 4096, 1);
+    measure("index/many-pages", 200, many_pages.len(), || {
+        black_box(
+            OggIndex::read(black_box(many_pages.as_slice()), IndexOptions::default()).unwrap(),
+        );
+    });
+    let mut interleaved = Vec::with_capacity(2 * many_pages.len());
+    for (_, page) in pages(&many_pages) {
+        interleaved.extend_from_slice(page.bytes());
+        let mut header = page.header();
+        header.serial = 8;
+        interleaved.extend_from_slice(&encode_page(header, page.lacing(), page.body()).unwrap());
+    }
+    measure("index/interleaved", 150, interleaved.len(), || {
+        black_box(
+            OggIndex::read(black_box(interleaved.as_slice()), IndexOptions::default()).unwrap(),
+        );
+    });
+    let mut state = 7u32;
+    let queries: Vec<_> = (0..256)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as u64
+        })
+        .collect();
+    let query_bytes = std::mem::size_of_val(queries.as_slice());
+    for (label, size, count, target) in [
+        ("ordinary", 1, 4096, 1),
+        ("two-page", 80_000, 512, 8192),
+        ("long", 260_000, 128, 8192),
+    ] {
+        let bytes = stream(size, count, target);
+        let index = OggIndex::read(bytes.as_slice(), IndexOptions::default()).unwrap();
+        measure(&format!("seek/packet/{label}"), 20_000, query_bytes, || {
+            for &query in &queries {
+                let number = 1 + black_box(query) % count as u64;
+                black_box(black_box(&index).packet_start_page(7, number).unwrap());
+            }
+        });
+        if label != "ordinary" {
+            continue;
+        }
+        let end_offset = index.length();
+        for (label, near_end) in [("mix", false), ("end", true)] {
+            measure(
+                &format!("seek/granule/{label}"),
+                20_000,
+                query_bytes,
+                || {
+                    for &query in &queries {
+                        let query = black_box(query);
+                        let target = if near_end {
+                            count as u64 + query
+                        } else {
+                            query % count as u64
+                        };
+                        black_box(black_box(&index).granule_at_or_before(7, target).unwrap());
+                    }
+                },
+            );
+            measure(&format!("seek/offset/{label}"), 20_000, query_bytes, || {
+                for &query in &queries {
+                    let query = black_box(query);
+                    let target = if near_end {
+                        end_offset + query
+                    } else {
+                        query * 2 % end_offset
+                    };
+                    black_box(black_box(&index).page_at_or_before(7, target).unwrap());
+                }
+            });
+        }
+    }
+    let clean = stream(24, 32, 8192);
+    let mut seed = 17u32;
+    let random = (0..32_768)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect::<Vec<_>>();
+    for (label, mut bytes) in [
+        ("zero", vec![0; 32_768]),
+        ("random", random),
+        ("prefix", b"OggX".repeat(8192)),
+    ] {
+        bytes.extend_from_slice(&clean);
+        measure(&format!("recover/{label}"), 4000, bytes.len(), || {
+            let mut reader = PageReader::with_mode(black_box(bytes.as_slice()), SyncMode::Recover);
+            while let Some(page) = reader.next_page().unwrap() {
+                black_box(page);
+            }
+        });
+        measure(&format!("sync-recover/{label}"), 4000, bytes.len(), || {
+            let mut reader = SyncReader::new(black_box(bytes.as_slice()));
+            while let SyncRead::Page(page) = reader.next_page(SyncBoundary::Unbounded).unwrap() {
+                black_box(page);
+            }
+        });
+    }
+    for size in [
+        32, 48, 63, 64, 65, 72, 80, 96, 112, 127, 128, 129, 192, 256, 1024, 8192, 65025,
+    ] {
         let data: Vec<_> = (0..size).map(|i| (i * 37) as u8).collect();
         measure(&format!("crc/{size}"), 100_000, size, || {
             black_box(crc32(black_box(&data)));

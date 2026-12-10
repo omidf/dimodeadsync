@@ -19,7 +19,7 @@ pub(crate) fn merge_runtime_messages(
     if action_end - action_start < 32 || runtime_broadcasts.len() < 16 {
         return merge_runtime_messages_linear(messages, action_start, runtime_broadcasts);
     }
-    let mut by_name = rustc_hash::FxHashMap::<&str, Vec<&mut f32>>::default();
+    let mut by_name = deadlib_hash::FxHashMap::<&str, Vec<&mut f32>>::default();
     for event in &mut messages[action_start..action_end] {
         if !event.message.starts_with("__songlua_overlay_fn_action_") && !event.beat.is_nan() {
             by_name
@@ -229,6 +229,7 @@ pub(crate) fn split_compiled_song_lua<NoteskinSlot, ModelVertex>(
             screen_width: compiled.screen_width,
             screen_height: compiled.screen_height,
             overlay_update_unit: compiled.overlay_update_unit,
+            overlay_capture_calibration_seconds: compiled.overlay_capture_calibration_seconds,
             messages: if layer + 1 == entry_paths.len() {
                 std::mem::take(&mut compiled.messages)
             } else {
@@ -248,6 +249,9 @@ pub(crate) fn split_compiled_song_lua<NoteskinSlot, ModelVertex>(
         outputs[layer].screen_overlay_index = Some(local);
     }
 
+    let mut draw_programs = (0..outputs.len())
+        .map(|_| crate::draw_commands::RemappedDrawPrograms::default())
+        .collect::<Vec<_>>();
     for mut frame in compiled.draw_frames.drain(..) {
         let owner = *frame
             .owners
@@ -267,17 +271,7 @@ pub(crate) fn split_compiled_song_lua<NoteskinSlot, ModelVertex>(
         for owner in &mut frame.owners {
             remap(owner)?;
         }
-        for op in &mut frame.ops {
-            match op {
-                crate::SongLuaDrawOp::Begin { capture, .. }
-                | crate::SongLuaDrawOp::Finish { capture } => remap(capture)?,
-                crate::SongLuaDrawOp::Draw {
-                    source: crate::SongLuaDrawSource::Overlay(index),
-                    ..
-                } => remap(index)?,
-                _ => {}
-            }
-        }
+        draw_programs[layer].remap(&mut frame.ops, remap)?;
         let frames = &mut outputs[layer].draw_frames;
         // Repeated immediate Draw calls may have the same owner and clock;
         // keep each submission independent rather than merging owner batches.
@@ -288,7 +282,7 @@ pub(crate) fn split_compiled_song_lua<NoteskinSlot, ModelVertex>(
             last.owner_ends
                 .extend(frame.owner_ends.iter().map(|end| last.ops.len() + end));
             last.owners.extend(frame.owners);
-            last.ops.extend(frame.ops);
+            last.ops.append(frame.ops);
         } else {
             frames.push(frame);
         }

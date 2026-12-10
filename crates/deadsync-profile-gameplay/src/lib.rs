@@ -1,12 +1,16 @@
+pub mod cabinet_records;
 pub mod results;
+pub mod stage_charts;
+pub mod stage_options;
+pub mod stage_replay;
+pub mod stage_scores;
 
-use deadsync_core::input::MAX_PLAYERS;
+use deadsync_gameplay::{CrossoverRow, build_crossover_rows};
+use deadsync_profile::groovestats::groovestats_eval_state_from_profile;
+use deadsync_rules::{note::Note, timing::TimingSegments};
 use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::Arc;
-
-#[cfg(test)]
-mod song_lua_runtime_tests;
 
 #[derive(Clone, Debug)]
 pub struct GameplayProfile(pub deadsync_profile::Profile);
@@ -152,6 +156,48 @@ pub fn gameplay_runtime_profile_data(
     ]
 }
 
+/// Use simfile timing to classify the transformed chart's crossover rows.
+pub fn gameplay_crossover_annotations_for_player(
+    notes: &[Note],
+    note_range: (usize, usize),
+    timing_segments: &TimingSegments,
+    cols_per_player: usize,
+    col_start: usize,
+) -> Vec<CrossoverRow> {
+    let (start, end) = note_range;
+    if start >= end {
+        return Vec::new();
+    }
+    let annotations = match cols_per_player {
+        4 => {
+            let (rows, row_to_beat, _) = build_crossover_rows::<4>(notes, note_range, col_start);
+            deadsync_simfile::timing::crossover_annotations::<4>(
+                &rows,
+                &row_to_beat,
+                timing_segments,
+            )
+        }
+        8 => {
+            let (rows, row_to_beat, _) = build_crossover_rows::<8>(notes, note_range, col_start);
+            deadsync_simfile::timing::crossover_annotations::<8>(
+                &rows,
+                &row_to_beat,
+                timing_segments,
+            )
+        }
+        _ => return Vec::new(),
+    };
+    annotations
+        .iter()
+        .map(|annotation| CrossoverRow {
+            beat: annotation.beat,
+            column_mask: annotation.column_mask,
+            crossover: annotation.crossover,
+            bracket: annotation.bracket,
+        })
+        .collect()
+}
+
 #[must_use]
 pub const fn gameplay_tick_mode_from_profile(
     mode: deadsync_profile::TimingTickMode,
@@ -162,6 +208,7 @@ pub const fn gameplay_tick_mode_from_profile(
             deadsync_gameplay::GameplayTimingTickMode::Assist
         }
         deadsync_profile::TimingTickMode::Hit => deadsync_gameplay::GameplayTimingTickMode::Hit,
+        deadsync_profile::TimingTickMode::Beat => deadsync_gameplay::GameplayTimingTickMode::Beat,
     }
 }
 
@@ -175,6 +222,7 @@ pub const fn profile_tick_mode_from_gameplay(
             deadsync_profile::TimingTickMode::Assist
         }
         deadsync_gameplay::GameplayTimingTickMode::Hit => deadsync_profile::TimingTickMode::Hit,
+        deadsync_gameplay::GameplayTimingTickMode::Beat => deadsync_profile::TimingTickMode::Beat,
     }
 }
 
@@ -214,6 +262,8 @@ pub const fn gameplay_config_from_config(
         mine_hit_sound: cfg.mine_hit_sound,
         default_fail_type: gameplay_fail_type_from_config(cfg.default_fail_type),
         global_offset_seconds: cfg.global_offset_seconds,
+        pad_stick_seconds: cfg.pad_stick_seconds,
+        input_debounce_seconds: cfg.input_debounce_seconds,
         visual_delay_seconds: cfg.visual_delay_seconds,
         note_scroll_clock: gameplay_note_scroll_clock_from_config(cfg.note_scroll_clock),
         machine_pack_ini_offsets: cfg.machine_pack_ini_offsets,
@@ -221,6 +271,7 @@ pub const fn gameplay_config_from_config(
         machine_allow_per_player_global_offsets: cfg.machine_allow_per_player_global_offsets,
         machine_enable_replays: cfg.machine_enable_replays,
         center_1player_notefield: cfg.center_1player_notefield,
+        fast_note_rendering: cfg.fast_note_rendering,
         delayed_back: cfg.delayed_back,
     }
 }
@@ -353,397 +404,6 @@ pub fn blue_fantastic_window_ms_for_profile(
     })
 }
 
-#[must_use]
-pub const fn song_lua_difficulty_from_chart(
-    difficulty: &str,
-) -> deadsync_song_lua::SongLuaDifficulty {
-    if difficulty.eq_ignore_ascii_case("beginner") {
-        deadsync_song_lua::SongLuaDifficulty::Beginner
-    } else if difficulty.eq_ignore_ascii_case("easy") || difficulty.eq_ignore_ascii_case("basic") {
-        deadsync_song_lua::SongLuaDifficulty::Easy
-    } else if difficulty.eq_ignore_ascii_case("medium")
-        || difficulty.eq_ignore_ascii_case("standard")
-    {
-        deadsync_song_lua::SongLuaDifficulty::Medium
-    } else if difficulty.eq_ignore_ascii_case("hard")
-        || difficulty.eq_ignore_ascii_case("difficult")
-    {
-        deadsync_song_lua::SongLuaDifficulty::Hard
-    } else if difficulty.eq_ignore_ascii_case("edit") {
-        deadsync_song_lua::SongLuaDifficulty::Edit
-    } else {
-        deadsync_song_lua::SongLuaDifficulty::Challenge
-    }
-}
-
-#[must_use]
-pub const fn song_lua_speedmod_from_setting(
-    speed: deadsync_rules::scroll::ScrollSpeedSetting,
-) -> deadsync_song_lua::SongLuaSpeedMod {
-    match speed {
-        deadsync_rules::scroll::ScrollSpeedSetting::XMod(value) => {
-            deadsync_song_lua::SongLuaSpeedMod::X(value)
-        }
-        deadsync_rules::scroll::ScrollSpeedSetting::CMod(value) => {
-            deadsync_song_lua::SongLuaSpeedMod::C(value)
-        }
-        deadsync_rules::scroll::ScrollSpeedSetting::MMod(value) => {
-            deadsync_song_lua::SongLuaSpeedMod::M(value)
-        }
-    }
-}
-
-#[must_use]
-pub const fn song_lua_compile_play_style(
-    play_style: deadsync_gameplay::GameplayInputPlayStyle,
-) -> deadsync_gameplay::SongLuaCompilePlayStyle {
-    match play_style {
-        deadsync_gameplay::GameplayInputPlayStyle::Single
-        | deadsync_gameplay::GameplayInputPlayStyle::PumpSingle => {
-            deadsync_gameplay::SongLuaCompilePlayStyle::Single
-        }
-        deadsync_gameplay::GameplayInputPlayStyle::Versus
-        | deadsync_gameplay::GameplayInputPlayStyle::PumpVersus => {
-            deadsync_gameplay::SongLuaCompilePlayStyle::Versus
-        }
-        deadsync_gameplay::GameplayInputPlayStyle::Double
-        | deadsync_gameplay::GameplayInputPlayStyle::PumpDouble
-        | deadsync_gameplay::GameplayInputPlayStyle::Routine
-        | deadsync_gameplay::GameplayInputPlayStyle::PumpRoutine => {
-            deadsync_gameplay::SongLuaCompilePlayStyle::Double
-        }
-        deadsync_gameplay::GameplayInputPlayStyle::Couple
-        | deadsync_gameplay::GameplayInputPlayStyle::PumpCouple => {
-            deadsync_gameplay::SongLuaCompilePlayStyle::Versus
-        }
-    }
-}
-
-fn song_lua_compile_player_screen_x(
-    num_players: usize,
-    player_index: usize,
-    profile: &deadsync_profile::Profile,
-    viewport: deadsync_gameplay::GameplayViewport,
-    play_style: deadsync_gameplay::GameplayInputPlayStyle,
-    player_side: deadsync_gameplay::GameplayInputPlayerSide,
-    center_1player_notefield: bool,
-) -> f32 {
-    let style = song_lua_compile_play_style(play_style);
-    let centered = num_players == 1 && (style == deadsync_gameplay::SongLuaCompilePlayStyle::Double
-        || (style == deadsync_gameplay::SongLuaCompilePlayStyle::Single && center_1player_notefield));
-    if centered { return viewport.center_x(); }
-    let p2 = if num_players == 1 {
-        deadsync_gameplay::gameplay_is_single_p2_side(play_style, player_side)
-    } else { player_index == 1 };
-    // _fallback GameplayMargins uses a fake width of 272 to recover the
-    // legacy Simply Love X metrics. GameplayHelpers::GetNotefieldMargins
-    // truncates the outer and combined center margins via SafeFArg<int>,
-    // before ScreenGameplay positions the actual Player actor.
-    let half_screen = viewport.width() * 0.5;
-    let spacing = viewport.width().clamp(640.0, 854.0) * 0.25;
-    let p1_center = viewport.center_x() - spacing;
-    let p2_center = viewport.center_x() + spacing - half_screen;
-    let mut p1_left = p1_center - 136.0;
-    let mut p1_right = half_screen - p1_center - 136.0;
-    let mut p2_left = p2_center - 136.0;
-    let mut p2_right = half_screen - p2_center - 136.0;
-    if num_players == 1 {
-        if p2 { p1_left = p2_right; p1_right = p2_left; }
-        else { p2_left = p1_right; p2_right = p1_left; }
-    }
-    let center_margin = (p1_right + p2_left).trunc() * 0.5;
-    let (edge, left, right) = if p2 {
-        (half_screen, center_margin, p2_right.trunc())
-    } else { (0.0, p1_left.trunc(), center_margin) };
-    let offset_sign = if p2 { 1.0 } else { -1.0 };
-    edge + left + (half_screen - left - right) * 0.5
-        + offset_sign * (profile.note_field_offset_x as f32).clamp(0.0, 50.0)
-}
-
-/// Resolve native catalog note times using the preferences at catalog loading.
-/// Later game-mode preference changes do not alter Song's stored bounds.
-#[must_use]
-pub fn song_lua_catalog_note_bounds(song: &deadsync_chart::SongData, offset: f32, rate: f32, sync_offset: f32) -> [f32; 2] {
-    let specified_last = if song.last_second_hint > 0.0 { song.last_second_hint } else { -1.0 };
-    let first = (song.precise_first_second() - sync_offset) - rate * offset;
-    let last = song.precise_note_last_second_seconds
-        .map(|seconds| (seconds - sync_offset) - rate * offset).unwrap_or(-1.0).max(specified_last);
-    [if first < last { first } else { 0.0 }, last]
-}
-
-#[must_use]
-pub fn song_lua_compile_context(
-    song: &deadsync_chart::SongData,
-    charts: &[Arc<deadsync_chart::ChartData>; deadsync_core::input::MAX_PLAYERS],
-    num_players: usize,
-    player_profiles: &[deadsync_profile::Profile; deadsync_core::input::MAX_PLAYERS],
-    scroll_speed: &[deadsync_rules::scroll::ScrollSpeedSetting; deadsync_core::input::MAX_PLAYERS],
-    music_rate: f32,
-    machine_global_offset_seconds: f32,
-    viewport: deadsync_gameplay::GameplayViewport,
-    session: &deadsync_gameplay::GameplaySession,
-    center_1player_notefield: bool,
-) -> deadsync_song_lua::SongLuaCompileContext {
-    let play_style = session.play_style;
-    let player_side = session.player_side;
-    let mut context = deadsync_song_lua::SongLuaCompileContext::new(
-        song.simfile_path
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_default(),
-        song.title.clone(),
-    );
-    context.song_steps = song.charts.iter().map(deadsync_song_lua::SongLuaStep::from).collect();
-    context.song_banner_path.clone_from(&song.banner_path);
-    context.player_step_indices = std::array::from_fn(|player| {
-        song.charts.iter().position(|chart| chart.chart_type == charts[player].chart_type
-            && chart.difficulty == charts[player].difficulty
-            && chart.description == charts[player].description)
-    });
-    context.song_display_bpms = song.display_bpm_pair_or(
-        charts.first().map(std::convert::AsRef::as_ref),
-        [60.0, 60.0],
-    );
-    let timing_bpms = deadsync_song_lua::parse_song_timing_bpms(&song.normalized_bpms);
-    context.song_timing = song.song_timing.clone();
-    if !timing_bpms.is_empty() {
-        context.song_timing_bpms = timing_bpms;
-    }
-    context.song_music_rate = if music_rate.is_finite() && music_rate > 0.0 {
-        music_rate
-    } else {
-        1.0
-    };
-    context.music_length_seconds = song.music_length_seconds.max(song.precise_last_second());
-    // The scan applies native chart eligibility and includes hold tails.
-    // Neither audio EOF nor its rounded display length defines these bounds.
-    context.song_note_bounds = Some(song_lua_catalog_note_bounds(song, machine_global_offset_seconds, 1.0, 0.0));
-    context.style_name = match play_style {
-        deadsync_gameplay::GameplayInputPlayStyle::Single => "single",
-        deadsync_gameplay::GameplayInputPlayStyle::Versus => "versus",
-        deadsync_gameplay::GameplayInputPlayStyle::Double => "double",
-        deadsync_gameplay::GameplayInputPlayStyle::PumpSingle => "pump-single",
-        deadsync_gameplay::GameplayInputPlayStyle::PumpVersus => "pump-versus",
-        deadsync_gameplay::GameplayInputPlayStyle::PumpDouble => "pump-double",
-        deadsync_gameplay::GameplayInputPlayStyle::Couple => "couple",
-        deadsync_gameplay::GameplayInputPlayStyle::Routine => "routine",
-        deadsync_gameplay::GameplayInputPlayStyle::PumpCouple => "pump-couple",
-        deadsync_gameplay::GameplayInputPlayStyle::PumpRoutine => "pump-routine",
-    }
-    .to_string();
-    context.global_offset_seconds = machine_global_offset_seconds;
-    context.screen_width = viewport.width();
-    context.screen_height = viewport.height();
-    context.display_width = context.screen_width;
-    context.display_height = context.screen_height;
-    context.confusion_offset_available = true;
-    context.confusion_available = true;
-    context.amod_available = false;
-    context.versus_player_screen_x = Some(std::array::from_fn(|player| {
-        song_lua_compile_player_screen_x(
-            2, player, &player_profiles[player], viewport,
-            deadsync_gameplay::GameplayInputPlayStyle::Versus,
-            player_side, false,
-        )
-    }));
-    context.players = std::array::from_fn(|player| deadsync_song_lua::SongLuaPlayerContext {
-        enabled: player < num_players,
-        autoplay: 0.0,
-        difficulty: if player < num_players {
-            song_lua_difficulty_from_chart(&charts[player].difficulty)
-        } else {
-            deadsync_song_lua::SongLuaDifficulty::default_enabled()
-        },
-        display_bpms: if player < num_players {
-            song.display_bpm_pair_or(Some(charts[player].as_ref()), [60.0, 60.0])
-        } else {
-            [60.0, 60.0]
-        },
-        speedmod: if player < num_players {
-            song_lua_speedmod_from_setting(scroll_speed[player])
-        } else {
-            deadsync_song_lua::SongLuaSpeedMod::default()
-        },
-        mini: if player < num_players {
-            player_profiles[player].mini_percent as f32 / 100.0
-        } else { 0.0 },
-        scroll: if player < num_players {
-            scroll_effects_from_option(player_profiles[player].scroll_option)
-        } else {
-            deadsync_gameplay::ScrollEffects::default()
-        },
-        noteskin_name: if player < num_players {
-            player_profiles[player].noteskin.to_string()
-        } else {
-            deadsync_profile::NoteSkin::default().to_string()
-        },
-        perspective: if player < num_players {
-            let (tilt, skew) = player_profiles[player].perspective.tilt_skew();
-            deadsync_gameplay::PerspectiveEffects { tilt, skew }
-        } else {
-            deadsync_gameplay::PerspectiveEffects::default()
-        },
-        screen_x: song_lua_compile_player_screen_x(
-            num_players,
-            player,
-            &player_profiles[player],
-            viewport,
-            play_style,
-            player_side,
-            center_1player_notefield,
-        ),
-        screen_y: viewport.center_y(),
-        judgment_texture: None,
-        column_cues: player < num_players && player_profiles[player].column_cues,
-        background_filter_percent: if player < num_players {
-            player_profiles[player].background_filter.percent()
-        } else { 0 },
-        hide_lifebar: player >= num_players || player_profiles[player].hide_lifebar,
-        hide_danger: player_profiles[player].hide_danger,
-        life_meter_type: player_profiles[player].lifemeter_type.to_string(),
-        nps_graph_at_top: player < num_players && player_profiles[player].nps_graph_at_top,
-        step_statistics_enabled: player < num_players && !player_profiles[player].step_statistics.is_empty(),
-        timing_windows: player_profiles[player].timing_windows.disabled_windows().map(|disabled| !disabled),
-    });
-    context
-}
-
-/// `display_size` is captured on the render thread, never read on the worker.
-pub fn song_lua_play_context(
-    song: &deadsync_chart::SongData,
-    charts: &[Arc<deadsync_chart::ChartData>; MAX_PLAYERS],
-    timing: [&deadsync_rules::timing::TimingData; MAX_PLAYERS],
-    player_profiles: &[deadsync_profile::Profile; MAX_PLAYERS],
-    scroll_speed: &[deadsync_rules::scroll::ScrollSpeedSetting; MAX_PLAYERS],
-    music_rate: f32,
-    viewport: deadsync_gameplay::GameplayViewport,
-    display_size: (u32, u32),
-    display_aspect_ratio: f32,
-    autoplay: f32,
-    session: &deadsync_gameplay::GameplaySession,
-    config: &deadsync_gameplay::GameplayConfig,
-    video_renderer: &str,
-) -> deadsync_song_lua::SongLuaCompileContext {
-    let first_player = usize::from(session.p2_runtime_player());
-    let runtime_charts = [charts[first_player].clone(), charts[1].clone()];
-    let runtime_profiles = [
-        player_profiles[first_player].clone(),
-        player_profiles[1].clone(),
-    ];
-    let runtime_scroll_speed = [scroll_speed[first_player], scroll_speed[1]];
-
-    let mut context = song_lua_compile_context(
-        song,
-        &runtime_charts,
-        session.play_style.player_count(),
-        &runtime_profiles,
-        &runtime_scroll_speed,
-        music_rate,
-        config.global_offset_seconds,
-        viewport,
-        session,
-        config.center_1player_notefield,
-    );
-    let (display_width, display_height) = display_size;
-    // These timings enter Lua before the core applies the cabinet/group offsets.
-    // Match runtime_init's settings without substituting selected chart timing
-    // for the global SongPosition maintained by ITGmania.
-    let sync_offset = if config.machine_pack_ini_offsets {
-        deadsync_chart::song::sync_pref_offset(gameplay_pack_data(song, None, None).sync_pref,
-            config.machine_default_sync_pref)
-    } else { 0.0 };
-    context.song_note_bounds = Some(song_lua_catalog_note_bounds(song, config.global_offset_seconds, 1.0, sync_offset));
-    if let Some(timing) = &mut context.song_timing {
-        timing.shift_group_offset_seconds(sync_offset);
-        timing.set_global_offset_seconds(config.global_offset_seconds);
-    }
-    context.player_timing = std::array::from_fn(|player| {
-        let source = if session.p2_runtime_player() {
-            1
-        } else {
-            player
-        };
-        context.players[player]
-            .enabled
-            .then(|| {
-                let mut value = timing[source].clone();
-                value.shift_group_offset_seconds(sync_offset);
-                let player_offset = if config.machine_allow_per_player_global_offsets {
-                    runtime_profiles[player].global_offset_shift_ms.clamp(-100, 100) as f32 / 1000.0
-                } else { 0.0 };
-                value.set_global_offset_seconds(config.global_offset_seconds + player_offset);
-                value
-            })
-    });
-    context.display_width = display_width as f32;
-    context.display_height = display_height as f32;
-    context.display_aspect_ratio = display_aspect_ratio;
-    for player in &mut context.players {
-        player.autoplay = if player.enabled { autoplay } else { 0.0 };
-    }
-    // `VideoRenderers` is a legacy capability preference used by mod charts to
-    // gate OpenGL-era ActorFrameTexture effects. DeadSync implements those
-    // semantics above every physical backend, so advertise the compatibility
-    // renderer first while retaining the actual backend for diagnostics.
-    // Native null captures have no physical display or render targets.
-    context.render_to_texture = !video_renderer.eq_ignore_ascii_case("null");
-    context.video_renderers = if context.render_to_texture {
-        format!("opengl,{video_renderer}")
-    } else {
-        video_renderer.to_string()
-    };
-    context
-}
-
-#[must_use]
-pub fn groovestats_eval_state_from_profile(
-    chart: &deadsync_chart::ChartData,
-    profile: &deadsync_profile::Profile,
-    music_rate: f32,
-    autoplay_used: bool,
-    is_course_mode: bool,
-    course_submit_allowed: bool,
-    fail_type_ok: bool,
-) -> deadsync_score::GrooveStatsEvalState {
-    deadsync_score::groovestats_eval_state_from_parts(deadsync_score::GrooveStatsEvalInput {
-        chart_type: chart.chart_type.as_str(),
-        music_rate,
-        remove_mask: profile.remove_active_mask.bits(),
-        insert_mask: profile.insert_active_mask.bits(),
-        holds_mask: profile.holds_active_mask.bits(),
-        fail_type_ok,
-        autoplay_used,
-        is_course_mode,
-        course_submit_allowed,
-    })
-}
-
-#[must_use]
-pub fn groovestats_submit_invalid_reason_from_profile(
-    chart: &deadsync_chart::ChartData,
-    song_has_lua: bool,
-    lua_submit_allowed: bool,
-    profile: &deadsync_profile::Profile,
-    music_rate: f32,
-    fail_type_ok: bool,
-) -> Option<String> {
-    if song_has_lua && !lua_submit_allowed {
-        return Some("simfile relies on lua".to_string());
-    }
-    groovestats_eval_state_from_profile(
-        chart,
-        profile,
-        music_rate,
-        false,
-        false,
-        false,
-        fail_type_ok,
-    )
-    .reason_lines
-    .into_iter()
-    .next()
-}
-
 #[inline(always)]
 fn groovestats_fail_type_ok_from_app_runtime() -> bool {
     matches!(
@@ -832,7 +492,7 @@ pub const fn tap_explosion_options_from_profile(
     }
 }
 
-const fn gameplay_turn_option(
+pub const fn gameplay_turn_option(
     turn: deadsync_profile::TurnOption,
 ) -> deadsync_gameplay::GameplayTurnOption {
     match turn {
@@ -955,6 +615,37 @@ impl deadsync_gameplay::GameplayProfileData for GameplayProfile {
         gameplay_target_score_setting(self.target_score)
     }
 
+    fn target_score_kind(&self) -> deadsync_gameplay::GameplayTargetScoreKind {
+        match self.mini_indicator_score_type {
+            deadsync_profile::MiniIndicatorScoreType::Itg => {
+                deadsync_gameplay::GameplayTargetScoreKind::Itg
+            }
+            deadsync_profile::MiniIndicatorScoreType::Ex => {
+                deadsync_gameplay::GameplayTargetScoreKind::Ex
+            }
+            deadsync_profile::MiniIndicatorScoreType::HardEx => {
+                deadsync_gameplay::GameplayTargetScoreKind::HardEx
+            }
+        }
+    }
+
+    fn target_score_miss_policy(&self) -> deadsync_gameplay::GameplayTargetScoreMissPolicy {
+        match self.target_score_miss_policy {
+            deadsync_profile::TargetScoreMissPolicy::Nothing => {
+                deadsync_gameplay::GameplayTargetScoreMissPolicy::Nothing
+            }
+            deadsync_profile::TargetScoreMissPolicy::DimMiniIndicator => {
+                deadsync_gameplay::GameplayTargetScoreMissPolicy::DimMiniIndicator
+            }
+            deadsync_profile::TargetScoreMissPolicy::Fail => {
+                deadsync_gameplay::GameplayTargetScoreMissPolicy::Fail
+            }
+            deadsync_profile::TargetScoreMissPolicy::RestartSong => {
+                deadsync_gameplay::GameplayTargetScoreMissPolicy::RestartSong
+            }
+        }
+    }
+
     fn timing_disabled_windows(&self) -> [bool; 5] {
         self.timing_windows.disabled_windows()
     }
@@ -1037,11 +728,6 @@ impl deadsync_gameplay::GameplayProfileData for GameplayProfile {
         self.measure_counter.notes_threshold()
     }
 
-    fn step_statistics_density_graph(&self) -> bool {
-        self.step_statistics
-            .contains(deadsync_profile::StepStatisticsMask::DENSITY_GRAPH)
-    }
-
     fn note_field_offset_x(&self) -> f32 {
         self.note_field_offset_x as f32
     }
@@ -1052,6 +738,10 @@ impl deadsync_gameplay::GameplayProfileData for GameplayProfile {
 
     fn mini_percent(&self) -> f32 {
         self.mini_percent as f32
+    }
+
+    fn spacing_percent(&self) -> i32 {
+        self.spacing_percent
     }
 
     fn global_offset_shift_ms(&self) -> i32 {
@@ -1090,10 +780,6 @@ impl deadsync_gameplay::GameplayProfileData for GameplayProfile {
         self.show_golf_score || self.show_golf_results
     }
 
-    fn nps_graph_at_top(&self) -> bool {
-        self.nps_graph_at_top
-    }
-
     fn carry_combo_between_songs(&self) -> bool {
         self.carry_combo_between_songs
     }
@@ -1108,6 +794,10 @@ impl deadsync_gameplay::GameplayProfileData for GameplayProfile {
 
     fn hide_danger(&self) -> bool {
         self.hide_danger
+    }
+
+    fn hide_song_background(&self) -> bool {
+        self.hide_song_bg
     }
 
     fn rescore_early_hits(&self) -> bool {
@@ -1584,7 +1274,9 @@ where
     RuntimeProfile:
         Deref<Target = deadsync_profile::Profile> + deadsync_gameplay::GameplayProfileData,
 {
-    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let date = deadlib_os::calendar::CivilDateTime::local_now()
+        .date()
+        .to_string();
     let song = gs.song();
     let song_dir = deadsync_score::itl_song_dir(song);
     let group_name = deadsync_simfile::runtime_cache::song_pack_group_for_song(song);
@@ -1609,14 +1301,14 @@ where
                 gs.num_players(),
                 skip.player_idx,
             );
-            log::debug!(
+            deadlib_log::debug!(
                 "Skipping ITL save for {:?} ({}): {}",
                 side,
                 skip.chart_hash,
                 skip.reason_lines.join("; ")
             );
         },
-        || log::debug!("Skipping ITL save: autoplay or replay was used during this stage."),
+        || deadlib_log::debug!("Skipping ITL save: autoplay or replay was used during this stage."),
     )
 }
 
@@ -1813,7 +1505,7 @@ pub fn save_local_scores_from_app_runtime<RuntimeProfile, OverlayActor, Captured
         };
         let dir = deadsync_profile::app_runtime::local_profile_dir(&id);
         if let Err(error) = deadsync_score::ghost::save_best(&dir, &chart.short_hash, histories) {
-            log::warn!(
+            deadlib_log::warn!(
                 "Could not save ghost history for {}: {error}",
                 chart.short_hash
             );
@@ -1831,10 +1523,10 @@ pub fn save_local_scores_from_app_runtime<RuntimeProfile, OverlayActor, Captured
         deadsync_profile::app_runtime::append_local_score_for_id,
         |skip| match skip {
             deadsync_score::LocalScoreGameplaySaveSkip::Autoplay => {
-                log::debug!("Skipping local score save: autoplay was used during this stage.");
+                deadlib_log::debug!("Skipping local score save: autoplay was used during this stage.");
             }
             deadsync_score::LocalScoreGameplaySaveSkip::Invalid { player_idx, detail } => {
-                log::debug!(
+                deadlib_log::debug!(
                     "Skipping local score save for player {}: {}.",
                     player_idx + 1,
                     detail

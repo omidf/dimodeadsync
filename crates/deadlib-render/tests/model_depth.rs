@@ -5,14 +5,11 @@
     not(target_vendor = "win7")
 ))]
 
+use deadlib_image::{Rgba, RgbaImage};
 use deadlib_render::*;
 use deadlib_render_core::ProjectionMatrix as Mat4;
-use image::{Rgba, RgbaImage};
+use deadlib_window::{dpi::PhysicalSize, event_loop::EventLoop, window::Window};
 use std::sync::Arc;
-use winit::{
-    dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
-    window::Window,
-};
 
 fn quad(radius: f32, z: f32) -> TexturedMeshGeometry {
     TexturedMeshGeometry {
@@ -83,13 +80,7 @@ fn model_depth_isolation() {
         .with_any_thread(true)
         .build()
         .expect("event loop");
-    for kind in [
-        BackendType::DirectX,
-        BackendType::VulkanWgpu,
-        BackendType::OpenGL,
-        BackendType::Vulkan,
-    ] {
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
+    for kind in [BackendType::Vulkan, BackendType::OpenGL] {
         let window = Arc::new(
             event_loop
                 .create_window(

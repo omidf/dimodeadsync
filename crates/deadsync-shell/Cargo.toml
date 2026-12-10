@@ -5,6 +5,9 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
+deadlib-serialize = { path = "../deadlib-serialize" }
+deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-audio = { path = "../deadlib-audio" }
 deadlib-assets = { path = "../deadlib-assets" }
 deadlib-platform = { path = "../deadlib-platform" }
@@ -40,22 +43,27 @@ deadsync-song-lua = { path = "../deadsync-song-lua" }
 deadsync-theme = { path = "../deadsync-theme" }
 deadsync-theme-simply-love = { path = "../deadsync-theme-simply-love" }
 deadsync-updater = { path = "../deadsync-updater" }
-image = "0.25.10"
-hashbrown = "0.17.1"
-log = "0.4.34"
-null-or-die = { git = "https://github.com/pnn64/null-or-die", branch = "main" }
-rfd = "0.17.2"
-rustc-hash = "2.1.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.1"
-smallvec = "1.16.4"
-winit = "0.30.13"
+deadsync-version = { path = "../deadsync-version" }
+deadlib-image = { path = "../deadlib-image" }
+deadlib-log = { path = "../deadlib-log" }
+null-or-die = { package = "null-or-die-core", git = "https://github.com/pnn64/null-or-die", branch = "main" }
+rand = "0.10.4"
+deadlib-collection = { path = "../deadlib-collection" }
+ureq = { version = "3.5.2", features = ["rustls"] }
+deadlib-window = { path = "../deadlib-window" }
+deadlib-archive = { path = "../deadlib-archive", features = ["zip"] }
 
 [dev-dependencies]
-zstd = "0.14.3"
+zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+deadsync-theme-stepmania-395 = { path = "../deadsync-theme-stepmania-395" }
+deadsync-theme-openitg = { path = "../deadsync-theme-openitg" }
+zstd = "0.14.4"
 tar = "0.4.46"
 tempfile = "3.27.0"
+deadsync-gameplay = { path = "../deadsync-gameplay", features = ["test-support"] }
 deadsync-song-lua = { path = "../deadsync-song-lua", features = ["test-support"] }
 deadlib-render-core = { path = "../deadlib-render-core", features = ["test-util"] }
 

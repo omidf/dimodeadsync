@@ -1,4 +1,5 @@
 use super::App;
+use crate::ActiveTheme;
 use crate::input::{
     GameplayQueuedEvent, GameplayRawKeyEvent, GameplayRawKeyRouteContext, PreScreenInputContext,
     PreScreenInputRoute, QueuedInputBatchState, QueuedInputEventRoute, QueuedInputFlushPlan,
@@ -8,17 +9,24 @@ use crate::input::{
 use deadsync_config as config;
 use deadsync_gameplay::RawKeyAction;
 use deadsync_input::{self as logical_input, InputEvent};
-use deadsync_theme_simply_love::SimplyLoveEffect as ThemeEffect;
+use deadsync_theme::evaluation::ThemeEvaluation;
+use deadsync_theme::profile_picker::ThemeProfilePicker;
+use deadsync_theme::app_requests::AppEffect as ThemeEffect;
 use deadsync_theme_simply_love::screens;
-use deadsync_theme_simply_love::screens::SimplyLoveScreen as CurrentScreen;
+use deadsync_theme::Screen as CurrentScreen;
 use std::error::Error;
-use winit::event_loop::ActiveEventLoop;
+use deadlib_window::event_loop::ActiveEventLoop;
 
 impl App {
     pub(super) fn flush_due_input_events(
         &mut self,
         event_loop: &ActiveEventLoop,
+        between_snapshots: bool,
     ) -> Result<bool, Box<dyn Error>> {
+        // Capture before inspecting the queue, including when debounce is idle.
+        // Queued raw edges keep both clocks at the previous settled boundary.
+        let candidate = crate::input_delivery::InputBoundary::capture();
+        self.settled_input.advance_if_drained(&self.pending_inputs, candidate);
         let Some(plan) = queued_input_flush_plan(
             self.state.screens.current_screen,
             &self.state.shell.transition,
@@ -31,9 +39,16 @@ impl App {
             return Ok(false);
         }
         let mut batch = QueuedInputBatchState::new();
-        let now = std::time::Instant::now();
-        while let Some(events) = self.input.next_due(now) {
-            self.dispatch_input_batch(event_loop, plan, &mut batch, events)?;
+        let settled_at = self.settled_input.instant;
+        let emitted_at = std::time::Instant::now();
+        if between_snapshots {
+            while let Some(events) = self.input.next_due_between_snapshots(settled_at, emitted_at) {
+                self.dispatch_input_batch(event_loop, plan, &mut batch, events)?;
+            }
+        } else {
+            while let Some(events) = self.input.next_due(settled_at, emitted_at) {
+                self.dispatch_input_batch(event_loop, plan, &mut batch, events)?;
+            }
         }
         Ok(batch.flushed)
     }
@@ -274,7 +289,9 @@ impl App {
             }
         }
         let evaluation_test_input_active = current_screen == CurrentScreen::Evaluation
-            && screens::evaluation::test_input_pane_active(&self.state.screens.evaluation_state);
+            && ActiveTheme::evaluation_test_input_pane_active(
+                &self.state.screens.evaluation_state,
+            );
         match pre_screen_input_route(
             ev.pressed,
             ev.action,
@@ -300,20 +317,20 @@ impl App {
         if current_screen == CurrentScreen::Gameplay {
             debug_assert!(self.theme_effect_scratch.is_empty());
             if let Some(gs) = self.state.screens.gameplay_state.as_mut() {
-                crate::gameplay_runtime::handle_input(
+                let action = crate::gameplay_runtime::handle_input(
                     gs,
                     &ev,
                     self.input.physical_input(&ev),
                     &mut self.audio,
                     &self.gameplay_sfx,
                     &mut self.music_clock,
-                    &mut self.theme_effect_scratch,
                 );
+                self.handle_gameplay_action(action, event_loop);
             } else if self.pending_gameplay_init.is_some() {
                 // Native InputFilter retains edges while ScreenGameplay loads.
                 self.pending_gameplay_lua_inputs.push((ev, self.input.physical_input(&ev)));
             }
-            return self.drain_theme_effects(event_loop);
+            return Ok(());
         }
         if current_screen == CurrentScreen::Practice {
             debug_assert!(self.theme_effect_scratch.is_empty());
@@ -331,7 +348,7 @@ impl App {
         }
         if current_screen == CurrentScreen::SelectProfile {
             debug_assert!(self.theme_effect_scratch.is_empty());
-            screens::select_profile::handle_input(
+            ActiveTheme::handle_profile_picker_input(
                 &mut self.state.screens.select_profile_state,
                 &ev,
                 &mut self.theme_effect_scratch,
@@ -397,8 +414,7 @@ impl App {
         if current_screen == CurrentScreen::PlayerOptions {
             debug_assert!(self.theme_effect_scratch.is_empty());
             if let Some(state) = self.state.screens.player_options_state.as_mut() {
-                screens::player_options::handle_input(
-                    state,
+                state.handle_input(
                     &self.asset_manager,
                     &ev,
                     &mut self.theme_effect_scratch,
@@ -427,11 +443,12 @@ impl App {
         let action = match self.state.screens.current_screen {
             CurrentScreen::Menu => {
                 self.sync_main_menu_runtime_view();
-                screens::menu::handle_input(&mut self.state.screens.menu_state, &ev)
+                self.state.session.remember_menu_start(&ev);
+                self.state.screens.menu_state.handle_input(&ev)
             }
             CurrentScreen::SelectProfile => unreachable!("Select Profile uses the flat buffer"),
             CurrentScreen::SelectColor => {
-                screens::select_color::handle_input(&mut self.state.screens.select_color_state, &ev)
+                screens::select_color::handle_input(self.state.screens.select_color_mut(), &ev)
             }
             CurrentScreen::ArrowCloudLogin | CurrentScreen::GrooveStatsLogin => {
                 unreachable!("QR login input uses the flat buffer")
@@ -481,8 +498,16 @@ impl App {
                 unreachable!("Select Course input uses the flat buffer")
             }
             CurrentScreen::PlayerOptions => unreachable!("Player Options input routed directly"),
-            CurrentScreen::Evaluation => {
-                screens::evaluation::handle_input(&mut self.state.screens.evaluation_state, &ev)
+            CurrentScreen::Evaluation => ActiveTheme::handle_evaluation_input(
+                &mut self.state.screens.evaluation_state,
+                &ev,
+            ),
+            screen @ (CurrentScreen::EvaluationSummary
+            | CurrentScreen::Initials
+            | CurrentScreen::GameOver)
+                if self.state.screens.session_end.is_some() =>
+            {
+                self.state.screens.session_end.as_mut().unwrap().input(screen, &ev)
             }
             CurrentScreen::EvaluationSummary => {
                 let num_stages = self.post_select_display_stage_count(
@@ -504,7 +529,22 @@ impl App {
                 screens::sandbox::handle_input(&mut self.state.screens.sandbox_state, &ev)
             }
             CurrentScreen::Init => {
-                screens::init::handle_input(&mut self.state.screens.init_state, &ev)
+                use logical_input::VirtualAction;
+                let startup = &mut self.state.screens.startup_load;
+                if !ev.pressed
+                    || !matches!(
+                        ev.action,
+                        VirtualAction::p1_start | VirtualAction::p2_start
+                            | VirtualAction::p1_back | VirtualAction::p2_back
+                    )
+                {
+                    ThemeEffect::None
+                } else if startup.is_loading() {
+                    startup.request_replaygain_skip(&self.content_reload);
+                    ThemeEffect::None
+                } else {
+                    ThemeEffect::Navigate(CurrentScreen::Menu)
+                }
             }
             CurrentScreen::Gameplay => unreachable!("Gameplay input routed directly"),
             CurrentScreen::Practice => unreachable!("Practice input uses the flat buffer"),

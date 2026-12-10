@@ -26,8 +26,8 @@ use deadsync_noteskin::{
     sprite_scrolled_uv, sprite_sheet_frame, sprite_state_properties_animation_owned,
 };
 use deadlib_assets::texture_source_size;
-use log::warn;
-use rustc_hash::FxHashMap;
+use deadlib_log::warn;
+use deadlib_hash::FxHashMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -97,7 +97,7 @@ impl SpriteSource {
     pub fn actor_texture_source(
         &self,
         arena: &ActorResourceArena,
-        textures: &impl TextureContext,
+        textures: &(impl TextureContext + ?Sized),
     ) -> ActorSpriteSource {
         let (texture_key, cached_handle, cached_generation, cached_actor_texture) = match self {
             Self::Atlas {
@@ -174,7 +174,8 @@ fn next_slot_id() -> u64 {
 pub struct SpriteSlot {
     pub sphere_mapped: bool,
     pub model_animation_length: f32,
-    pub model_texture_states: Arc<[ItgTextureState]>,
+    model_texture_states: Arc<[ItgTextureState]>,
+    model_texture_cycle_seconds: f32,
     /// Song/skin-owned image identities. Load and prewarm before gameplay;
     /// drawing only indexes this immutable, INI-bounded (1000 states) table.
     pub model_texture_keys: Arc<[Arc<str>]>,
@@ -198,6 +199,8 @@ pub struct SpriteSlot {
     /// The transition worker replaces the initial -8 with the song's threshold.
     pub beat_receptor_start: Option<f32>,
     pub note_color_translate: bool,
+    /// Shared only by material layers belonging to one parsed Model actor.
+    pub model_actor: Option<Arc<()>>,
     pub model: Option<Arc<ModelMesh>>,
     /// Only an unresolved model may use a generated mine-core approximation.
     pub model_fallback: bool,
@@ -216,6 +219,7 @@ impl Clone for SpriteSlot {
             sphere_mapped: self.sphere_mapped,
             model_animation_length: self.model_animation_length,
             model_texture_states: Arc::clone(&self.model_texture_states),
+            model_texture_cycle_seconds: self.model_texture_cycle_seconds,
             model_texture_keys: Arc::clone(&self.model_texture_keys),
             model_additive: self.model_additive.clone(),
             stable_id: next_slot_id(),
@@ -234,6 +238,7 @@ impl Clone for SpriteSlot {
             uv_cycle_seconds: self.uv_cycle_seconds,
             beat_receptor_start: self.beat_receptor_start,
             note_color_translate: self.note_color_translate,
+            model_actor: self.model_actor.clone(),
             model: self.model.clone(),
             model_fallback: self.model_fallback,
             model_draw: self.model_draw,
@@ -247,6 +252,16 @@ impl Clone for SpriteSlot {
 }
 
 impl SpriteSlot {
+    pub fn model_texture_states(&self) -> &[ItgTextureState] {
+        &self.model_texture_states
+    }
+
+    fn set_model_texture_states(&mut self, states: Arc<[ItgTextureState]>) {
+        self.model_texture_cycle_seconds =
+            states.iter().fold(0.0_f32, |sum, state| sum + state.delay);
+        self.model_texture_states = states;
+    }
+
     #[inline(always)]
     pub fn set_rotation_deg(&mut self, rotation_deg: i32) {
         self.def.rotation_deg = rotation_deg;
@@ -274,7 +289,7 @@ impl SpriteSlot {
     pub fn actor_texture_source(
         &self,
         arena: &ActorResourceArena,
-        textures: &impl TextureContext,
+        textures: &(impl TextureContext + ?Sized),
     ) -> ActorSpriteSource {
         self.source.actor_texture_source(arena, textures)
     }
@@ -324,11 +339,7 @@ impl SpriteSlot {
     #[must_use]
     pub fn frame_index_from_phase(&self, phase: f32) -> usize {
         if !self.model_texture_states.is_empty() {
-            let cycle = self
-                .model_texture_states
-                .iter()
-                .fold(0.0_f32, |sum, state| sum + state.delay);
-            return self.model_frame_at(phase * cycle);
+            return self.model_frame_at(phase * self.model_texture_cycle_seconds);
         }
         match self.source.as_ref() {
             SpriteSource::Atlas { .. } => 0,
@@ -349,10 +360,7 @@ impl SpriteSlot {
     // NoteDisplay seeks the Model; standalone song Models use recorded Update
     // history instead. Match AnimatedTexture::SetSecondsIntoAnimation here.
     fn model_frame_at(&self, seconds: f32) -> usize {
-        let cycle = self
-            .model_texture_states
-            .iter()
-            .fold(0.0_f32, |sum, state| sum + state.delay);
+        let cycle = self.model_texture_cycle_seconds;
         if cycle <= f32::EPSILON || !cycle.is_finite() {
             return 0;
         }
@@ -566,6 +574,14 @@ impl NoteskinSlot for SpriteSlot {
         self.model.as_deref()
     }
 
+    fn model_actor_id(&self) -> Option<usize> {
+        self.model_actor.as_ref().map(|actor| Arc::as_ptr(actor) as usize)
+    }
+
+    fn model_is_sprite_mesh(&self) -> bool {
+        self.sprite_mesh
+    }
+
     fn model_seconds_from_phase(&self, phase: f32) -> f32 {
         phase * self.model_animation_length
     }
@@ -630,6 +646,26 @@ impl NoteskinSlot for SpriteSlot {
         Self::uv_for_frame_at(self, frame_index, elapsed)
     }
 
+    #[inline]
+    fn static_note_uv(&self, translation: Option<[f32; 2]>) -> Option<[f32; 4]> {
+        let SpriteSource::Atlas { uv_cache, .. } = self.source.as_ref() else {
+            return None;
+        };
+        if !self.model_texture_states.is_empty()
+            || self.custom_uv.is_some()
+            || self.uv_velocity != [0.0; 2]
+            || self.uv_offset != [0.0; 2]
+        {
+            return None;
+        }
+        let uv = uv_cache.get(self.model.is_none());
+        Some(if let Some(translation) = translation {
+            self.translate_note_uv(uv, translation)
+        } else {
+            uv
+        })
+    }
+
     fn uv_translation_scale(&self) -> [f32; 2] {
         if !self.model_texture_states.is_empty() {
             return [1.0; 2];
@@ -658,6 +694,23 @@ impl NoteskinSlot for SpriteSlot {
     #[allow(clippy::use_self)]
     fn model_draw_at(&self, time: f32, beat: f32) -> ModelDrawState {
         SpriteSlot::model_draw_at(self, time, beat)
+    }
+
+    fn fixed_model_draw(&self) -> Option<ModelDrawState> {
+        use deadsync_noteskin::draw::model_draw_is_fixed;
+
+        self.model.as_ref()?;
+        let fixed = model_draw_is_fixed(
+            &self.model_timeline,
+            self.model_effect,
+            self.model_auto_rot_total_frames,
+            &self.model_auto_rot_z_keys,
+        ) && self.actor_frame_programs.as_ref().is_none_or(|parents| {
+            parents
+                .iter()
+                .all(|(_, timeline, effect)| model_draw_is_fixed(timeline, *effect, 0.0, &[]))
+        });
+        fixed.then(|| self.model_draw_at(0.0, 0.0))
     }
 
     #[inline(always)]
@@ -735,6 +788,7 @@ pub fn test_model_slot() -> SpriteSlot {
         sphere_mapped: false,
         model_animation_length: 1.0,
         model_texture_states: Arc::from([]),
+        model_texture_cycle_seconds: 0.0,
         model_texture_keys: Arc::from([]),
         model_additive: None,
         stable_id: next_slot_id(),
@@ -765,6 +819,7 @@ pub fn test_model_slot() -> SpriteSlot {
         uv_cycle_seconds: None,
         beat_receptor_start: None,
         note_color_translate: false,
+        model_actor: None,
         model: Some(Arc::new(ModelMesh {
             material: None,
             vertices: Arc::from([ModelVertex {
@@ -884,11 +939,11 @@ pub fn apply_model_slot_plan(slot: &mut SpriteSlot, plan: ItgModelSlotPlan) {
     }
     slot.sphere_mapped = plan.sphere_mapped;
     slot.model_animation_length = plan.animation_length;
-    slot.model_texture_states = plan.texture_states;
+    slot.set_model_texture_states(plan.texture_states);
     slot.model_additive = plan.additive.and_then(|texture| {
         let mut additive = itg_slot_from_path_all_frames(&texture.texture_path, None, false)?;
         additive.sphere_mapped = texture.sphere_mapped;
-        additive.model_texture_states = texture.states;
+        additive.set_model_texture_states(texture.states);
         additive.model = plan.model.clone();
         if additive.model.is_some() && !additive.model_texture_states.is_empty() {
             bind_model_source(&mut additive);
@@ -914,6 +969,7 @@ pub fn apply_model_slot_plan(slot: &mut SpriteSlot, plan: ItgModelSlotPlan) {
         }
     }
     slot.model_fallback = plan.model.is_none();
+    slot.model_actor = plan.actor;
     slot.model = plan.model;
     slot.model_draw = plan.model_draw;
     slot.model_timeline = plan.model_timeline;
@@ -1102,6 +1158,7 @@ fn slot_from_plan(plan: SpriteSlotPlan) -> SpriteSlot {
         sphere_mapped: false,
         model_animation_length: 1.0,
         model_texture_states: Arc::from([]),
+        model_texture_cycle_seconds: 0.0,
         model_texture_keys: Arc::from([]),
         model_additive: None,
         stable_id: next_slot_id(),
@@ -1121,6 +1178,7 @@ fn slot_from_plan(plan: SpriteSlotPlan) -> SpriteSlot {
         uv_cycle_seconds: None,
         beat_receptor_start: None,
         note_color_translate: plan.note_color_translate,
+        model_actor: None,
         model: None,
         model_draw: ModelDrawState::default(),
         model_timeline: Arc::clone(&EMPTY_MODEL_TIMELINE),
@@ -1627,13 +1685,13 @@ pub(super) fn clear_source_caches() {
     let mut keys = TEXTURE_KEYS
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    log::debug!("Clearing {} noteskin texture paths", keys.len());
+    deadlib_log::debug!("Clearing {} noteskin texture paths", keys.len());
     keys.clear();
     drop(keys);
     let mut cache = MINE_SAMPLES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    log::debug!("Clearing {} noteskin mine sample regions", cache.len());
+    deadlib_log::debug!("Clearing {} noteskin mine sample regions", cache.len());
     cache.clear();
 }
 
@@ -1676,7 +1734,7 @@ fn load_mine_gradient_colors(slot: &SpriteSlot) -> Option<Vec<[f32; 4]>> {
     let texture_key = slot.texture_key();
     let candidate = Path::new("assets").join(texture_key);
     let path = resolve_asset_path(&candidate);
-    let image = assets::open_image_fallback(&path).ok()?.into_rgba8();
+    let image = assets::open_image_fallback(&path).ok()?;
 
     mine_gradient_samples_from_slot(
         &image,
@@ -1950,6 +2008,70 @@ Materials: 1
         }
         // NoteDisplay seeks root sprites from the chart phase, overwriting setstate.
         assert_eq!(slot.frame_index_from_phase(0.0), 0);
+    }
+
+    #[test]
+    fn authored_model_texture_frames_follow_the_cached_cycle() {
+        let states = |delays: &[f32]| -> Arc<[ItgTextureState]> {
+            delays
+                .iter()
+                .map(|&delay| ItgTextureState {
+                    delay,
+                    translation: [0.0; 2],
+                })
+                .collect()
+        };
+        let mut slot = test_model_slot();
+        slot.model_animation_length = 8.0;
+        slot.set_model_texture_states(states(&[0.125, 0.375, 0.5]));
+        for (phase, frame) in [(0.0, 0), (0.124, 0), (0.125, 1), (0.5, 2), (1.0, 0)] {
+            assert_eq!(slot.frame_index_from_phase(phase), frame);
+            assert_eq!(slot.frame_index(phase, 0.0), frame);
+        }
+        let previous = slot.clone();
+        slot.set_model_texture_states(states(&[0.5, 1.5]));
+        assert_eq!(slot.frame_index_from_phase(0.25), 1);
+        assert_eq!(slot.frame_index(2.125, 0.0), 0);
+        assert_eq!(previous.frame_index(2.125, 0.0), 1);
+    }
+
+    #[test]
+    fn static_note_uv_matches_atlas_sampling_with_native_padding() {
+        let mut slot = slot_from_plan(SpriteSlotPlan {
+            def: SpriteDefinition {
+                src: [32, 16],
+                size: [64; 2],
+                ..SpriteDefinition::default()
+            },
+            source_size: [64; 2],
+            source: SpriteSourcePlan::Atlas {
+                texture_key: "tests/static-note.png".into(),
+                tex_dims: (300, 96),
+            },
+            note_color_translate: true,
+        });
+        for model in [None, test_model_slot().model] {
+            slot.model = model;
+            for elapsed in [0.125, -1.0, f32::INFINITY, f32::NAN] {
+                for translation in [None, Some([0.125, -0.25]), Some([-0.0, 0.0])] {
+                    let frame = slot.frame_index_from_phase(elapsed);
+                    let direct = if let Some(translation) = translation {
+                        slot.uv_for_note_at(frame, elapsed, translation)
+                    } else {
+                        slot.uv_for_frame_at(frame, elapsed)
+                    };
+                    assert_eq!(
+                        slot.static_note_uv(translation).unwrap().map(f32::to_bits),
+                        direct.map(f32::to_bits),
+                    );
+                }
+            }
+        }
+        slot.uv_velocity[0] = 0.25;
+        assert!(slot.static_note_uv(None).is_none());
+        slot.uv_velocity = [0.0; 2];
+        slot.uv_offset[1] = 0.125;
+        assert!(slot.static_note_uv(None).is_none());
     }
 
     #[test]

@@ -8,7 +8,7 @@ use deadsync_gameplay::{
 };
 use deadsync_rules::judgment::{JudgeGrade, TimingWindow};
 use deadsync_rules::scroll::ScrollSpeedSetting;
-use deadsync_theme::{ColumnCueStyle, ColumnFlashLayoutStyle, ColumnFlashStyle, NotefieldHudStyle};
+use deadsync_core::hud_style::{ColumnCueStyle, ColumnFlashLayoutStyle, ColumnFlashStyle, NotefieldHudStyle};
 
 /// One regular countdown plus the two overlapping crossover countdowns.
 pub const COLUMN_COUNTDOWN_SLOTS_PER_PLAYER: u8 = 3;
@@ -536,6 +536,7 @@ fn append_column_quad(
     z: i16,
 ) {
     draws.push(FlatDraw::Sprite(FlatSprite {
+        vertex_color_encoding: Default::default(),
         center: [x, height.mul_add(0.5, y)],
         world_z: 0.0,
         size: [width, height],
@@ -649,13 +650,14 @@ mod tests {
     use super::*;
     use deadlib_present::actors::{FlatDraw, FlatPreparedU32, FlatSprite, SpriteSource, TextAlign};
     use deadsync_gameplay::ColumnCueColumn;
-    use deadsync_theme::{
+    use deadsync_core::hud_style::{
         ColumnFlashLayoutStyle, ColumnFlashStyle, ComboFeedbackStyle, CounterHudStyle,
         ErrorBarLayers, ErrorBarPalette, ErrorBarStyle, JudgmentFeedbackStyle, MiniIndicatorStyle,
     };
 
     fn style() -> NotefieldHudStyle {
         NotefieldHudStyle {
+            field_feedback: None,
             judgment_normal_y: -30.0,
             judgment_reverse_y: 30.0,
             combo_normal_y: 30.0,

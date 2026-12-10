@@ -1,0 +1,26 @@
+[package]
+name = "deadsync-theme-stepmania-395"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0"
+
+[dependencies]
+deadlib-assets = { path = "../deadlib-assets" }
+deadlib-platform = { path = "../deadlib-platform" }
+deadlib-present = { path = "../deadlib-present" }
+deadsync-assets = { path = "../deadsync-assets" }
+deadsync-core = { path = "../deadsync-core" }
+deadsync-gameplay = { path = "../deadsync-gameplay" }
+deadsync-input = { path = "../deadsync-input" }
+deadsync-theme = { path = "../deadsync-theme" }
+deadlib-math = { path = "../deadlib-math" }
+
+[dev-dependencies]
+deadlib-image-io = { path = "../deadlib-image-io" }
+deadsync-chart = { path = "../deadsync-chart" }
+deadsync-config = { path = "../deadsync-config" }
+deadlib-render = { path = "../deadlib-render" }
+deadsync-score = { path = "../deadsync-score" }
+deadsync-simfile = { path = "../deadsync-simfile" }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+deadlib-window = { path = "../deadlib-window" }

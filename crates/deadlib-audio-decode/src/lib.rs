@@ -2,11 +2,16 @@
 
 pub mod flac;
 pub mod mp3;
+mod ogg;
 pub mod ogg_vorbis;
 pub mod opus;
+#[cfg(target_arch = "x86_64")]
+mod pcm;
+mod probe_context;
 pub mod resample;
 pub mod wav;
 
+pub use probe_context::init_probe_log_scope;
 use std::path::Path;
 
 /// Source timeline choices applied consistently to decoding, duration and seeks.
@@ -47,6 +52,15 @@ pub enum Reader {
 }
 
 impl Reader {
+    /// Attempt a whole-file load using an exact split at the original rate.
+    pub fn try_load_parallel(&self, options: DecodeOptions) -> Option<std::sync::Arc<[i16]>> {
+        match self {
+            Self::Mp3(reader) => reader.try_load_parallel(options),
+            Self::Ogg(reader) => reader.try_load_parallel(),
+            _ => None,
+        }
+    }
+
     pub fn read_dec_packet_into(
         &mut self,
         out: &mut Vec<i16>,
@@ -60,6 +74,33 @@ impl Reader {
         }
     }
 
+    /// Decode music playback PCM and return the packet's retained source frame.
+    /// `None` means EOF and clears `out`. Across damaged Vorbis pages, playback
+    /// skips the unavailable overlap and resumes only at a verified source time;
+    /// an ambiguously timed terminal tail is declined. No silence is inserted.
+    /// Other formats retain their ordinary packet and cursor behavior.
+    ///
+    /// Use one read method consistently between opens or successful seeks.
+    /// After a returned packet, `current_frame` is its source end; ordinary
+    /// `read_dec_packet_into` continues to count emitted PCM after recovery.
+    /// At EOF, a forward `current_frame` jump reports a declined terminal tail.
+    pub fn read_playback_packet_into(
+        &mut self,
+        out: &mut Vec<i16>,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        if let Self::Ogg(reader) = self {
+            reader.read_playback_packet_into(out)
+        } else {
+            let start = self.current_frame();
+            self.read_dec_packet_into(out)
+                .map(|read| read.then_some(start))
+        }
+    }
+
+    /// Seek to a position measured in decoded source frames.
+    ///
+    /// Opus can reset its predictive state and decode earlier packets as preroll.
+    /// Its PCM can differ from uninterrupted decoding at the same frame.
     pub fn seek_frame(
         &mut self,
         frame: u64,
@@ -70,6 +111,21 @@ impl Reader {
             Self::Ogg(reader) => reader.seek_frame(frame),
             Self::Opus(reader) => reader.seek_frame(frame),
             Self::Wav(reader) => reader.seek_frame(frame),
+        }
+    }
+
+    /// Seek before an audible target to retain up to `preroll` overlap frames.
+    /// Vorbis recovery validates the audible target as well as the earlier
+    /// starting position. Query `current_frame` after success for a forward clamp.
+    /// See [`Self::seek_frame`] for Opus PCM behavior after seeking.
+    pub fn seek_frame_with_preroll(
+        &mut self,
+        target: u64,
+        preroll: u64,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match self {
+            Self::Ogg(reader) => reader.seek_frame_with_preroll(target, preroll),
+            _ => self.seek_frame(target.saturating_sub(preroll)),
         }
     }
 
@@ -126,15 +182,52 @@ pub fn open_file(
             frames_total_hint: opened.frames_total_hint,
         });
     }
-    if ogg_vorbis::path_is_ogg_vorbis(path) {
-        if let Ok(opened) = opus::open_file(path) {
-            return Ok(OpenFile {
-                reader: Reader::Opus(opened.reader),
-                channels: opened.channels,
-                sample_rate_hz: opened.sample_rate_hz,
-                frames_total_hint: opened.frames_total_hint,
-            });
+    if ogg::path_is_ogg(path) {
+        let (codec, file) = ogg::probe(std::fs::File::open(path)?)?;
+        match codec {
+            Some(ogg::Codec::Flac) => {
+                if let Ok(opened) = flac::open_file_from(path, file) {
+                    return Ok(OpenFile {
+                        reader: Reader::Flac(opened.reader),
+                        channels: opened.channels,
+                        sample_rate_hz: opened.sample_rate_hz,
+                        frames_total_hint: opened.frames_total_hint,
+                    });
+                }
+            }
+            Some(ogg::Codec::Opus) => {
+                if let Ok(opened) = opus::open_file_from(path, file) {
+                    return Ok(OpenFile {
+                        reader: Reader::Opus(opened.reader),
+                        channels: opened.channels,
+                        sample_rate_hz: opened.sample_rate_hz,
+                        frames_total_hint: opened.frames_total_hint,
+                    });
+                }
+            }
+            Some(ogg::Codec::Vorbis) => {
+                let opened = ogg_vorbis::open_file_from(path, file)?;
+                return Ok(OpenFile {
+                    reader: Reader::Ogg(opened.reader),
+                    channels: opened.channels,
+                    sample_rate_hz: opened.sample_rate_hz,
+                    frames_total_hint: opened.frames_total_hint,
+                });
+            }
+            None => {
+                drop(file);
+                if let Ok(opened) = opus::open_file(path) {
+                    return Ok(OpenFile {
+                        reader: Reader::Opus(opened.reader),
+                        channels: opened.channels,
+                        sample_rate_hz: opened.sample_rate_hz,
+                        frames_total_hint: opened.frames_total_hint,
+                    });
+                }
+            }
         }
+        // A signature does not establish a playable track. Preserve Vorbis
+        // recovery when an earlier foreign stream has an unusable codec header.
         let opened = ogg_vorbis::open_file(path)?;
         return Ok(OpenFile {
             reader: Reader::Ogg(opened.reader),
@@ -160,18 +253,55 @@ pub fn file_length_seconds(path: &Path, options: DecodeOptions) -> Result<f32, S
     if opus::path_is_opus(path) {
         return opus::file_length_seconds(path);
     }
-    if ogg_vorbis::path_is_ogg_vorbis(path) {
-        if let Ok(sec) = opus::file_length_seconds(path) {
-            return Ok(sec);
-        }
-        return ogg_vorbis::file_length_seconds(path);
+    if ogg::path_is_ogg(path) {
+        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let (codec, file) = ogg::probe(file).map_err(|error| error.to_string())?;
+        return match codec {
+            Some(ogg::Codec::Flac) => flac::probe_file_length_seconds(path, file).or_else(|_| {
+                let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+                ogg_vorbis::file_length_seconds(path, file)
+            }),
+            Some(ogg::Codec::Vorbis) => ogg_vorbis::file_length_seconds(path, file),
+            Some(ogg::Codec::Opus) | None => match opus::probe_file_length_seconds(file) {
+                Ok(seconds) => Ok(seconds),
+                Err(file) => ogg_vorbis::file_length_seconds(path, file),
+            },
+        };
     }
     Err(format!("unsupported audio format for '{}'", path.display()))
 }
 
 #[inline(always)]
 pub fn snap_start_forward_to_packet(path: &Path, start_sec: f64) -> Result<Option<f64>, String> {
-    if ogg_vorbis::path_is_ogg_vorbis(path) {
+    if ogg::path_is_ogg(path) {
+        if !start_sec.is_finite() || start_sec <= 0.0 {
+            return Ok(None);
+        }
+        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let (codec, file) = ogg::probe(file).map_err(|error| error.to_string())?;
+        // Follow the same playable track as opening. Otherwise an ignored
+        // Vorbis stream after selected FLAC/Opus could supply its preview cut.
+        match codec {
+            Some(ogg::Codec::Flac) => {
+                if flac::open_file_from(path, file).is_ok() {
+                    return Ok(None);
+                }
+            }
+            Some(ogg::Codec::Opus) => {
+                if opus::open_file_from(path, file).is_ok() {
+                    return Ok(None);
+                }
+            }
+            Some(ogg::Codec::Vorbis) => {
+                return ogg_vorbis::snap_start_forward_to_packet_from(path, start_sec, file);
+            }
+            None => {
+                drop(file);
+                if opus::open_file(path).is_ok() {
+                    return Ok(None);
+                }
+            }
+        }
         return ogg_vorbis::snap_start_forward_to_packet(path, start_sec);
     }
     Ok(None)

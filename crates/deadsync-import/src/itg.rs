@@ -11,11 +11,12 @@ use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use deadlib_compress::gzip;
+use deadlib_platform::ini::SimpleIni;
 use deadsync_score::ImportedHighScore;
-use rustc_hash::FxBuildHasher;
+use deadlib_hash::FxBuildHasher;
 
 use super::xml::{self, XmlNode};
-use crate::ini::SimpleIni;
 
 /// Editable profile metadata from `Editable.ini`.
 #[derive(Debug, Clone, Default)]
@@ -192,9 +193,7 @@ fn read_head(path: &Path, cap: u64) -> Option<String> {
 /// Decompresses up to `cap` bytes from the head of a gzip file as lossy UTF-8.
 fn read_gz_head(path: &Path, cap: u64) -> Option<String> {
     let bytes = fs::read(path).ok()?;
-    let decoder = flate2::read::GzDecoder::new(&bytes[..]);
-    let capacity = gzip_output_capacity(&bytes).min(cap_as_usize(cap));
-    read_limited_to_string(decoder, cap, capacity)
+    decode_gzip_head(&bytes, cap)
 }
 
 fn cap_as_usize(cap: u64) -> usize {
@@ -208,10 +207,14 @@ fn bounded_capacity(source_len: u64, cap: u64) -> usize {
 fn read_limited_to_string<R: Read>(reader: R, cap: u64, capacity: usize) -> Option<String> {
     let mut bytes = Vec::with_capacity(capacity);
     reader.take(cap).read_to_end(&mut bytes).ok()?;
-    Some(match String::from_utf8(bytes) {
+    Some(lossy_string(bytes))
+}
+
+fn lossy_string(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(invalid) => String::from_utf8_lossy(invalid.as_bytes()).into_owned(),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -223,13 +226,16 @@ fn decode_plain_head(bytes: &[u8], cap: u64) -> Option<String> {
     )
 }
 
-#[cfg(test)]
 fn decode_gzip_head(bytes: &[u8], cap: u64) -> Option<String> {
-    read_limited_to_string(
-        flate2::read::GzDecoder::new(bytes),
-        cap,
-        gzip_output_capacity(bytes).min(cap_as_usize(cap)),
-    )
+    if gzip_reported_size(bytes).is_some_and(|size| size as u64 <= cap)
+        && let Ok((out, _)) = gzip::decompress_prefix(bytes, cap_as_usize(cap))
+    {
+        return Some(lossy_string(out));
+    }
+    // A capped prefix does not require the gzip trailer to be intact.
+    gzip::read_prefix(bytes, cap_as_usize(cap))
+        .ok()
+        .map(lossy_string)
 }
 
 /// Reads an entire `ITGmania` local profile directory into an [`ItgSource`].
@@ -261,7 +267,7 @@ pub fn read_profile_dir(dir: &Path) -> Result<ItgSource, ItgReadError> {
 
 fn read_editable(path: &Path) -> ItgEditable {
     let mut ini = SimpleIni::new();
-    if ini.load(path).is_err() {
+    if ini.load_allowing_empty_keys(path).is_err() {
         return ItgEditable::default();
     }
     let get = |k: &str| ini.get("Editable", k).map(str::trim);
@@ -285,7 +291,7 @@ fn read_online_keys(dir: &Path) -> ItgOnlineKeys {
 
     if let Some(path) = find_case_insensitive(dir, "GrooveStats.ini") {
         let mut ini = SimpleIni::new();
-        if ini.load(&path).is_ok() {
+        if ini.load_allowing_empty_keys(&path).is_ok() {
             keys.groovestats_api_key = ini
                 .get("GrooveStats", "ApiKey")
                 .unwrap_or_default()
@@ -305,7 +311,7 @@ fn read_online_keys(dir: &Path) -> ItgOnlineKeys {
 
     if let Some(path) = find_case_insensitive(dir, "ArrowCloud.ini") {
         let mut ini = SimpleIni::new();
-        if ini.load(&path).is_ok() {
+        if ini.load_allowing_empty_keys(&path).is_ok() {
             keys.arrowcloud_api_key = ini
                 .get("ArrowCloud", "ApiKey")
                 .unwrap_or_default()
@@ -323,8 +329,8 @@ fn read_online_keys(dir: &Path) -> ItgOnlineKeys {
 fn read_simply_love(dir: &Path) -> HashMap<String, String> {
     let mut ini = SimpleIni::new();
     if let Some(path) = find_case_insensitive(dir, "Simply Love UserPrefs.ini")
-        && ini.load(&path).is_ok()
-        && let Some(section) = ini.take_section("Simply Love")
+        && ini.load_allowing_empty_keys(&path).is_ok()
+        && let Some(section) = ini.into_sections().remove("Simply Love")
     {
         return section.into_iter().collect();
     }
@@ -495,31 +501,15 @@ fn read_gz_to_string(path: &Path) -> Result<String, std::io::Error> {
 }
 
 fn decode_gz_to_string(bytes: &[u8]) -> Result<String, std::io::Error> {
-    let mut decoder = flate2::read::GzDecoder::new(bytes);
-    let mut out = Vec::with_capacity(gzip_output_capacity(bytes));
-    decoder.read_to_end(&mut out)?;
-    Ok(match String::from_utf8(out) {
-        Ok(text) => text,
-        Err(invalid) => String::from_utf8_lossy(invalid.as_bytes()).into_owned(),
-    })
+    if let Ok((out, _)) = gzip::decompress_prefix(bytes, usize::MAX) {
+        return Ok(lossy_string(out));
+    }
+    // The native streaming-compatible path retains legacy I/O diagnostics.
+    gzip::read_prefix(bytes, usize::MAX).map(lossy_string)
 }
 
-fn gzip_output_capacity(bytes: &[u8]) -> usize {
-    const MAX_PREALLOC_BYTES: usize = 512 * 1024 * 1024;
-    const MAX_COMPRESSION_RATIO: usize = 128;
-
-    if bytes.len() < 4 {
-        return 0;
-    }
-    let footer = &bytes[bytes.len() - 4..];
-    let reported = u32::from_le_bytes(
-        footer
-            .try_into()
-            .expect("four-byte gzip footer slice must convert to an array"),
-    ) as usize;
-    reported
-        .min(bytes.len().saturating_mul(MAX_COMPRESSION_RATIO))
-        .min(MAX_PREALLOC_BYTES)
+fn gzip_reported_size(bytes: &[u8]) -> Option<usize> {
+    Some(u32::from_le_bytes(*bytes.last_chunk::<4>()?) as usize)
 }
 
 /// Extracts `<SongScores>` from a parsed `Stats.xml` root (`<Stats>`).
@@ -1011,6 +1001,45 @@ mod tests {
     }
 
     #[test]
+    fn gzip_import_matches_reference_for_members_caps_and_corruption() {
+        use flate2::{Compression, GzBuilder};
+        use std::io::Write;
+
+        let mut writer = GzBuilder::new()
+            .filename("Stats.xml")
+            .comment("profile")
+            .write(Vec::new(), Compression::default());
+        writer.write_all(b"<Stats><Guid>deadsync\xff</Guid></Stats>").unwrap();
+        let member = writer.finish().unwrap();
+        let mut combined = member.clone();
+        combined.extend_from_slice(&member);
+        combined.extend_from_slice(b"trailing data");
+
+        let check = |bytes: &[u8]| {
+            let mut reference = Vec::new();
+            let expected = flate2::read::GzDecoder::new(bytes)
+                .read_to_end(&mut reference)
+                .map(|_| lossy_string(reference))
+                .map_err(|error| (error.kind(), error.to_string()));
+            let actual = decode_gz_to_string(bytes)
+                .map_err(|error| (error.kind(), error.to_string()));
+            assert_eq!(actual, expected, "{bytes:?}");
+            for cap in [0, 1, 17, 256] {
+                let expected = read_limited_to_string(flate2::read::GzDecoder::new(bytes), cap, 0);
+                assert_eq!(decode_gzip_head(bytes, cap), expected, "{cap}: {bytes:?}");
+            }
+        };
+        check(&combined);
+        check(&member);
+        for i in 0..member.len() {
+            check(&member[..i]);
+            let mut corrupted = member.clone();
+            corrupted[i] ^= 0x80;
+            check(&corrupted);
+        }
+    }
+
+    #[test]
     fn gzip_decode_preserves_valid_text_and_replaces_invalid_utf8() {
         use flate2::Compression;
         use flate2::write::GzEncoder;
@@ -1028,9 +1057,7 @@ mod tests {
                 decode_gz_to_string(&compressed).expect("decode"),
                 String::from_utf8_lossy(bytes)
             );
-            assert_eq!(gzip_output_capacity(&compressed), bytes.len());
         }
-        assert_eq!(gzip_output_capacity(&[1, 2, 3]), 0);
     }
 
     #[test]

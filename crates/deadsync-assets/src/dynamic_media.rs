@@ -1,12 +1,10 @@
 use crate::{media_cache, open_image_fallback, register_texture_dims};
-use deadlib_assets::AssetManager;
-use deadlib_assets::dynamic;
-use deadlib_render::Backend;
-use deadlib_render_core::{SamplerDesc, TextureHandle};
+use deadlib_assets::{AssetManager, dynamic};
+use deadlib_render_core::{SamplerDesc, TextureBackend, TextureHandle};
 use deadlib_video as video;
 use deadsync_chart::{SongBackgroundChange, SongBackgroundChangeTarget, SongData};
-use image::RgbaImage;
-use rustc_hash::FxHashSet;
+use deadlib_image::RgbaImage;
+use deadlib_hash::FxHashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -299,7 +297,7 @@ pub fn gameplay_media_key_set(
 ) -> FxHashSet<String> {
     let mut keys = FxHashSet::with_capacity_and_hasher(
         gameplay_media_path_capacity(song, gameplay_background_changes),
-        rustc_hash::FxBuildHasher,
+        deadlib_hash::FxBuildHasher,
     );
     for_each_gameplay_media_path(song, gameplay_background_changes, |path| {
         let key = path.to_string_lossy();
@@ -319,13 +317,14 @@ fn visit_bgchange_paths<'a>(change: &'a SongBackgroundChange, visit: &mut impl F
     }
 }
 
-pub fn create_cdtitle_texture(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn create_cdtitle_texture<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     path: &Path,
+    cache_options: dynamic::BannerCacheOptions,
 ) -> Result<String, DynamicImageTextureError> {
     let rgba =
-        media_cache::load_cdtitle_source_rgba(path).map_err(DynamicImageTextureError::Load)?;
+        media_cache::load_cdtitle_source_rgba(path, cache_options).map_err(DynamicImageTextureError::Load)?;
     let texture = backend
         .create_texture(&rgba, SamplerDesc::default())
         .map_err(|e| DynamicImageTextureError::Create(e.to_string()))?;
@@ -335,13 +334,14 @@ pub fn create_cdtitle_texture(
     Ok(key)
 }
 
-pub fn create_inserted_banner_texture(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn create_inserted_banner_texture<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     path: &Path,
+    cache_options: dynamic::BannerCacheOptions,
 ) -> Result<String, DynamicImageTextureError> {
     let rgba =
-        media_cache::load_banner_source_rgba(path).map_err(DynamicImageTextureError::Load)?;
+        media_cache::load_banner_source_rgba(path, cache_options).map_err(DynamicImageTextureError::Load)?;
     let texture = backend
         .create_texture(&rgba, SamplerDesc::default())
         .map_err(|e| DynamicImageTextureError::Create(e.to_string()))?;
@@ -351,13 +351,14 @@ pub fn create_inserted_banner_texture(
     Ok(key)
 }
 
-pub fn set_banner_texture_for_path(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn set_banner_texture_for_path<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     path: &Path,
+    cache_options: dynamic::BannerCacheOptions,
 ) -> Result<String, DynamicImageTextureError> {
     let rgba =
-        media_cache::load_banner_source_rgba(path).map_err(DynamicImageTextureError::Load)?;
+        media_cache::load_banner_source_rgba(path, cache_options).map_err(DynamicImageTextureError::Load)?;
     let texture = backend
         .create_texture(&rgba, SamplerDesc::default())
         .map_err(|e| DynamicImageTextureError::Create(e.to_string()))?;
@@ -371,9 +372,9 @@ pub fn start_background_video(path: &Path) -> Result<video::Player, String> {
     video::open_player(path, true)
 }
 
-pub fn set_video_background_texture(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn set_video_background_texture<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     path: &Path,
     video_started_at_sec: f32,
     video_rate: f32,
@@ -402,9 +403,9 @@ pub fn set_video_background_texture(
     Ok((key, state))
 }
 
-pub fn set_video_background_poster_texture(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn set_video_background_poster_texture<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     path: &Path,
     video_started_at_sec: f32,
     video_rate: f32,
@@ -428,15 +429,14 @@ pub fn set_video_background_poster_texture(
     Ok((key, state))
 }
 
-pub fn set_image_background_texture(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn set_image_background_texture<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     path: &Path,
     video_started_at_sec: f32,
     video_rate: f32,
 ) -> Result<(String, DynamicBackgroundState), BackgroundTextureError> {
     let rgba = open_image_fallback(path)
-        .map(|img| img.into_rgba8())
         .map_err(|e| BackgroundTextureError::OpenImage(e.to_string()))?;
     let texture = backend
         .create_texture(&rgba, SamplerDesc::default())
@@ -518,8 +518,13 @@ impl DynamicBackgroundState {
 }
 
 #[must_use]
-pub fn prepare_banner_video(key: String, path: PathBuf, looped: bool) -> BannerVideoPrepResult {
-    if !media_cache::banner_cache_options().enabled {
+pub fn prepare_banner_video(
+    key: String,
+    path: PathBuf,
+    looped: bool,
+    cache_options: dynamic::BannerCacheOptions,
+) -> BannerVideoPrepResult {
+    if !cache_options.enabled {
         return match video::open(&path, looped) {
             Ok(video) => BannerVideoPrepResult::Ready(Box::new(PreparedBannerVideo {
                 key,
@@ -532,7 +537,7 @@ pub fn prepare_banner_video(key: String, path: PathBuf, looped: bool) -> BannerV
         };
     }
 
-    let poster = match media_cache::load_banner_source_rgba(&path) {
+    let poster = match media_cache::load_banner_source_rgba(&path, cache_options) {
         Ok(rgba) => rgba,
         Err(msg) => {
             return BannerVideoPrepResult::Failed { path, looped, msg };
@@ -881,6 +886,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: Vec::new(),

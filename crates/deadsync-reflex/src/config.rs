@@ -1,9 +1,11 @@
 use crate::protocol::{ADC_MAX, SENSORS};
-use serde::{Deserialize, Serialize};
+use deadlib_serialize::{
+    json::{self, Decode, DecodeResult, Encode, Reader, Writer},
+    json_decode_default, json_field,
+};
 use std::{collections::BTreeMap, path::Path};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LightMode {
     Off,
     #[default]
@@ -31,8 +33,30 @@ impl LightMode {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+impl Encode for LightMode {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.string(match self {
+            Self::Off => "off",
+            Self::Input => "input",
+            Self::Chart => "chart",
+            Self::Judgment => "judgment",
+        });
+    }
+}
+
+impl<'a> Decode<'a> for LightMode {
+    fn decode<const UTF8: bool>(reader: &mut Reader<'a, UTF8>) -> DecodeResult<Self> {
+        reader.unit_enum(&["off", "input", "chart", "judgment"], |name| match name {
+            "off" => Some(Self::Off),
+            "input" => Some(Self::Input),
+            "chart" => Some(Self::Chart),
+            "judgment" => Some(Self::Judgment),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     /// Zero-based player slot, independent of USB enumeration order.
     pub player: usize,
@@ -58,6 +82,27 @@ impl Default for DeviceConfig {
         }
     }
 }
+
+json_decode_default!(DeviceConfig, "DeviceConfig", {
+    player => "player", enabled => "enabled", baseline => "baseline",
+    press => "press", release => "release", sensors_enabled => "sensors_enabled",
+    brightness => "brightness", lights => "lights",
+});
+
+impl Encode for DeviceConfig {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.object(|object| {
+            object.field_name(json_field!("player"), &self.player);
+            object.field_name(json_field!("enabled"), &self.enabled);
+            object.field_name(json_field!("baseline"), &self.baseline);
+            object.field_name(json_field!("press"), &self.press);
+            object.field_name(json_field!("release"), &self.release);
+            object.field_name(json_field!("sensors_enabled"), &self.sensors_enabled);
+            object.field_name(json_field!("brightness"), &self.brightness);
+            object.field_name(json_field!("lights"), &self.lights);
+        });
+    }
+}
 impl DeviceConfig {
     pub fn validate(&self) -> Result<(), String> {
         if self.player > 1 || self.brightness > 100 {
@@ -81,8 +126,7 @@ impl DeviceConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
     pub mapping_initialized: [bool; 2],
@@ -99,6 +143,25 @@ impl Default for Config {
         }
     }
 }
+
+json_decode_default!(Config, "Config", {
+    enabled => "enabled", mapping_initialized => "mapping_initialized",
+    ambiguous_serials => "ambiguous_serials", devices => "devices",
+});
+
+impl Encode for Config {
+    fn encode<const PRETTY: bool>(&self, writer: &mut Writer<'_, PRETTY>) {
+        writer.object(|object| {
+            object.field_name(json_field!("enabled"), &self.enabled);
+            object.field_name(
+                json_field!("mapping_initialized"),
+                &self.mapping_initialized,
+            );
+            object.field_name(json_field!("ambiguous_serials"), &self.ambiguous_serials);
+            object.field_name(json_field!("devices"), &self.devices);
+        });
+    }
+}
 impl Config {
     pub fn load(path: &Path) -> Result<Self, String> {
         let bytes = match std::fs::read(path) {
@@ -106,7 +169,7 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.to_string()),
         };
-        let config: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let config: Self = json::decode_slice(&bytes).map_err(|e| e.to_string())?;
         for (serial, device) in &config.devices {
             if serial.trim().is_empty() {
                 return Err("empty RE:Flex serial".into());
@@ -119,7 +182,7 @@ impl Config {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let bytes = json::to_vec_pretty(self);
         deadlib_platform::atomic_write::write_atomic(path, &bytes).map_err(|e| e.to_string())
     }
 }
@@ -127,6 +190,38 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_config_wire_format_round_trips() {
+        let mut config = Config::default();
+        assert_eq!(
+            json::to_string(&config),
+            r#"{"enabled":true,"mapping_initialized":[false,false],"ambiguous_serials":[],"devices":{}}"#
+        );
+        assert_eq!(json::decode_str::<Config>("{}").unwrap(), config);
+        assert_eq!(json::decode_str::<Config>("[]").unwrap(), config);
+        config.ambiguous_serials = vec!["CHIP\"123".into(), "café\n".into()];
+        for (i, mode) in [
+            LightMode::Off,
+            LightMode::Input,
+            LightMode::Chart,
+            LightMode::Judgment,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            config.devices.insert(
+                format!("chip{i} 🎵"),
+                DeviceConfig {
+                    baseline: Some([1000; SENSORS]),
+                    lights: mode,
+                    ..DeviceConfig::default()
+                },
+            );
+        }
+        let output = json::to_vec_pretty(&config);
+        assert_eq!(json::decode_slice::<Config>(&output).unwrap(), config);
+    }
     #[test]
     fn settings_round_trip_and_invalid_settings_are_preserved() {
         let dir = tempfile::tempdir().unwrap();

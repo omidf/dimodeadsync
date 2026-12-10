@@ -15,6 +15,8 @@ pub struct MineJudgmentRenderInfo {
 pub struct HoldJudgmentRenderInfo {
     pub result: HoldResult,
     pub started_at_screen_s: f32,
+    /// Second phase of the alternating visual sequence for this lane.
+    pub alternate: bool,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -57,6 +59,7 @@ pub const fn hold_judgment_render_info(
     HoldJudgmentRenderInfo {
         result,
         started_at_screen_s,
+        alternate: false,
     }
 }
 
@@ -88,6 +91,8 @@ pub struct PlayerRuntime {
     pub combo: u32,
     /// Largest combo recorded by Player::UpdateComboList, not the scorekeeper.
     pub recorded_max_combo: u32,
+    pub combo_runs: Vec<deadsync_rules::combo::ComboRun>,
+    combo_run_open: bool,
     pub miss_combo: u32,
     pub full_combo_grade: Option<JudgeGrade>,
     pub current_combo_grade: Option<JudgeGrade>,
@@ -115,6 +120,7 @@ pub struct PlayerRuntime {
     /// ScoreKeeperNormal advances this once per scored row/hold after failure,
     /// independently of combo-weighted judgments and frozen earned points.
     pub current_possible_points: i32,
+    pub stage_score: StageScore,
 
     pub combo_milestones: Vec<ActiveComboMilestone>,
     pub hands_achieved: u32,
@@ -139,6 +145,9 @@ pub struct PlayerRuntime {
     pub course_submit_life: Option<deadsync_rules::life::LifeMeter>,
 
     pub life_history: Vec<(f32, f32)>,
+    pub stage_life_record: StageLifeRecord,
+    pub life_judgment_times: deadsync_rules::life::LifeJudgmentTimes,
+    pub alive_seconds: f32,
     pub life_record_source: LifeRecordSource,
 
     pub error_bar_mono_ticks: [Option<ErrorBarTick>; 15],
@@ -259,6 +268,8 @@ pub fn init_player_runtime_with_caps(caps: PlayerBufferCaps) -> PlayerRuntime {
     PlayerRuntime {
         combo: 0,
         recorded_max_combo: 0,
+        combo_runs: Vec::new(),
+        combo_run_open: false,
         miss_combo: 0,
         full_combo_grade: None,
         current_combo_grade: None,
@@ -280,6 +291,7 @@ pub fn init_player_runtime_with_caps(caps: PlayerBufferCaps) -> PlayerRuntime {
         ghost: GameplayGhostState::default(),
         earned_grade_points: 0,
         current_possible_points: 0,
+        stage_score: StageScore::default(),
         combo_milestones: Vec::with_capacity(caps.combo_milestones),
         hands_achieved: 0,
         holds_held: 0,
@@ -302,6 +314,9 @@ pub fn init_player_runtime_with_caps(caps: PlayerBufferCaps) -> PlayerRuntime {
         failed_ex_score_inputs: None,
         course_submit_life: None,
         life_history: Vec::with_capacity(caps.life_history),
+        stage_life_record: StageLifeRecord::with_capacity(caps.life_history),
+        life_judgment_times: Default::default(),
+        alive_seconds: 0.0,
         life_record_source: LifeRecordSource::Meter,
         error_bar_mono_ticks: [None; 15],
         error_bar_mono_next: 0,
@@ -338,6 +353,7 @@ pub fn init_player_runtime_for_practice_with_caps(
     player
         .life_history
         .push((judge_start_music_time, player.life));
+    player.stage_life_record.record(player.life);
     player
 }
 
@@ -416,27 +432,37 @@ pub fn init_player_runtime_for_song_with_course_life(
         course_carry,
     );
     player.life_history.push((init_music_time, player.life));
+    player.stage_life_record.record(player.life);
     player
 }
 
 pub fn reset_player_runtime_for_practice(player: &mut PlayerRuntime, judge_start_music_time: f32) {
+    let mut combo_runs = std::mem::take(&mut player.combo_runs);
+    combo_runs.clear();
     let mut combo_milestones = std::mem::take(&mut player.combo_milestones);
     let mut life_history = std::mem::take(&mut player.life_history);
+    let mut stage_life_record = std::mem::take(&mut player.stage_life_record);
     let mut error_bar_avg_samples = std::mem::take(&mut player.error_bar_avg_samples);
     let mut error_bar_long_avg_samples = std::mem::take(&mut player.error_bar_long_avg_samples);
     combo_milestones.clear();
     life_history.clear();
+    stage_life_record.clear();
     error_bar_avg_samples.clear();
     error_bar_long_avg_samples.clear();
 
     let mut reset = init_player_runtime_with_caps(PlayerBufferCaps::EMPTY);
     reset.life_record_source = player.life_record_source;
+    reset.stage_score = player.stage_score;
+    reset.stage_score.reset();
     reset.combo_milestones = combo_milestones;
+    reset.combo_runs = combo_runs;
     reset.life_history = life_history;
+    reset.stage_life_record = stage_life_record;
     reset.error_bar_avg_samples = error_bar_avg_samples;
     reset.error_bar_long_avg_samples = error_bar_long_avg_samples;
     if reset.life_record_source == LifeRecordSource::Meter {
         reset.life_history.push((judge_start_music_time, reset.life));
+        reset.stage_life_record.record(reset.life);
     }
     *player = reset;
 }
@@ -515,11 +541,33 @@ pub const fn player_combo_state(player: &PlayerRuntime) -> ComboState {
 
 #[inline(always)]
 pub const fn write_player_combo_state(player: &mut PlayerRuntime, state: ComboState) {
+    player.combo_run_open &= state.combo != 0;
     player.combo = state.combo;
     player.miss_combo = state.miss_combo;
     player.full_combo_grade = state.full_combo_grade;
     player.current_combo_grade = state.current_combo_grade;
     player.first_fc_attempt_broken = state.first_fc_attempt_broken;
+}
+
+impl PlayerRuntime {
+    pub(crate) fn record_combo(&mut self, previous: u32, second: f32) {
+        self.recorded_max_combo = self.recorded_max_combo.max(self.combo);
+        if self.combo == 0 || !second.is_finite() {
+            return;
+        }
+        if self.combo_run_open && let Some(run) = self.combo_runs.last_mut() {
+            run.end_second = run.end_second.max(second);
+            run.count = self.combo.saturating_sub(run.carried);
+        } else if self.combo > previous {
+            self.combo_runs.push(deadsync_rules::combo::ComboRun {
+                start_second: second,
+                end_second: second,
+                count: self.combo - previous,
+                carried: previous,
+            });
+            self.combo_run_open = true;
+        }
+    }
 }
 
 #[inline(always)]
@@ -785,6 +833,18 @@ pub struct TimeBasedTapMissPlayersUpdate {
 }
 
 #[inline(always)]
+fn next_time_based_tap_miss_row(
+    notes: &[Note],
+    note_time_count: usize,
+    cursor: usize,
+    note_range: (usize, usize),
+) -> Option<usize> {
+    let end = note_range.1.min(notes.len()).min(note_time_count);
+    let cursor = cursor.max(note_range.0.min(end));
+    (cursor < end).then(|| notes[cursor].row_index)
+}
+
+#[inline(always)]
 #[must_use]
 pub fn time_based_tap_miss_work_ready_for_players(
     notes: &[Note],
@@ -797,13 +857,13 @@ pub fn time_based_tap_miss_work_ready_for_players(
     let active_players = num_players.min(MAX_PLAYERS);
     (0..active_players).any(|player| {
         let note_range = player_note_range_for_ranges(note_ranges, active_players, player);
-        let end = note_range.1.min(notes.len()).min(note_time_cache_ns.len());
         let cursor = next_cursors
             .get(player)
             .copied()
-            .unwrap_or(note_range.0)
-            .max(note_range.0.min(end));
-        cursor < end && notes[cursor].row_index < cutoff_rows.get(player).copied().unwrap_or(0)
+            .unwrap_or(note_range.0);
+        let cutoff_row = cutoff_rows.get(player).copied().unwrap_or(0);
+        next_time_based_tap_miss_row(notes, note_time_cache_ns.len(), cursor, note_range)
+            .is_some_and(|row| row < cutoff_row)
     })
 }
 
@@ -1019,8 +1079,10 @@ pub const fn apply_final_note_result(
 pub struct FinalNoteResultUpdate {
     pub effects: FinalNoteResultEffects,
     pub marked_row_entry: bool,
+    pub ready_row_entry: Option<usize>,
 }
 
+#[inline]
 pub fn apply_final_note_result_to_rows(
     notes: &mut [Note],
     row_entries: &mut [RowEntry],
@@ -1034,16 +1096,20 @@ pub fn apply_final_note_result_to_rows(
     };
     let note_type = note.note_type;
     let effects = apply_final_note_result(note, judgment, column_count);
-    let marked_row_entry = effects.mark_row_finalized
-        && mark_row_entry_note_finalized(
+    let row_update = if effects.mark_row_finalized {
+        record_row_entry_note_finalized(
             row_entries,
             note_row_entry_indices,
             note_index,
             note_type,
-        );
+        )
+    } else {
+        None
+    };
     FinalNoteResultUpdate {
         effects,
-        marked_row_entry,
+        marked_row_entry: row_update.is_some(),
+        ready_row_entry: row_update.and_then(|(index, completed)| completed.then_some(index)),
     }
 }
 

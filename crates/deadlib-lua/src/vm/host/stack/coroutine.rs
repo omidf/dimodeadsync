@@ -199,6 +199,7 @@ impl NativeStack<'_, '_> {
             return Err(error.with_value(value));
         }
         if self.call.hook.is_some() {
+            self.call.vm.hooks.mark_used();
             self.call.vm.hooks.yielding = true;
             let thread = self.thread_id();
             self.call.vm.threads[slot_index(thread.0)].resume_status =
@@ -212,7 +213,11 @@ impl NativeStack<'_, '_> {
         }
         let source = self.base + self.top() - count;
         self.call.vm.frames[self.frame].pc = threads::HOST_YIELDED;
-        self.call.vm.transition = Some(threads::Transition::Yield { source, count });
+        self.call.vm.transition = Some(threads::Transition::Yield {
+            source,
+            count,
+            native_level: None,
+        });
         self.call.output = source;
         self.call.results = count;
         self.finished = true;

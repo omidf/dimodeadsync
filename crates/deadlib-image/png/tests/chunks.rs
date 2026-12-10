@@ -2,7 +2,8 @@
 //! No native encoder, compression or checksum code constructs these inputs.
 use deadlib_image_png::{
     AncillaryChunk, ChunkPosition, ColorType, DecodeEvent, DecodeOptions, DecodeStatus, Error,
-    ImageKind, Metadata, Png, Samples, StreamDecoder, decode, decode_reader, encode, encode_writer,
+    ImageKind, Metadata, MetadataPolicy, Png, Samples, StreamDecoder, decode, decode_reader,
+    decode_with_options, encode, encode_writer,
 };
 use std::io::{self, Cursor, Read};
 
@@ -24,10 +25,14 @@ impl Read for Fragmented<'_> {
 }
 
 fn parsers(bytes: &[u8]) -> [Result<Png, Error>; 3] {
+    parsers_with_options(bytes, DecodeOptions::default())
+}
+
+fn parsers_with_options(bytes: &[u8], options: DecodeOptions) -> [Result<Png, Error>; 3] {
     [
-        decode(bytes),
-        decode_reader(Fragmented(bytes, 1), &DecodeOptions::default()),
-        decode_reader(Fragmented(bytes, 7), &DecodeOptions::default()),
+        decode_with_options(bytes, &options),
+        decode_reader(Fragmented(bytes, 1), &options),
+        decode_reader(Fragmented(bytes, 7), &options),
     ]
 }
 
@@ -120,12 +125,18 @@ fn chunk_lengths_crc_alignment_and_encoder_name_validation() {
         // CRC covers the literal name and payload, including unknown chunks.
         for index in [4, extra.len() - 1] {
             extra[index] ^= 1;
-            for result in parsers(&file(&[
-                header(2, 8),
-                extra.clone(),
-                chunk(*b"IDAT", &stored(&[0, 17, 34, 51])),
-                chunk(*b"IEND", &[]),
-            ])) {
+            for result in parsers_with_options(
+                &file(&[
+                    header(2, 8),
+                    extra.clone(),
+                    chunk(*b"IDAT", &stored(&[0, 17, 34, 51])),
+                    chunk(*b"IEND", &[]),
+                ]),
+                DecodeOptions {
+                    metadata_policy: MetadataPolicy::Strict,
+                    ..Default::default()
+                },
+            ) {
                 assert_eq!(result, Err(Error::Checksum));
             }
             extra[index] ^= 1;
@@ -159,6 +170,205 @@ fn chunk_lengths_crc_alignment_and_encoder_name_validation() {
             );
             assert!(output.is_empty());
         }
+    }
+}
+
+#[test]
+fn consecutive_idat_checks_preserve_error_order_and_input_progress() {
+    let zlib = stored(&[0, 17, 34, 51]);
+    let ihdr = header(2, 8);
+    let first = chunk(*b"IDAT", &zlib[..2]);
+    let next = 8 + ihdr.len() + first.len();
+    let valid = file(&[
+        ihdr,
+        first,
+        chunk(*b"IDAT", &zlib[2..]),
+        chunk(*b"IEND", &[]),
+    ]);
+    assert_rgb(&decode_reader(valid.as_slice(), &Default::default()).unwrap());
+
+    let mut invalid_length = valid.clone();
+    invalid_length[next..next + 4].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+    let mut invalid_crc = invalid_length.clone();
+    invalid_crc[next - 1] ^= 1;
+    let mut count_limited = DecodeOptions::default();
+    count_limited.limits.max_chunks = 2; // IHDR and the first IDAT.
+    let mut input_limited = DecodeOptions::default();
+    input_limited.limits.max_input_bytes = next + 7;
+    for (wire, options, error, total_in) in [
+        (
+            &invalid_crc,
+            DecodeOptions::default(),
+            Error::Checksum,
+            next,
+        ),
+        (
+            &invalid_length,
+            DecodeOptions::default(),
+            Error::Invalid("chunk length exceeds 31 bits"),
+            next + 8,
+        ),
+        (&valid, count_limited, Error::LimitExceeded, next + 8),
+        (&valid, input_limited, Error::LimitExceeded, next + 7),
+    ] {
+        for fragment in [1, 7, wire.len()] {
+            assert_eq!(
+                decode_reader(Fragmented(wire, fragment), &options),
+                Err(error.clone()),
+            );
+        }
+        let mut decoder = StreamDecoder::new(options);
+        let header = decoder.process(wire).unwrap();
+        assert!(matches!(decoder.event(), Some(DecodeEvent::Header(_))));
+        assert_eq!(decoder.process(&wire[header.consumed..]), Err(error),);
+        assert_eq!(decoder.total_in(), total_in);
+    }
+}
+
+#[test]
+fn stored_idat_batches_keep_row_errors_and_chunk_limits_in_order() {
+    let width = 37u32;
+    let height = 17u32;
+    for depth in [8, 16] {
+        let stride = 1 + width as usize * 4 * usize::from(depth / 8);
+        let mut raw = vec![0; stride * height as usize];
+        for (y, row) in raw.chunks_exact_mut(stride).enumerate() {
+            row[0] = (y % 5) as u8;
+            for (x, value) in row[1..].iter_mut().enumerate() {
+                *value = (x * 71 + y * 13) as u8;
+            }
+        }
+        let parts = |raw: &[u8]| {
+            let mut ihdr = Vec::from(width.to_be_bytes());
+            ihdr.extend(height.to_be_bytes());
+            ihdr.extend([depth, 6, 0, 0, 0]);
+            let mut chunks = vec![chunk(*b"IHDR", &ihdr)];
+            for (i, payload) in stored(raw).chunks(29).enumerate() {
+                if i % 11 == 0 {
+                    chunks.push(chunk(*b"IDAT", &[]));
+                }
+                chunks.push(chunk(*b"IDAT", payload));
+            }
+            chunks.push(chunk(*b"IEND", &[]));
+            chunks
+        };
+        let chunks = parts(&raw);
+        let wire = file(&chunks);
+        let expected = decode(&wire).unwrap();
+        let mut options = DecodeOptions::default();
+        options.limits.max_chunks = chunks.len();
+        options.limits.max_input_bytes = wire.len();
+        for fragment in [7, 115, 701, wire.len()] {
+            assert_eq!(
+                decode_reader(Fragmented(&wire, fragment), &options),
+                Ok(expected.clone())
+            );
+        }
+
+        let faulty_chunk = chunks.len() / 2;
+        let mut limited = options;
+        limited.limits.max_chunks = faulty_chunk;
+        assert_eq!(
+            decode_reader(wire.as_slice(), &limited),
+            Err(Error::LimitExceeded)
+        );
+        limited = options;
+        limited.limits.max_input_bytes =
+            8 + chunks[..faulty_chunk].iter().map(Vec::len).sum::<usize>() + 9;
+        assert_eq!(
+            decode_reader(wire.as_slice(), &limited),
+            Err(Error::LimitExceeded)
+        );
+
+        let mut corrupt = chunks;
+        *corrupt[faulty_chunk].last_mut().unwrap() ^= 1;
+        assert_eq!(
+            decode_reader(file(&corrupt).as_slice(), &options),
+            Err(Error::Checksum)
+        );
+        raw[stride] = 5;
+        corrupt = parts(&raw);
+        *corrupt[faulty_chunk].last_mut().unwrap() ^= 1;
+        let wire = file(&corrupt);
+        for fragment in [7, 115, wire.len()] {
+            assert_eq!(
+                decode_reader(Fragmented(&wire, fragment), &options),
+                Err(Error::Invalid("scanline filter")),
+            );
+        }
+    }
+}
+
+#[test]
+fn reader_collects_coded_rows_and_preserves_filter_errors() {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    const WIDTH: u32 = 256;
+    const HEIGHT: u32 = 96;
+    for depth in [8, 16] {
+        let stride = WIDTH as usize * 3 * usize::from(depth / 8) + 1;
+        let mut raw = vec![0; stride * HEIGHT as usize];
+        let mut random = 1u32;
+        for (y, row) in raw.chunks_exact_mut(stride).enumerate() {
+            let filter = (y % 5) as u8;
+            row[0] = filter;
+            for (x, value) in row[1..].iter_mut().enumerate() {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                *value = if x % 4 == 0 {
+                    random as u8
+                } else {
+                    x as u8 ^ filter
+                };
+            }
+        }
+        let data = |raw: &[u8], bad_adler: bool| {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(raw).unwrap();
+            let mut zlib = encoder.finish().unwrap();
+            assert!(zlib.len() > 8192 && matches!((zlib[2] >> 1) & 3, 1 | 2));
+            if bad_adler {
+                *zlib.last_mut().unwrap() ^= 1;
+            }
+            let mut ihdr = [0; 13];
+            ihdr[..4].copy_from_slice(&WIDTH.to_be_bytes());
+            ihdr[4..8].copy_from_slice(&HEIGHT.to_be_bytes());
+            ihdr[8] = depth;
+            ihdr[9] = 2;
+            let mut chunks = vec![chunk(*b"IHDR", &ihdr)];
+            chunks.extend(zlib.chunks(5093).map(|part| chunk(*b"IDAT", part)));
+            chunks.push(chunk(*b"IEND", &[]));
+            file(&chunks)
+        };
+
+        let good = data(&raw, false);
+        let expected = decode(&good).unwrap();
+        let mut options = DecodeOptions::default();
+        options.limits.max_output_bytes = raw.len();
+        let bad_adler = data(&raw, true);
+        raw[HEIGHT as usize / 2 * stride] = 5;
+        let bad_filter_and_adler = data(&raw, true);
+        for fragment in [73, 3121, 8192] {
+            assert_eq!(
+                decode_reader(Fragmented(&good, fragment), &options),
+                Ok(expected.clone())
+            );
+            assert_eq!(
+                decode_reader(Fragmented(&bad_adler, fragment), &options),
+                Err(Error::Checksum)
+            );
+            assert_eq!(
+                decode_reader(Fragmented(&bad_filter_and_adler, fragment), &options),
+                Err(Error::Invalid("scanline filter"))
+            );
+        }
+        options.limits.max_output_bytes -= 1;
+        assert_eq!(
+            decode_reader(good.as_slice(), &options),
+            Err(Error::LimitExceeded)
+        );
     }
 }
 

@@ -26,9 +26,9 @@ use connection::{
     Command, Env, Handle, LocalLibrary, QueueAction, Target, TargetError, Timing, Uploader,
 };
 use deadsync_config::requestline::RequestlineSide;
-use deadsync_net as network;
+use crate::network;
 use deadsync_profile::{PlayerSide, compat as profile};
-use log::warn;
+use deadlib_log::warn;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

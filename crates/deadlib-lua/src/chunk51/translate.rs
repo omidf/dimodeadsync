@@ -1,13 +1,17 @@
 //! Translate verified native words once, then use the shared register VM.
 use super::{Chunk, Prototype as Native, invalid};
 use crate::bytecode::{
-    ClosureBinding, Constant, DebugCall, DebugInfo, DebugLocal, Instruction, NameKind, NativeDebug,
-    OPEN, OPEN_ARGS, Op, Program, Prototype, Upvalue,
+    ClosureBinding, Constant, DebugCall, DebugInfo, DebugLocal, DebugName, DebugNames, Instruction,
+    InstructionMetadata, NameKind, NativeDebug, OPEN, OPEN_ARGS, Op, Program, Prototype,
+    PrototypeBody, RegisterMaps, Upvalue,
 };
 use crate::memory::fallible::Map as HashMap;
 use crate::{
     Error, ErrorKind,
-    memory::fallible::{self, SliceExt, VecExt},
+    memory::{
+        PackedConstants, PackedDebug,
+        fallible::{self, SliceExt, VecExt},
+    },
 };
 
 fn fields(word: u32) -> (usize, u8, u16, u16) {
@@ -58,12 +62,12 @@ pub(super) fn program(mut chunk: Chunk) -> Result<Program, Error> {
             pool[id as usize - 1] = source;
         }
     }
-    let program = Program::try_from_data(crate::bytecode::ProgramData {
-        prototypes: prototypes.try_into_boxed_slice()?,
-        entry: 0,
+    let program = Program::try_from_parts(
+        prototypes.try_into_boxed_slice()?,
+        0,
         name,
-        sources: pool.try_into_boxed_slice()?,
-    })?;
+        pool.try_into_boxed_slice()?,
+    )?;
     program
         .verify()
         .map_err(|_| Error::new_static(ErrorKind::Syntax, 0, "bad code"))?;
@@ -72,8 +76,7 @@ pub(super) fn program(mut chunk: Chunk) -> Result<Program, Error> {
 
 struct Builder {
     code: Vec<Instruction>,
-    lines: Vec<u32>,
-    hooks: Vec<u32>,
+    metadata: Vec<InstructionMetadata>,
     patches: Vec<(usize, usize)>,
     constants: Vec<Constant>,
     line: u32,
@@ -82,8 +85,10 @@ impl Builder {
     fn emit(&mut self, op: Op, a: u8, b: u16, c: u32) -> Result<usize, Error> {
         let pc = self.code.len();
         self.code.try_push(Instruction { op, a, b, c })?;
-        self.lines.try_push(self.line)?;
-        self.hooks.try_push(0)?;
+        self.metadata.try_push(InstructionMetadata {
+            line: self.line,
+            ..Default::default()
+        })?;
         Ok(pc)
     }
     fn jump(&mut self, op: Op, a: u8, target: usize) -> Result<(), Error> {
@@ -130,8 +135,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
     }
     let mut out = Builder {
         code: fallible::with_capacity(n)?,
-        lines: fallible::with_capacity(n)?,
-        hooks: fallible::with_capacity(n)?,
+        metadata: fallible::with_capacity(n)?,
         patches: Vec::new(),
         constants: std::mem::take(&mut p.constants),
         line: 0,
@@ -140,6 +144,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
     let mut bindings = Vec::new();
     let mut calls = Vec::new();
     let mut temporaries = Vec::new();
+    let mut debug_names = DebugNames::default();
     let mut payload = false;
     for (pc, mapped) in map[..n].iter_mut().enumerate() {
         let first = out.code.len();
@@ -281,7 +286,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
                     pc,
                     call,
                     a,
-                    (&mut calls, &mut temporaries),
+                    (&mut calls, &mut temporaries, &mut debug_names),
                 )?;
             }
             30 => {
@@ -311,7 +316,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
                     pc,
                     call,
                     a + 3,
-                    (&mut calls, &mut temporaries),
+                    (&mut calls, &mut temporaries, &mut debug_names),
                 )?;
                 let k = out.constant(Constant::Nil)?;
                 out.emit(Op::Load, scratch + 1, 0, k)?;
@@ -373,7 +378,7 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
         }
         // Native dispatch counts once, even when an instruction consumes a
         // following jump, binding words or an extended SETLIST count.
-        out.hooks[first] = if out.line == 0 { u32::MAX } else { out.line };
+        out.metadata[first].hook_line = if out.line == 0 { u32::MAX } else { out.line };
     }
     map[n] = out.code.len() as u32;
     for (pc, native) in out.patches {
@@ -383,16 +388,21 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
     for (local, register) in p.locals.into_iter().zip(local_registers) {
         let start = map[local.start as usize];
         locals.try_push(DebugLocal {
-            name: local.name.unwrap_or_default(),
+            name: DebugName::store(&mut debug_names, local.name.as_deref().unwrap_or_default())?,
             start,
             end: map[local.end as usize],
             register,
         })?;
     }
     let mut names = fallible::with_capacity(usize::from(p.nups))?;
-    names.try_extend(p.names.into_iter().map(Option::unwrap_or_default))?;
+    for name in p.names {
+        names.try_push(DebugName::store(
+            &mut debug_names,
+            name.as_deref().unwrap_or_default(),
+        )?)?;
+    }
     while names.len() < usize::from(p.nups) {
-        names.try_push(b"?".try_boxed()?)?;
+        names.try_push(DebugName::store(&mut debug_names, b"?")?)?;
     }
     let mut active_lines = p.lines.try_to_vec()?;
     active_lines.retain(|&l| l != 0);
@@ -411,7 +421,6 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
             }
         }
     }
-    let mut gc_live = fallible::repeat(0u32, out.code.len())?;
     let mut masks = masks.try_to_vec()?;
     let mut call_masks = [None; 256];
     for range in map.windows(2) {
@@ -440,47 +449,54 @@ fn translate(mut p: Native, counts: &[u8], source: u32) -> Result<Prototype, Err
             } else {
                 u16::from(live)
             };
-            gc_live[pc] = u32::from(before) | (u32::from(after) << 16);
+            out.metadata[pc].gc_live = u32::from(before) | (u32::from(after) << 16);
         }
     }
-    Ok(Prototype {
-        gc_live: gc_live.try_into_boxed_slice()?,
-        gc_maps: masks.try_into_boxed_slice()?,
-        code: out.code.try_into_boxed_slice()?,
-        lines: out.lines.try_into_boxed_slice()?,
-        constants: out.constants.try_into_boxed_slice()?,
-        registers,
-        params: u16::from(p.params),
-        vararg: p.vararg & 2 != 0,
-        compat_arg: p.vararg & 4 != 0,
-        upvalues: fallible::repeat(Upvalue::Outer(0), usize::from(p.nups))?
-            .try_into_boxed_slice()?,
-        bindings: bindings.try_into_boxed_slice()?,
-        debug: DebugInfo {
-            stack: 0,
-            native: Some(fallible::boxed(NativeDebug {
-                source,
-                stack: u16::from(p.stack),
-                has_lines: !p.lines.is_empty(),
-                wire: super::Wire {
-                    code: p.code.try_into_boxed_slice()?,
-                    lines: p.lines.try_into_boxed_slice()?,
-                    locals: local_bounds,
-                    children: p.children.try_into_boxed_slice()?,
-                    constants: constant_count,
-                    names: name_count,
-                    vararg: p.vararg,
-                },
-            })?),
-            defined: p.defined,
-            upvalues: names.try_into_boxed_slice()?,
-            locals: locals.try_into_boxed_slice()?,
-            calls: calls.try_into_boxed_slice()?,
-            active_lines: active_lines.try_into_boxed_slice()?,
-            hook_lines: out.hooks.try_into_boxed_slice()?,
-            temporaries: temporaries.try_into_boxed_slice()?,
+    let mut storage = PackedDebug::default();
+    storage.try_replace(
+        &mut names,
+        &mut locals,
+        &mut calls,
+        &active_lines,
+        &debug_names,
+        &temporaries,
+    )?;
+    let mut instructions = crate::memory::PackedCode::default();
+    instructions.try_copy_from(&out.code, &out.metadata)?;
+    Ok(Prototype::new(
+        PrototypeBody {
+            gc_maps: RegisterMaps::Owned(masks.try_into_boxed_slice()?),
+            instructions,
+            constant_pool: PackedConstants::from_values(out.constants.try_into_boxed_slice()?),
+            registers,
+            params: u16::from(p.params),
+            vararg: p.vararg & 2 != 0,
+            compat_arg: p.vararg & 4 != 0,
+            upvalues: fallible::repeat(Upvalue::Outer(0), usize::from(p.nups))?
+                .try_into_boxed_slice()?,
+            bindings: bindings.try_into_boxed_slice()?,
+            debug: DebugInfo {
+                stack: 0,
+                native: Some(fallible::boxed(NativeDebug {
+                    source,
+                    stack: u16::from(p.stack),
+                    has_lines: !p.lines.is_empty(),
+                    wire: super::Wire {
+                        code: p.code.try_into_boxed_slice()?,
+                        lines: p.lines.try_into_boxed_slice()?,
+                        locals: local_bounds,
+                        children: p.children.try_into_boxed_slice()?,
+                        constants: constant_count,
+                        names: name_count,
+                        vararg: p.vararg,
+                    },
+                })?),
+                storage,
+            },
+            ..PrototypeBody::default()
         },
-    })
+        p.defined,
+    ))
 }
 
 fn scratch_usage(i: Instruction, scratch: u8) -> (u8, u8) {
@@ -535,9 +551,9 @@ fn call_info(
     pc: usize,
     call: usize,
     register: u8,
-    output: (&mut Vec<DebugCall>, &mut Vec<u8>),
+    output: (&mut Vec<DebugCall>, &mut Vec<u8>, &mut DebugNames),
 ) -> Result<(), Error> {
-    let (calls, temporaries) = output;
+    let (calls, temporaries, names) = output;
     let (name, kind) = if fields(p.code[pc]).0 == 33 {
         (b"(for generator)".as_slice(), NameKind::Local)
     } else {
@@ -549,12 +565,15 @@ fn call_info(
         .take_while(|slot| local_at(p, slot, pc).is_some())
         .count();
     temporaries.try_extend((named as u8..register).filter(|&r| r < p.stack))?;
-    calls.try_push(DebugCall {
-        pc: call as u32,
-        name: name.try_boxed()?,
-        kind,
-        temporaries: start..temporaries.len() as u32,
-    })?;
+    calls.try_push(
+        DebugCall::new(
+            call as u32,
+            DebugName::store(names, name)?,
+            kind,
+            start..temporaries.len() as u32,
+        )
+        .ok_or_else(Error::memory)?,
+    )?;
     Ok(())
 }
 

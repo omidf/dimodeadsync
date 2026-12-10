@@ -1,11 +1,13 @@
+use crate::song_loading;
+use deadsync_assets::progress::{ContentReloadEvent, ContentReloadPhase};
+use deadsync_assets::progress::{LibraryLoadProgress, LibraryLoadView};
 use deadsync_config as config;
 use deadsync_simfile::scan::SongScanMode;
-use deadsync_theme_simply_love::views::{
-    SimplyLoveContentReloadEvent, SimplyLoveContentReloadPhase,
-};
-use log::info;
-use smallvec::SmallVec;
+use deadlib_log::info;
+use deadlib_collection::SmallVec;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -77,7 +79,63 @@ impl ProgressGate {
 
 #[derive(Default)]
 pub(crate) struct Service {
-    rx: Option<Receiver<SimplyLoveContentReloadEvent>>,
+    rx: Option<Receiver<ContentReloadEvent>>,
+    replaygain_cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub(crate) enum StartupLoad {
+    #[default]
+    Pending,
+    Loading(LibraryLoadProgress),
+    Ready,
+}
+
+impl StartupLoad {
+    pub(crate) fn start_if_pending(
+        &mut self,
+        service: &mut Service,
+        dirs: &config::dirs::AppDirs,
+        audio_available: bool,
+    ) {
+        if matches!(self, Self::Pending) && !service.is_busy() {
+            *self = Self::Loading(LibraryLoadProgress::new(Instant::now()));
+            service.start_initialization(dirs.songs_dir(), dirs.courses_dir(), audio_available);
+        }
+    }
+
+    pub(crate) const fn is_loading(&self) -> bool {
+        !matches!(self, Self::Ready)
+    }
+
+    pub(crate) const fn view(&self) -> Option<&LibraryLoadView> {
+        match self {
+            Self::Loading(progress) => Some(progress.view()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn apply(&mut self, events: impl IntoIterator<Item = ContentReloadEvent>) {
+        if let Self::Loading(progress) = self {
+            for event in events {
+                progress.apply(event, Instant::now());
+            }
+        }
+    }
+
+    pub(crate) fn complete_if_finished(&mut self) {
+        if self.view().is_some_and(|progress| progress.finished) {
+            *self = Self::Ready;
+        }
+    }
+
+    pub(crate) fn request_replaygain_skip(&mut self, service: &Service) {
+        if let Self::Loading(progress) = self
+            && progress.request_replaygain_skip()
+        {
+            service.replaygain_cancelled.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Service {
@@ -95,11 +153,11 @@ impl Service {
         courses_root: PathBuf,
         audio_available: bool,
     ) {
-        self.start(move |tx| {
+        self.start(move |tx, cancelled| {
             scan_library(&tx, &songs_root, &courses_root, SongScanMode::Startup);
             prewarm_artwork(&tx);
             compile_noteskins(&tx);
-            analyze_replaygain(&tx, None, audio_available);
+            analyze_replaygain(&tx, None, audio_available, &cancelled);
             send_finished(&tx);
         });
     }
@@ -110,9 +168,9 @@ impl Service {
         courses_root: PathBuf,
         audio_available: bool,
     ) {
-        self.start(move |tx| {
+        self.start(move |tx, cancelled| {
             scan_library(&tx, &songs_root, &courses_root, SongScanMode::Reload);
-            analyze_replaygain(&tx, None, audio_available);
+            analyze_replaygain(&tx, None, audio_available, &cancelled);
             send_finished(&tx);
         });
     }
@@ -123,10 +181,8 @@ impl Service {
         pack_dirs: Vec<PathBuf>,
         audio_available: bool,
     ) {
-        self.start(move |tx| {
-            let _ = tx.send(SimplyLoveContentReloadEvent::Phase(
-                SimplyLoveContentReloadPhase::Songs,
-            ));
+        self.start(move |tx, cancelled| {
+            let _ = tx.send(ContentReloadEvent::Phase(ContentReloadPhase::Songs));
             let mut gate = ProgressGate::default();
             let mut on_song = |done: usize, total: usize, pack: &str, song: &str| {
                 if !gate.should_emit(done, total) {
@@ -136,7 +192,7 @@ impl Service {
                     &tx,
                     done,
                     total,
-                    SimplyLoveContentReloadEvent::Song {
+                    ContentReloadEvent::Song {
                         done,
                         total,
                         pack: pack.to_owned(),
@@ -146,29 +202,32 @@ impl Service {
             };
             deadsync_simfile::app_runtime::reload_song_dirs_with_progress_counts(
                 &songs_root,
+                song_loading::additional_song_roots(),
+                song_loading::scan_options(),
                 &pack_dirs,
                 &mut on_song,
+                config::runtime::group_is_never_cached,
             );
-            analyze_replaygain(&tx, Some(&pack_dirs), audio_available);
+            analyze_replaygain(&tx, Some(&pack_dirs), audio_available, &cancelled);
             send_finished(&tx);
         });
     }
 
     fn start(
         &mut self,
-        job: impl FnOnce(SyncSender<SimplyLoveContentReloadEvent>) + Send + 'static,
+        job: impl FnOnce(SyncSender<ContentReloadEvent>, Arc<AtomicBool>) + Send + 'static,
     ) {
         if self.rx.is_some() {
             return;
         }
         let (tx, rx) = mpsc::sync_channel(PROGRESS_QUEUE_CAPACITY);
         self.rx = Some(rx);
-        std::thread::spawn(move || job(tx));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.replaygain_cancelled = Arc::clone(&cancelled);
+        std::thread::spawn(move || job(tx, cancelled));
     }
 
-    pub(crate) fn poll(
-        &mut self,
-    ) -> SmallVec<[SimplyLoveContentReloadEvent; PROGRESS_EVENTS_PER_FRAME]> {
+    pub(crate) fn poll(&mut self) -> SmallVec<[ContentReloadEvent; PROGRESS_EVENTS_PER_FRAME]> {
         let Some(rx) = self.rx.as_ref() else {
             return SmallVec::new();
         };
@@ -176,7 +235,7 @@ impl Service {
         let mut events = batch.events;
         let mut finished = events
             .iter()
-            .any(|event| matches!(event, SimplyLoveContentReloadEvent::Finished { .. }));
+            .any(|event| matches!(event, ContentReloadEvent::Finished { .. }));
         if batch.disconnected {
             if !finished {
                 events.push(finished_event());
@@ -191,14 +250,12 @@ impl Service {
 }
 
 fn scan_library(
-    tx: &SyncSender<SimplyLoveContentReloadEvent>,
+    tx: &SyncSender<ContentReloadEvent>,
     songs_root: &Path,
     courses_root: &Path,
     mode: SongScanMode,
 ) {
-    let _ = tx.send(SimplyLoveContentReloadEvent::Phase(
-        SimplyLoveContentReloadPhase::Songs,
-    ));
+    let _ = tx.send(ContentReloadEvent::Phase(ContentReloadPhase::Songs));
     let mut song_gate = ProgressGate::default();
     let mut on_song = |done: usize, total: usize, pack: &str, song: &str| {
         if !song_gate.should_emit(done, total) {
@@ -208,7 +265,7 @@ fn scan_library(
             tx,
             done,
             total,
-            SimplyLoveContentReloadEvent::Song {
+            ContentReloadEvent::Song {
                 done,
                 total,
                 pack: pack.to_owned(),
@@ -218,13 +275,14 @@ fn scan_library(
     };
     deadsync_simfile::app_runtime::scan_and_load_songs_with_progress_counts(
         songs_root,
+        song_loading::additional_song_roots(),
+        song_loading::scan_options(),
         mode,
         &mut on_song,
+        config::runtime::group_is_never_cached,
     );
 
-    let _ = tx.send(SimplyLoveContentReloadEvent::Phase(
-        SimplyLoveContentReloadPhase::Courses,
-    ));
+    let _ = tx.send(ContentReloadEvent::Phase(ContentReloadPhase::Courses));
     let mut course_gate = ProgressGate::default();
     let mut on_course = |done: usize, total: usize, group: &str, course: &str| {
         if !course_gate.should_emit(done, total) {
@@ -234,7 +292,7 @@ fn scan_library(
             tx,
             done,
             total,
-            SimplyLoveContentReloadEvent::Course {
+            ContentReloadEvent::Course {
                 done,
                 total,
                 group: group.to_owned(),
@@ -245,17 +303,22 @@ fn scan_library(
     deadsync_simfile::app_runtime::scan_and_load_courses_with_progress_counts(
         courses_root,
         songs_root,
+        song_loading::additional_song_roots(),
         &mut on_course,
     );
 }
 
-fn prewarm_artwork(tx: &SyncSender<SimplyLoveContentReloadEvent>) {
+fn prewarm_artwork(tx: &SyncSender<ContentReloadEvent>) {
     let (banner_paths, cdtitle_paths) = artwork_cache_paths();
-    let plan = deadsync_assets::media_cache::artwork_cache_plan(&banner_paths, &cdtitle_paths);
+    let config = deadsync_config::runtime::get();
+    let plan = deadsync_assets::media_cache::artwork_cache_plan(
+        &banner_paths,
+        &cdtitle_paths,
+        deadlib_assets::dynamic::BannerCacheOptions { enabled: config.banner_cache },
+        deadlib_assets::dynamic::BannerCacheOptions { enabled: config.cdtitle_cache },
+    );
     let total = plan.job_count();
-    let _ = tx.send(SimplyLoveContentReloadEvent::Phase(
-        SimplyLoveContentReloadPhase::Artwork,
-    ));
+    let _ = tx.send(ContentReloadEvent::Phase(ContentReloadPhase::Artwork));
     info!(
         "Init loading: caching artwork in one pass (banner={}, cdtitle={}, total jobs={})...",
         banner_paths.len(),
@@ -272,7 +335,7 @@ fn prewarm_artwork(tx: &SyncSender<SimplyLoveContentReloadEvent>) {
             tx,
             done,
             total,
-            SimplyLoveContentReloadEvent::Artwork {
+            ContentReloadEvent::Artwork {
                 done,
                 total,
                 line2,
@@ -284,10 +347,8 @@ fn prewarm_artwork(tx: &SyncSender<SimplyLoveContentReloadEvent>) {
     info!("Init loading: artwork cache prewarm complete.");
 }
 
-fn compile_noteskins(tx: &SyncSender<SimplyLoveContentReloadEvent>) {
-    let _ = tx.send(SimplyLoveContentReloadEvent::Phase(
-        SimplyLoveContentReloadPhase::Noteskins,
-    ));
+fn compile_noteskins(tx: &SyncSender<ContentReloadEvent>) {
+    let _ = tx.send(ContentReloadEvent::Phase(ContentReloadPhase::Noteskins));
     info!("Init loading: compiling noteskin cache before UI...");
     let mut gate = ProgressGate::default();
     let mut on_noteskin = |done: usize, total: usize, skin: &str, status: &str| {
@@ -298,7 +359,7 @@ fn compile_noteskins(tx: &SyncSender<SimplyLoveContentReloadEvent>) {
             tx,
             done,
             total,
-            SimplyLoveContentReloadEvent::Noteskins {
+            ContentReloadEvent::Noteskins {
                 done,
                 total,
                 skin: skin.to_owned(),
@@ -323,9 +384,10 @@ fn compile_noteskins(tx: &SyncSender<SimplyLoveContentReloadEvent>) {
 /// considered (used by targeted song-dir reloads); `None` covers the whole
 /// library (boot and full reload).
 fn analyze_replaygain(
-    tx: &SyncSender<SimplyLoveContentReloadEvent>,
+    tx: &SyncSender<ContentReloadEvent>,
     restrict_to: Option<&[PathBuf]>,
     audio_available: bool,
+    cancelled: &AtomicBool,
 ) {
     if !config::runtime::get().enable_replaygain || !audio_available {
         return;
@@ -334,14 +396,12 @@ fn analyze_replaygain(
     if paths.is_empty() {
         return;
     }
-    let _ = tx.send(SimplyLoveContentReloadEvent::Phase(
-        SimplyLoveContentReloadPhase::ReplayGain,
-    ));
+    let _ = tx.send(ContentReloadEvent::Phase(ContentReloadPhase::ReplayGain));
     let total = paths.len();
     // Publish the new phase's bounds before any decoder finishes.  Without an
     // explicit zero-progress event, reload overlays can keep displaying the
     // completed song-scan count while the first loudness analysis is running.
-    let _ = tx.send(SimplyLoveContentReloadEvent::ReplayGain {
+    let _ = tx.send(ContentReloadEvent::ReplayGain {
         done: 0,
         total,
         line2: String::new(),
@@ -361,7 +421,7 @@ fn analyze_replaygain(
             tx,
             done,
             total,
-            SimplyLoveContentReloadEvent::ReplayGain {
+            ContentReloadEvent::ReplayGain {
                 done,
                 total,
                 line2,
@@ -369,7 +429,7 @@ fn analyze_replaygain(
             },
         );
     };
-    deadsync_audio_replaygain::analyze_paths_blocking(paths, &mut on_song);
+    deadsync_audio_replaygain::analyze_paths_blocking(paths, cancelled, &mut on_song);
     info!("Init loading: ReplayGain analysis complete.");
 }
 
@@ -592,18 +652,18 @@ fn song_cache_progress_lines(path: &Path) -> Option<(String, String)> {
     None
 }
 
-fn send_finished(tx: &mpsc::SyncSender<SimplyLoveContentReloadEvent>) {
+fn send_finished(tx: &mpsc::SyncSender<ContentReloadEvent>) {
     let _ = tx.send(finished_event());
 }
 
-fn finished_event() -> SimplyLoveContentReloadEvent {
-    SimplyLoveContentReloadEvent::Finished {
+fn finished_event() -> ContentReloadEvent {
+    ContentReloadEvent::Finished {
         song_packs: deadsync_simfile::runtime_cache::get_song_cache().clone(),
     }
 }
 
 pub(crate) fn reload_song(path: &Path) -> Result<Vec<deadsync_chart::SongPack>, String> {
-    deadsync_simfile::app_runtime::reload_song_in_cache(path)?;
+    song_loading::reload_song_in_cache(path)?;
     Ok(deadsync_simfile::runtime_cache::get_song_cache().clone())
 }
 
@@ -928,7 +988,7 @@ pub(crate) fn restore_pack_ini(before: PackIniBefore) -> Result<(), String> {
         None => std::fs::remove_file(&before.path),
     };
     restored.map_err(|error| {
-        log::warn!("Could not put back '{}': {error}", before.path.display());
+        deadlib_log::warn!("Could not put back '{}': {error}", before.path.display());
         format!(
             "its Pack.ini could not be put back as it was ({error}): {}",
             before.path.display()
@@ -1352,17 +1412,17 @@ mod tests {
     #[test]
     fn completed_event_releases_worker_slot() {
         let (tx, rx) = mpsc::channel();
-        tx.send(SimplyLoveContentReloadEvent::Finished {
+        tx.send(ContentReloadEvent::Finished {
             song_packs: Vec::new(),
         })
         .expect("test event should send");
-        let mut service = Service { rx: Some(rx) };
+        let mut service = Service { rx: Some(rx), ..Default::default() };
 
         let events = service.poll();
 
         assert!(matches!(
             events.as_slice(),
-            [SimplyLoveContentReloadEvent::Finished { .. }]
+            [ContentReloadEvent::Finished { .. }]
         ));
         assert!(service.rx.is_none());
     }
@@ -1371,7 +1431,7 @@ mod tests {
     fn progress_poll_is_bounded_and_preserves_terminal_order() {
         let (tx, rx) = mpsc::channel();
         for done in 1..=10 {
-            tx.send(SimplyLoveContentReloadEvent::Song {
+            tx.send(ContentReloadEvent::Song {
                 done,
                 total: 10,
                 pack: "Pack".to_owned(),
@@ -1379,22 +1439,22 @@ mod tests {
             })
             .unwrap();
         }
-        let mut service = Service { rx: Some(rx) };
+        let mut service = Service { rx: Some(rx), ..Default::default() };
         assert_eq!(service.poll().len(), PROGRESS_EVENTS_PER_FRAME);
         let second = service.poll();
         assert_eq!(second.len(), 10 - PROGRESS_EVENTS_PER_FRAME);
         assert!(matches!(
             second.last(),
-            Some(SimplyLoveContentReloadEvent::Song { done: 10, .. })
+            Some(ContentReloadEvent::Song { done: 10, .. })
         ));
 
-        tx.send(SimplyLoveContentReloadEvent::Finished {
+        tx.send(ContentReloadEvent::Finished {
             song_packs: Vec::new(),
         })
         .unwrap();
         assert!(matches!(
             service.poll().as_slice(),
-            [SimplyLoveContentReloadEvent::Finished { .. }]
+            [ContentReloadEvent::Finished { .. }]
         ));
         assert!(service.rx.is_none());
     }

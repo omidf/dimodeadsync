@@ -1,6 +1,8 @@
 //! Reserve a complete trace item before consuming it or changing any marks.
 use super::*;
 
+const TABLE_SLICE_WORK: usize = 2 * TABLE_TRACE_SLOTS + 2;
+
 impl Vm {
     pub(in crate::vm) fn reserve_gc_close_slot(&mut self) -> Result<(), Error> {
         let total = self
@@ -8,15 +10,18 @@ impl Vm {
             .live_len()
             .checked_add(1)
             .ok_or_else(|| self.memory_failure())?;
-        let mut closed = std::mem::take(&mut self.gc.closed);
-        let additional = total.saturating_sub(closed.len());
-        let result = self.reserve_trace_work(&mut closed, additional);
-        self.gc.closed = closed;
-        result
+        let additional = total.saturating_sub(self.gc.closed.len());
+        try_reserve_work(
+            &mut self.gc.closed,
+            additional,
+            &mut self.gc.control_allocated,
+            &self.allocation_debt,
+        )
+        .map_err(|_| self.memory_failure())
     }
     pub(super) fn transfer_closed_work(&mut self, work: &mut Work) -> Result<(), Error> {
         self.reserve_trace_work(work, self.gc.closed.len())?;
-        work.extend(self.gc.closed.iter().copied());
+        work.extend(self.gc.closed.iter());
         self.gc.closed.clear();
         Ok(())
     }
@@ -25,33 +30,55 @@ impl Vm {
         work: &mut Work,
         additional: usize,
     ) -> Result<(), Error> {
-        let before = work.capacity();
-        let result = work.try_reserve(additional);
-        self.gc_note_control((work.capacity() - before) * size_of::<Trace>());
-        result.map_err(|_| self.memory_failure())
+        try_reserve_work(
+            work,
+            additional,
+            &mut self.gc.control_allocated,
+            &self.allocation_debt,
+        )
+        .map_err(|_| self.memory_failure())
     }
     pub(super) fn reserve_gc_work(&mut self, additional: usize) -> Result<(), Error> {
-        let mut work = std::mem::take(&mut self.gc.work);
-        let result = self.reserve_trace_work(&mut work, additional);
-        self.gc.work = work;
-        result
+        try_reserve_work(
+            &mut self.gc.work,
+            additional,
+            &mut self.gc.control_allocated,
+            &self.allocation_debt,
+        )
+        .map_err(|_| self.memory_failure())
     }
-    pub(super) fn seed_gc_root_count(&self) -> usize {
-        4usize
-            .saturating_add(usize::from(self.io.file_tag.is_some()))
-            .saturating_add(self.meta_names.len())
-            .saturating_add(self.type_metatables.iter().flatten().count())
+    fn fixed_gc_root_count(&self) -> usize {
+        4 + usize::from(self.io.file_tag.is_some())
+            + self.meta_names.len()
+            + self.type_metatables.iter().flatten().count()
+            + usize::from(self.standalone != 0)
+    }
+    pub(super) fn seed_gc_root_count(&self, available: usize) -> usize {
+        let fixed = self.fixed_gc_root_count();
+        let upper = fixed
+            .saturating_add(self.roots.live_len())
+            .saturating_add(self.programs.live_len());
+        if upper <= available {
+            return upper;
+        }
+        fixed
             .saturating_add(self.roots.iter().copied().filter_map(edge).count())
-            .saturating_add(usize::from(self.standalone != 0))
             .saturating_add(
                 self.programs
                     .iter()
-                    .filter(|p| p.owner.load(std::sync::atomic::Ordering::Acquire) != 0)
+                    .filter(|p| p.data.has_host_owner())
                     .count(),
             )
     }
-    pub(super) fn table_trace_count(&self, id: TableId, cursor: usize, restart: bool) -> usize {
-        let table = &self.tables[slot_index(id.0)];
+    fn table_trace_count(
+        &mut self,
+        slot: u32,
+        cursor: usize,
+        restart: bool,
+        direct_leaves: bool,
+        work: &mut Work,
+    ) -> usize {
+        let table = &self.tables[slot as usize];
         let (cursor, weak_keys, weak_values) = match table.trace {
             TableTrace::Pending(wk, wv) if !restart => (cursor, wk, wv),
             _ => {
@@ -59,16 +86,53 @@ impl Vm {
                 (0, wk, wv)
             }
         };
-        let (next, pairs) = table.trace_slice(cursor, 64);
+        let (next, array, entries) = table.trace_slice(cursor, TABLE_TRACE_SLOTS);
+        // Bounded steps often retain enough frontier space for a small
+        // physical slice, but less than the universal two-edge-per-slot
+        // bound. The current item supplies one slot. If every possible
+        // edge fits, counting live keys and values cannot change the
+        // reservation and only repeats the subsequent trace scan.
+        if !direct_leaves {
+            let upper = array.len()
+                + 2 * entries.len()
+                + usize::from(next.is_some())
+                + usize::from(cursor == 0 && table.metatable().is_some())
+                + usize::from(cursor == 0 && table.host_state().is_some());
+            if upper.saturating_sub(1) <= work.capacity() - work.len() {
+                return 0;
+            }
+        }
+        // Full marking can leave a smaller queue after marking leaves in
+        // place. Make a wide scan reserve once instead of counting every
+        // subsequent slice. An unsuccessful reservation falls back to the
+        // actual edge count, which can fit in the existing queue.
+        if direct_leaves
+            && (cursor != 0 || next.is_some())
+            && try_reserve_work(
+                work,
+                TABLE_SLICE_WORK,
+                &mut self.gc.control_allocated,
+                &self.allocation_debt,
+            )
+            .is_ok()
+        {
+            return 0;
+        }
+        let array_edges = if weak_values {
+            array
+                .iter()
+                .filter(|v| matches!(v, Value::String(_)))
+                .count()
+        } else {
+            array.iter().copied().filter_map(edge).count()
+        };
         let mut count = usize::from(next.is_some())
             + usize::from(cursor == 0 && table.metatable().is_some())
-            + usize::from(cursor == 0 && table.host_state().is_some());
-        for (key, value) in pairs {
-            count +=
-                usize::from((!weak_keys || matches!(key, Value::String(_))) && edge(key).is_some());
-            count += usize::from(
-                (!weak_values || matches!(value, Value::String(_))) && edge(value).is_some(),
-            );
+            + usize::from(cursor == 0 && table.host_state().is_some())
+            + array_edges;
+        for entry in entries.iter().filter(|entry| entry.value != Value::Nil) {
+            count += usize::from(edge(entry.trace_key(weak_keys)).is_some());
+            count += usize::from(table_edge(entry.value, weak_values).is_some());
         }
         count
     }
@@ -124,29 +188,33 @@ impl Vm {
         }
         (count, registers.len().div_ceil(64))
     }
-    pub(super) fn reserve_trace_item(&mut self, item: Trace, work: &mut Work) -> Result<(), Error> {
-        let (item, forced) = match item {
-            Trace::MarkedValue(value) => (Trace::Value(value), true),
-            item => (item, false),
-        };
-        if let Trace::Value(value) = item
-            && !forced
-            && self.marked_value(value)
-        {
-            return Ok(());
-        }
+    pub(super) fn reserve_trace_item(
+        &mut self,
+        item: Trace,
+        work: &mut Work,
+        direct_leaves: bool,
+    ) -> Result<(), Error> {
         let mut words = 0;
         let count = match item {
-            Trace::Value(Value::Table(id)) | Trace::TableAgain(id) => {
-                self.table_trace_count(id, 0, true)
+            // A slice queues at most two edges per slot, a continuation, a
+            // metatable, and host state. The current item frees one slot.
+            Trace::Table(_, _) | Trace::TableAgain(_) | Trace::TableSlice(_, _)
+                if work.capacity() - work.len() >= TABLE_SLICE_WORK =>
+            {
+                return Ok(());
             }
-            Trace::TableSlice(id, cursor) => self.table_trace_count(id, cursor, false),
-            Trace::Value(Value::Thread(id)) | Trace::ThreadAgain(id) => {
+            Trace::Table(id, _) | Trace::TableAgain(id) => {
+                self.table_trace_count(id.slot(), 0, true, direct_leaves, work)
+            }
+            Trace::TableSlice(id, cursor) => {
+                self.table_trace_count(id, cursor, false, direct_leaves, work)
+            }
+            Trace::Thread(id, _) | Trace::ThreadAgain(id) => {
                 let (count, needed) = self.thread_trace_count(id);
                 words = needed;
                 count
             }
-            Trace::Value(Value::Function(id)) => {
+            Trace::Function(id, _) => {
                 let f = &self.functions[slot_index(id.0)];
                 f.upvalues
                     .len()
@@ -158,59 +226,80 @@ impl Vm {
                             .is_some(),
                     ))
             }
-            Trace::Value(Value::Userdata(id)) => {
+            Trace::Userdata(id, _) => {
                 1 + usize::from(self.userdata[slot_index(id.0)].metatable.is_some())
             }
-            Trace::Value(Value::ParserPrototype(id)) => self.parser_prototypes[slot_index(id.0)]
-                .roots()
-                .filter_map(edge)
-                .count(),
-            Trace::Value(Value::Native(id)) if id >= strings::ITERATOR_FIRST => self
-                .native_closures[slot_index(id)]
-            .captures
-            .iter()
-            .copied()
-            .filter_map(edge)
-            .count()
-            .saturating_add(1),
-            Trace::Value(Value::Native(id)) if id < 256 => 1,
-            Trace::CellAgain(i) => usize::from(edge(self.cell_value(i)).is_some()),
-            Trace::Cell(i)
-                if self
-                    .upvalues
-                    .key(i)
-                    .is_some_and(|key| !self.upvalues.marked(key)) =>
-            {
-                usize::from(edge(self.cell_value(i)).is_some())
+            Trace::ParserPrototype(id, _) if direct_leaves => {
+                self.parser_prototypes[slot_index(id.0)].children.len()
             }
-            Trace::Program(i)
-                if self
-                    .programs
-                    .key(i)
-                    .is_some_and(|key| !self.programs.marked(key)) =>
-            {
+            Trace::ParserPrototype(id, _) => {
+                let prototype = &self.parser_prototypes[slot_index(id.0)];
+                // The current work item supplies space for the source edge.
+                let additional = prototype.constant_strings.len()
+                    + prototype.children.len()
+                    + prototype.debug_strings.len();
+                if additional <= work.capacity() - work.len() {
+                    return Ok(());
+                }
+                prototype.roots().filter_map(edge).count()
+            }
+            Trace::Native(id, _) if id >= strings::ITERATOR_FIRST => {
+                let captures = &self.native_closures[slot_index(id)].captures;
+                // The current work item supplies space for the environment edge.
+                if captures.len() <= work.capacity() - work.len() {
+                    return Ok(());
+                }
+                captures
+                    .iter()
+                    .copied()
+                    .filter_map(edge)
+                    .count()
+                    .saturating_add(1)
+            }
+            Trace::Program(i) if self.programs.contains_slot(i) => {
                 let program = &self.programs[i];
-                let mut count = program.debug_strings.len();
-                for constants in &program.constants {
-                    count =
-                        count.saturating_add(constants.iter().copied().filter_map(edge).count());
+                let names = program
+                    .upvalue_names
+                    .iter()
+                    .fold(program.debug_strings.len(), |count, names| {
+                        count.saturating_add(names.len())
+                    });
+                let upper = names.saturating_add(program.constants.len());
+                if upper.saturating_sub(1) <= work.capacity() - work.len() {
+                    return Ok(());
                 }
-                for names in &program.upvalue_names {
-                    count = count.saturating_add(names.len());
-                }
-                count
+                names.saturating_add(program.constants.iter().copied().filter_map(edge).count())
             }
-            _ => 0,
+            // Remaining items queue at most one edge, reusing their own slot.
+            _ => return Ok(()),
         };
         let before = self.gc.live.capacity();
-        let result = self
-            .gc
-            .live
-            .try_reserve(words.saturating_sub(self.gc.live.len()));
-        self.gc_note_control((self.gc.live.capacity() - before) * size_of::<u64>());
-        result.map_err(|_| self.memory_failure())?;
+        if words > before {
+            let result = self.gc.live.try_reserve(words - self.gc.live.len());
+            self.gc_note_control((self.gc.live.capacity() - before) * size_of::<u64>());
+            result.map_err(|_| self.memory_failure())?;
+        }
         // The current item still occupies its slot until both reservations
         // succeed. Popping it makes one slot available for its children.
         self.reserve_trace_work(work, count.saturating_sub(1))
     }
+}
+
+fn try_reserve_work(
+    work: &mut Work,
+    additional: usize,
+    debt: &mut usize,
+    combined: &crate::arena::AllocationDebt,
+) -> Result<(), Error> {
+    let before = work.capacity();
+    if additional <= before - work.len() {
+        return Ok(());
+    }
+    let result = work.try_reserve(additional);
+    let bytes = (work.capacity() - before) * Work::ITEM_BYTES;
+    *debt = debt.saturating_add(bytes);
+    if bytes != 0 {
+        combined.add(bytes);
+    }
+    result
 }

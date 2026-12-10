@@ -1,18 +1,17 @@
 use super::App;
 use crate::command::{
-    Command, build_density_graph_mesh, command_timing_result, fallback_banner_key,
-    log_command_timing_for_screen, spawn_online_grade_fetch,
+    Command, command_timing_result, log_command_timing_for_screen, spawn_online_grade_fetch,
 };
 use deadlib_assets::media_path_key;
 use deadsync_config as config;
 use deadsync_profile::compat as profile;
-use deadsync_theme_simply_love::screens::SimplyLoveScreen as Screen;
-use deadsync_theme_simply_love::views::SimplyLoveDensityGraphSlot as DensityGraphSlot;
-use log::warn;
+use deadsync_theme::Screen as Screen;
+use deadsync_theme_simply_love::screens::select_music;
+use deadlib_log::warn;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use winit::event_loop::ActiveEventLoop;
+use deadlib_window::event_loop::ActiveEventLoop;
 
 impl App {
     pub(super) fn run_commands(&mut self, commands: Vec<Command>, event_loop: &ActiveEventLoop) {
@@ -50,7 +49,11 @@ impl App {
                 }
             }
             Command::SetDensityGraph { slot, chart_opt } => {
-                self.set_density_graph(slot, chart_opt);
+                select_music::set_density_graph(
+                    &mut self.state.screens.select_music_state,
+                    slot,
+                    chart_opt,
+                );
             }
             Command::FetchOnlineGrade(hash) => spawn_online_grade_fetch(hash),
             Command::PlayMusic {
@@ -97,19 +100,44 @@ impl App {
         let Some(backend) = self.backend.as_mut() else {
             return;
         };
-        let key = if let Some(path) = path {
-            self.dynamic_media
-                .set_banner(&mut self.asset_manager, backend, Some(path))
+        let had_path = path.is_some();
+        let fade = if self.frame_policy.show_select_music_banners
+            && matches!(self.state.shell.transition, super::TransitionState::Idle)
+        {
+            self.state
+                .screens
+                .wheel(self.state.screens.current_screen)
+                .and_then(|selection| selection.banner_crossfade())
         } else {
-            self.dynamic_media
-                .destroy_banner(&mut self.asset_manager, backend);
-            Arc::<str>::from(fallback_banner_key(color_index))
+            None
         };
+        let loaded = self
+            .dynamic_media
+            .set_banner(&mut self.asset_manager, backend, path, fade);
+        let key = select_music::resolve_wheel_banner(loaded, had_path, color_index);
         if course {
             self.state.screens.select_course_state.current_banner_key = key;
         } else {
             self.state.screens.select_music_state.current_banner_key = key;
         }
+    }
+
+    pub(super) fn wheel_media_frame(
+        &self,
+        show_banners: bool,
+    ) -> deadsync_theme::selection::WheelMediaFrame<'_> {
+        let now = Instant::now();
+        let exit_elapsed = match self.state.shell.transition {
+            super::TransitionState::FadingOut { elapsed, .. }
+            | super::TransitionState::ActorsFadeOut { elapsed, .. } => elapsed,
+            _ => 0.0,
+        };
+        let outgoing = if show_banners {
+            self.dynamic_media.outgoing_banner_views(now)
+        } else {
+            Default::default()
+        };
+        deadsync_theme::selection::WheelMediaFrame { now, outgoing, exit_elapsed }
     }
 
     fn set_cdtitle(&mut self, path: Option<PathBuf>) {
@@ -119,22 +147,6 @@ impl App {
         self.state.screens.select_music_state.current_cdtitle_key =
             self.dynamic_media
                 .set_cdtitle(&mut self.asset_manager, backend, path);
-    }
-
-    fn set_density_graph(
-        &mut self,
-        slot: DensityGraphSlot,
-        chart: Option<deadsync_theme::views::DensityGraphView>,
-    ) {
-        let mesh = build_density_graph_mesh(chart, deadlib_present::space::is_wide());
-        match slot {
-            DensityGraphSlot::SelectMusicP1 => {
-                self.state.screens.select_music_state.current_graph_mesh = mesh;
-            }
-            DensityGraphSlot::SelectMusicP2 => {
-                self.state.screens.select_music_state.current_graph_mesh_p2 = mesh;
-            }
-        }
     }
 
     fn set_dynamic_background(&mut self, path: Option<PathBuf>) {
@@ -153,20 +165,18 @@ impl App {
         let path_key = path.as_deref().map(media_path_key);
 
         if let Some(state) = &mut self.state.screens.gameplay_state {
-            let was_dirty = state.background_path_dirty;
-            state.current_background_path.clone_from(&path);
-            state.current_background_key.clone_from(&path_key);
-            state.background_allow_video = allow_video;
-            state.background_path_dirty = was_dirty;
-            state.background_texture_key = texture_key.clone();
+            let background = state.presentation.background_mut();
+            background.current_background_path.clone_from(&path);
+            background.current_background_key.clone_from(&path_key);
+            background.background_allow_video = allow_video;
+            background.background_texture_key = texture_key.clone();
         }
         if let Some(state) = &mut self.state.screens.practice_state {
-            let was_dirty = state.gameplay.background_path_dirty;
-            state.gameplay.current_background_path = path;
-            state.gameplay.current_background_key = path_key;
-            state.gameplay.background_allow_video = allow_video;
-            state.gameplay.background_path_dirty = was_dirty;
-            state.gameplay.background_texture_key = texture_key;
+            let background = state.gameplay.presentation.background_mut();
+            background.current_background_path = path;
+            background.current_background_key = path_key;
+            background.background_allow_video = allow_video;
+            background.background_texture_key = texture_key;
         }
     }
 

@@ -1,5 +1,5 @@
 //! Native actor effect selection, phase and spin, before tween advancement.
-use super::{Actor, Host, arg, float_scalar, helper, render, table};
+use super::{Actor, Host, Store, arg, float_scalar, helper, render, table};
 use crate::{Clock, SongLuaOverlayState, SongLuaOverlayUpdateTarget as Target};
 use deadlib_lua::{Error, HostCall, TableId, Value};
 use deadlib_present::anim::{EffectClock, EffectMode};
@@ -80,8 +80,8 @@ fn set_period(render: &mut SongLuaOverlayState, period: f32) {
     }
 }
 
-fn select(actor: &mut Actor, name: &str) -> smallvec::SmallVec<[Target; 8]> {
-    let mut fields = smallvec::smallvec![Target::Vibrate, Target::Rainbow, Target::EffectMode];
+fn select(actor: &mut Actor, name: &str) -> deadlib_collection::SmallVec<[Target; 8]> {
+    let mut fields = deadlib_collection::smallvec![Target::Vibrate, Target::Rainbow, Target::EffectMode];
     if name == "spin" {
         super::capture::start_spin(actor);
     }
@@ -201,18 +201,28 @@ fn runtime<T>(
 }
 
 pub(super) fn values(call: &mut HostCall<'_>, delta: bool) -> Result<[f32; 2], Error> {
+    let (beat, seconds) = if delta {
+        (
+            crate::SONG_LUA_RUNTIME_DELTA_BEAT_KEY,
+            crate::SONG_LUA_RUNTIME_DELTA_SECONDS_KEY,
+        )
+    } else {
+        (
+            crate::SONG_LUA_RUNTIME_BEAT_KEY,
+            crate::SONG_LUA_RUNTIME_SECONDS_KEY,
+        )
+    };
+    // Normal clocks store both numbers directly. A missing field still goes
+    // through the original lookup, coercion and rooting path.
+    if let Value::Table(globals) = helper(call, 5)?
+        && let Value::Table(runtime) =
+            call.raw_table_get_static(globals, crate::SONG_LUA_RUNTIME_KEY.as_bytes())?
+        && let Value::Number(beat) = call.raw_table_get_static(runtime, beat.as_bytes())?
+        && let Value::Number(seconds) = call.raw_table_get_static(runtime, seconds.as_bytes())?
+    {
+        return Ok([beat as f32, seconds as f32]);
+    }
     runtime(call, |call, runtime| {
-        let (beat, seconds) = if delta {
-            (
-                crate::SONG_LUA_RUNTIME_DELTA_BEAT_KEY,
-                crate::SONG_LUA_RUNTIME_DELTA_SECONDS_KEY,
-            )
-        } else {
-            (
-                crate::SONG_LUA_RUNTIME_BEAT_KEY,
-                crate::SONG_LUA_RUNTIME_SECONDS_KEY,
-            )
-        };
         Ok([
             field(call, runtime, beat)? as f32,
             field(call, runtime, seconds)? as f32,
@@ -244,7 +254,7 @@ fn music(call: &mut HostCall<'_>, clock: &Clock) -> Result<f32, Error> {
 
 pub(super) fn method(call: &mut HostCall<'_>, actor: TableId, name: &str) -> Result<(), Error> {
     let value = arg(call, 1);
-    let mut fields = smallvec::SmallVec::<[Target; 8]>::new();
+    let mut fields = deadlib_collection::SmallVec::<[Target; 8]>::new();
     match name {
         "GetSecsIntoEffect" | "GetEffectDelta" => {
             let state = {
@@ -409,87 +419,129 @@ pub(super) fn method(call: &mut HostCall<'_>, actor: TableId, name: &str) -> Res
 }
 
 pub(super) fn advance(call: &mut HostCall<'_>, actor: TableId, delta: f32) -> Result<(), Error> {
-    let (previous, render) = {
-        let actor = call.store().actors.get_mut(&actor).unwrap();
-        let previous = actor
-            .effects
-            .motion
-            .get_or_insert_with(Motion::default)
-            .units
-            .unwrap_or(0.0);
-        (previous, actor.state.render)
-    };
-    let (units, elapsed) = if render.effect_timer {
-        let mut units = previous + delta;
-        // Native Actor subtracts once, with strict >, rather than modulo.
-        if units > render.effect_period {
-            units -= render.effect_period;
-        }
-        (units, delta)
-    } else {
-        // Only an effect that follows the song's clocks needs them.
-        let clock = call.store().clock.clone();
-        let units = if render.effect_clock == EffectClock::Beat {
-            if render.effect_no_offset {
-                let seconds = music(call, &clock)?;
-                // The production fallback evaluates the runtime beat even if
-                // timing data supplies the selected no-offset position.
-                let fallback = values(call, false)?[0];
-                clock.no_offset.as_ref().map_or(fallback, |timing| {
-                    timing.get_song_position_no_offset(seconds).beat
-                })
-            } else {
-                values(call, false)?[0]
+    let (previous, clock, no_offset, visible) = {
+        let entry = call.store().actors.get_mut(&actor).unwrap();
+        let motion = entry.effects.motion.get_or_insert_with(Motion::default);
+        let previous = motion.units.unwrap_or(0.0);
+        let render = &entry.state.render;
+        let visible = delta != 0. || render.rainbow || render.effect_mode != EffectMode::None;
+        if render.effect_timer {
+            let mut units = previous + delta;
+            // Native Actor subtracts once, with strict >, rather than modulo.
+            if units > render.effect_period {
+                units -= render.effect_period;
             }
-        } else {
-            music(call, &clock)?
-        };
-        (units, units - previous)
+            *motion = Motion {
+                units: Some(units),
+                delta,
+            };
+            entry.effects.clock_visible |= visible;
+            if entry.effects.spin_seen {
+                advance_spin(call.store(), actor, delta, delta);
+            }
+            return Ok(());
+        }
+        (
+            previous,
+            render.effect_clock,
+            render.effect_no_offset,
+            visible,
+        )
     };
+    // Song clock reads can reenter Lua. Hold only the scalar inputs across them.
+    let units = if clock == EffectClock::Beat {
+        if no_offset {
+            let clock = call.store().clock.clone();
+            let seconds = music(call, &clock)?;
+            // The production fallback evaluates the runtime beat even if
+            // timing data supplies the selected no-offset position.
+            let fallback = values(call, false)?[0];
+            clock.no_offset.as_ref().map_or(fallback, |timing| {
+                timing.get_song_position_no_offset(seconds).beat
+            })
+        } else {
+            values(call, false)?[0]
+        }
+    } else {
+        let clock = call.store().clock.clone();
+        music(call, &clock)?
+    };
+    let elapsed = units - previous;
     let store = call.store();
-    let fallback = super::song_pose::mode(&store, actor);
-    let actor = store.actors.get_mut(&actor).unwrap();
-    actor.effects.motion = Some(Motion {
+    let entry = store.actors.get_mut(&actor).unwrap();
+    entry.effects.motion = Some(Motion {
         units: Some(units),
         delta: elapsed,
     });
-    if delta != 0.
-        || render.rainbow
-        || render.effect_mode != EffectMode::None
-        || (!render.effect_timer && render.effect_clock == EffectClock::Time)
-    {
-        actor.effects.clock_visible = true;
-    }
-    if actor.effects.spin_seen {
-        if fallback {
-            super::capture::advance_spin(actor, elapsed, delta);
-        } else if actor.state.render.effect_mode == EffectMode::Spin {
-            let magnitude = actor.state.render.effect_magnitude;
-            for (angle, speed) in [
-                &mut actor.current.rot_x_deg,
-                &mut actor.current.rot_y_deg,
-                &mut actor.current.rot_z_deg,
-            ]
-            .into_iter()
-            .zip(magnitude)
-            {
-                *angle = (*angle + elapsed * speed).rem_euclid(360.0);
-            }
-        }
-        actor.effects.spin_baked = true;
+    entry.effects.clock_visible |= visible || clock == EffectClock::Time;
+    if entry.effects.spin_seen {
+        advance_spin(store, actor, elapsed, delta);
     }
     Ok(())
 }
 
+fn advance_spin(store: &mut Store, actor: TableId, elapsed: f32, delta: f32) {
+    let fallback = super::song_pose::mode(store, actor);
+    let actor = store.actors.get_mut(&actor).unwrap();
+    if fallback {
+        super::capture::advance_spin(actor, elapsed, delta);
+    } else if actor.state.render.effect_mode == EffectMode::Spin {
+        let magnitude = actor.state.render.effect_magnitude;
+        for (angle, speed) in [
+            &mut actor.current.rot_x_deg,
+            &mut actor.current.rot_y_deg,
+            &mut actor.current.rot_z_deg,
+        ]
+        .into_iter()
+        .zip(magnitude)
+        {
+            *angle = (*angle + elapsed * speed).rem_euclid(360.0);
+        }
+    }
+    actor.effects.spin_baked = true;
+}
+
 pub(super) fn render_time(actor: &Actor, frame_clock: [f32; 2], render: &mut SongLuaOverlayState) {
     render.spin_baked = actor.effects.spin_baked;
+    render.effect_time = render_effect_time(actor, frame_clock, render);
+}
+
+pub(super) fn render_live_time(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    render: &mut SongLuaOverlayState,
+) -> Result<(), Error> {
+    if !render.rainbow && matches!(render.effect_mode, EffectMode::None | EffectMode::Spin) {
+        return Ok(());
+    }
+    // Live render snapshots are evaluated at the current music/beat position,
+    // but timer effects own an accumulator advanced by this actor's updates.
+    // Preserve that phase across pauses, update rates, and effect restarts.
+    let [beat, seconds] = values(call, false)?;
+    if let Some(actor) = call.store().actors.get(&actor) {
+        render.effect_time = render_effect_time(actor, [seconds, beat], render);
+    }
+    Ok(())
+}
+
+pub(super) fn delta(actor: &Actor) -> f32 {
+    actor.effects.motion.map_or(0.0, |motion| motion.delta)
+}
+
+pub(super) fn render_effect_time(
+    actor: &Actor,
+    frame_clock: [f32; 2],
+    render: &SongLuaOverlayState,
+) -> Option<[f32; 2]> {
     if (render.rainbow || !matches!(render.effect_mode, EffectMode::None | EffectMode::Spin))
         && let Some(motion) = actor.effects.motion
     {
-        render.effect_time = Some([
+        Some([
             frame_clock[usize::from(render.effect_clock == EffectClock::Beat)],
             motion.units.unwrap_or(0.0),
-        ]);
+        ])
+    } else {
+        render.effect_time
     }
 }
 

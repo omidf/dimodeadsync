@@ -11,7 +11,7 @@
 //! returning is free, and the cache is bounded so a long browse cannot grow
 //! without limit.
 
-use deadsync_net as network;
+use crate::network;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -392,7 +392,7 @@ fn ensure_worker(runtime: &mut RuntimeState) {
             }
         });
     if spawn.is_err() {
-        log::warn!("Could not start the pack page worker; detail pages will list no songs.");
+        deadlib_log::warn!("Could not start the pack page worker; detail pages will list no songs.");
         return;
     }
     runtime.sender = Some(jobs_tx);

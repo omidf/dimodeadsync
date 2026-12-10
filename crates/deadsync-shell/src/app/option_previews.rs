@@ -5,15 +5,16 @@
 //! survive screen exits; only unneeded entries are evicted while browsing options.
 //! Existing session textures are borrowed and never counted as eviction candidates.
 
-use deadlib_assets::AssetManager;
+use crate::graphics::RenderAssets;
+use crate::player_options::PlayerOptionsState;
 use deadlib_render::Backend;
 use deadlib_render_core::SamplerDesc;
 use deadsync_assets::noteskin::{self, Noteskin, Style};
 use deadsync_noteskin::pack::InstalledPack;
-use deadsync_theme_simply_love::screens::player_options::{
-    self, NoteskinPreviewPriority, NoteskinPreviewRequest, State,
+use deadsync_theme::player_options::{
+    NoteskinPreviewPriority, NoteskinPreviewRequest,
 };
-use image::RgbaImage;
+use deadlib_image::RgbaImage;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 
@@ -40,14 +41,14 @@ impl Runtime {
             return;
         }
         self.parts = parts;
-        self.textures = player_options::noteskin_preview_textures(&self.skin, parts);
+        self.textures = PlayerOptionsState::noteskin_preview_textures(&self.skin, parts);
         self.components.clear();
         for part in 0..11 {
             let bit = 1 << part;
             if parts & bit != 0 {
                 self.components.push((
                     bit,
-                    player_options::noteskin_preview_textures(&self.skin, bit)
+                    PlayerOptionsState::noteskin_preview_textures(&self.skin, bit)
                         .into_iter()
                         .map(|(key, _)| key)
                         .collect(),
@@ -56,7 +57,7 @@ impl Runtime {
         }
     }
 
-    fn ready_parts(&self, assets: &AssetManager) -> u16 {
+    fn ready_parts(&self, assets: &RenderAssets) -> u16 {
         self.components
             .iter()
             .filter(|(_, textures)| {
@@ -119,21 +120,24 @@ impl Service {
 
     pub(super) fn update(
         &mut self,
-        state: &mut State,
-        assets: &mut AssetManager,
+        state: &mut PlayerOptionsState,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
     ) {
-        let cols = player_options::take_noteskin_preview_requests(state, &mut self.requests);
+        let Some(cols) = state.take_noteskin_requests(&mut self.requests)
+        else {
+            self.idle();
+            return;
+        };
         self.update_cache(cols, assets, backend);
-        player_options::retain_noteskin_previews(state, &self.requests);
+        state.retain_noteskin_previews(&self.requests);
         for request in &self.requests {
             if request.priority == NoteskinPreviewPriority::Nearby {
                 continue;
             }
             let ready = self.runtimes.get(&request.name);
             let parts = ready.map_or(0, |runtime| runtime.ready_parts(assets));
-            player_options::set_noteskin_preview(
-                state,
+            state.set_noteskin_preview(
                 &request.name,
                 parts,
                 ready.map(|runtime| runtime.skin.clone()),
@@ -141,7 +145,7 @@ impl Service {
         }
     }
 
-    fn update_cache(&mut self, cols: usize, assets: &mut AssetManager, backend: &mut Backend) {
+    fn update_cache(&mut self, cols: usize, assets: &mut RenderAssets, backend: &mut Backend) {
         let catalog = noteskin::pack_catalog();
         let changed = self.cols != cols
             || self
@@ -210,7 +214,7 @@ impl Service {
         }
     }
 
-    fn next_work(&mut self, assets: &AssetManager) -> Option<Work> {
+    fn next_work(&mut self, assets: &RenderAssets) -> Option<Work> {
         for request in &self.requests {
             let runtime = self.runtimes.get_mut(&request.name);
             let loaded = runtime.as_ref().map_or(0, |runtime| runtime.loaded_parts);
@@ -271,7 +275,7 @@ impl Service {
                     .map(Ready::Skin),
                     Work::Texture(key, model) => decode(&key, model),
                 };
-                log::debug!(
+                deadlib_log::debug!(
                     "Options preview {kind} prepared in {:.1}ms",
                     started.elapsed().as_secs_f64() * 1000.0
                 );
@@ -293,7 +297,7 @@ impl Service {
         }
     }
 
-    fn poll(&mut self, assets: &mut AssetManager, backend: &mut Backend) {
+    fn poll(&mut self, assets: &mut RenderAssets, backend: &mut Backend) {
         // Poll every slot so a slow background choice cannot hold up a ready
         // focused choice. Consume at most one result/upload per frame.
         let Some((index, result)) = self
@@ -364,7 +368,7 @@ impl Service {
                 let bytes = texture_bytes(&image, sampler);
                 if !self.make_room(bytes, self.visible_textures.contains(key), assets, backend) {
                     self.deferred_textures.insert(key.clone());
-                    log::debug!("Deferring native preview '{key}': visible texture budget is full");
+                    deadlib_log::debug!("Deferring native preview '{key}': visible texture budget is full");
                     return;
                 }
                 match assets.update_texture_for_key_with_sampler(backend, key, &image, sampler) {
@@ -377,7 +381,7 @@ impl Service {
                             },
                         );
                         self.resident_bytes += bytes;
-                        log::debug!(
+                        deadlib_log::debug!(
                             "Options preview cache: {} runtimes, {} textures, {:.1} MiB budgeted",
                             self.runtimes.len(),
                             self.resident.len(),
@@ -413,7 +417,7 @@ impl Service {
         &mut self,
         bytes: usize,
         visible: bool,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
     ) -> bool {
         while self.resident_bytes.saturating_add(bytes) > TEXTURE_BUDGET {
@@ -449,7 +453,7 @@ impl Service {
                 key
             }
         };
-        log::warn!("Cannot prepare options preview '{key}': {error}");
+        deadlib_log::warn!("Cannot prepare options preview '{key}': {error}");
     }
 }
 
@@ -500,10 +504,7 @@ fn decode(key: &str, model: bool) -> Result<Ready, String> {
         return Ok(Ready::Texture(generated.image, generated.sampler));
     }
     let job = deadsync_assets::textures::texture_decode_job(key, model);
-    let reader = image::ImageReader::open(&job.path)
-        .and_then(|reader| reader.with_guessed_format())
-        .map_err(|e| e.to_string())?;
-    let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
+    let (width, height) = deadlib_assets::texture_source_size(&job.path).map_err(|e| e.to_string())?;
     if u64::from(width)
         .saturating_mul(u64::from(height))
         .saturating_mul(4)
@@ -535,7 +536,6 @@ mod tests {
     fn loose_preview_uploads() {
         use std::fs;
         use std::time::{Duration, Instant};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
         let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
@@ -572,16 +572,21 @@ return Def.Sprite {
         .unwrap();
         for button in ["Left", "Down", "Up", "Right"] {
             for quant in deadsync_noteskin::Quantization::ALL {
-                RgbaImage::from_pixel(8, 8, image::Rgba([255; 4]))
+                image::RgbaImage::from_pixel(8, 8, image::Rgba([255; 4]))
                     .save(skin.join(format!("{button} {}.png", quant.color_name())))
                     .unwrap();
             }
         }
         for name in ["other", "unused"] {
-            RgbaImage::from_pixel(8, 8, image::Rgba([255; 4]))
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([255; 4]))
                 .save(skin.join(format!("{name}.png")))
                 .unwrap();
         }
+        let tile = root.join("assets/graphics/alternate-tile.png");
+        fs::create_dir_all(tile.parent().unwrap()).unwrap();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([1, 2, 3, 255]))
+            .save(tile)
+            .unwrap();
         let dirs = deadsync_config::dirs::AppDirs {
             data_dir: root.clone(),
             exe_dir: root.clone(),
@@ -591,13 +596,12 @@ return Def.Sprite {
         let paths = dirs.asset_paths(None);
         assert!(deadsync_assets::textures::initial_texture_jobs([], &paths, |_| false).is_empty());
         deadsync_assets::init_paths(paths).unwrap();
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .unwrap();
-        #[expect(deprecated, reason = "hidden upload fixture needs no event loop")]
         let window = event_loop
-            .create_window(winit::window::Window::default_attributes().with_visible(false))
+            .create_window(deadlib_window::window::Window::default_attributes().with_visible(false))
             .unwrap();
         let mut backend = deadlib_render::create_backend(
             deadlib_render_core::BackendType::Software,
@@ -609,7 +613,24 @@ return Def.Sprite {
             false,
         )
         .unwrap();
-        let mut assets = AssetManager::new();
+        let mut assets = RenderAssets::new();
+        deadsync_assets::load_initial_assets(
+            &mut assets,
+            &mut backend,
+            deadlib_assets::AssetManifest {
+                fonts: &[],
+                textures: [deadlib_assets::texture_asset("alternate-tile.png")],
+                embedded_pngs: &[],
+                texture_needs_repeat_sampler: |key| key == "alternate-tile.png",
+            },
+        )
+        .unwrap();
+        let tile = assets.texture_context().bind_texture("alternate-tile.png").unwrap();
+        let Some(deadlib_render::Texture::Software(texture)) = assets.textures().get(&tile.handle)
+        else {
+            panic!("alternate tile did not reach the software backend");
+        };
+        assert_eq!(texture.image.get_pixel(0, 0).0, [1, 2, 3, 255]);
         let mut service = Service::default();
         service.requests.push(NoteskinPreviewRequest {
             name: Arc::from("startup-fixture"),
@@ -658,11 +679,10 @@ return Def.Sprite {
         )
         .unwrap();
         full.for_each_slot(|slot| {
-            deadsync_assets::textures::ensure_texture_for_key(
+            deadsync_assets::textures::ensure_native_texture_for_key(
                 &mut assets,
                 &mut backend,
                 slot.texture_key(),
-                |_| false,
             );
         });
         assert!(assets.has_uploaded_texture_key(other));

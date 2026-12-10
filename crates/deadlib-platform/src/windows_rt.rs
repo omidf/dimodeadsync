@@ -1,16 +1,16 @@
-use log::{debug, warn};
-use std::ffi::c_void;
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::Performance;
-use windows::Win32::System::Threading::{
+pub use deadlib_os::host_time::{
+    current_qpc_nanos, now_nanos as current_host_nanos, qpc_ticks_to_nanos,
+};
+use deadlib_log::{debug, warn};
+use std::{ffi::c_void, io};
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows_sys::Win32::System::Threading::{
     self, AVRT_PRIORITY, AVRT_PRIORITY_CRITICAL, AVRT_PRIORITY_HIGH, AVRT_PRIORITY_NORMAL,
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_ABOVE_NORMAL,
     THREAD_PRIORITY_HIGHEST,
 };
-use windows::core::w;
-
-static QPC_FREQ_HZ: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(qpc_freq_hz);
+use windows_sys::{core::PCWSTR, w};
 
 #[derive(Clone, Copy)]
 pub enum ThreadRole {
@@ -23,7 +23,7 @@ pub enum ThreadRole {
 struct ThreadProfile {
     label: &'static str,
     task_name: &'static str,
-    mmcss_task: windows::core::PCWSTR,
+    mmcss_task: PCWSTR,
     mmcss_priority: AVRT_PRIORITY,
     fallback_priority: THREAD_PRIORITY,
     fallback_label: &'static str,
@@ -86,7 +86,8 @@ impl Drop for ThreadPolicyGuard {
         // `AvSetMmThreadCharacteristicsW` call in `boost_current_thread`, so it is
         // a live MMCSS handle owned by this guard and can be reverted exactly once.
         unsafe {
-            if let Err(e) = Threading::AvRevertMmThreadCharacteristics(handle) {
+            if Threading::AvRevertMmThreadCharacteristics(handle) == 0 {
+                let e = io::Error::last_os_error();
                 warn!("Failed to leave MMCSS thread class: {e}");
             }
         }
@@ -110,7 +111,7 @@ impl ThreadPolicyGuard {
     pub fn into_mmcss_token(mut self) -> usize {
         self.mmcss_handle
             .take()
-            .map(|handle| handle.0 as usize)
+            .map(|handle| handle as usize)
             .unwrap_or(0)
     }
 }
@@ -124,8 +125,9 @@ pub fn restore_thread_policy_token(token: usize) {
     // handle captured by `ThreadPolicyGuard::into_mmcss_token`, and this call
     // consumes that handle exactly once when the input crate's guard drops.
     unsafe {
-        let handle = HANDLE(token as *mut c_void);
-        if let Err(e) = Threading::AvRevertMmThreadCharacteristics(handle) {
+        let handle = token as *mut c_void;
+        if Threading::AvRevertMmThreadCharacteristics(handle) == 0 {
+            let e = io::Error::last_os_error();
             warn!("Failed to leave MMCSS thread class: {e}");
         }
     }
@@ -137,7 +139,8 @@ fn apply_fallback_priority(profile: ThreadProfile) {
     // thread, and `profile.fallback_priority` is one of the documented Win32
     // constants accepted by `SetThreadPriority`.
     unsafe {
-        if let Err(e) = SetThreadPriority(GetCurrentThread(), profile.fallback_priority) {
+        if SetThreadPriority(GetCurrentThread(), profile.fallback_priority) == 0 {
+            let e = io::Error::last_os_error();
             warn!(
                 "Failed to set Windows thread priority for {} to {}: {e}",
                 profile.label, profile.fallback_label
@@ -181,73 +184,35 @@ pub fn boost_current_thread(role: ThreadRole) -> ThreadPolicyGuard {
     // points to a live local that Win32 fills before returning.
     let mmcss =
         unsafe { Threading::AvSetMmThreadCharacteristicsW(profile.mmcss_task, &mut task_index) };
-    match mmcss {
-        Ok(handle) => {
-            // SAFETY: `handle` was returned by
-            // `AvSetMmThreadCharacteristicsW` above and remains valid until this
-            // thread leaves the MMCSS class or the guard drops.
-            unsafe {
-                if let Err(e) = Threading::AvSetMmThreadPriority(handle, profile.mmcss_priority) {
-                    warn!(
-                        "Failed to set MMCSS priority for {} (task '{}'): {e}",
-                        profile.label, profile.task_name
-                    );
-                } else {
-                    debug!(
-                        "Applied MMCSS thread policy for {} (task='{}', task_index={})",
-                        profile.label, profile.task_name, task_index
-                    );
-                }
-            }
-            ThreadPolicyGuard {
-                mmcss_handle: Some(handle),
+    if !mmcss.is_null() {
+        let handle = mmcss;
+        // SAFETY: `handle` was returned by
+        // `AvSetMmThreadCharacteristicsW` above and remains valid until this
+        // thread leaves the MMCSS class or the guard drops.
+        unsafe {
+            if Threading::AvSetMmThreadPriority(handle, profile.mmcss_priority) == 0 {
+                let e = io::Error::last_os_error();
+                warn!(
+                    "Failed to set MMCSS priority for {} (task '{}'): {e}",
+                    profile.label, profile.task_name
+                );
+            } else {
+                debug!(
+                    "Applied MMCSS thread policy for {} (task='{}', task_index={})",
+                    profile.label, profile.task_name, task_index
+                );
             }
         }
-        Err(e) => {
-            warn!(
-                "Failed to enter MMCSS for {} (task '{}'): {e}. Falling back to {}.",
-                profile.label, profile.task_name, profile.fallback_label
-            );
-            apply_fallback_priority(profile);
-            ThreadPolicyGuard { mmcss_handle: None }
+        ThreadPolicyGuard {
+            mmcss_handle: Some(handle),
         }
+    } else {
+        let e = io::Error::last_os_error();
+        warn!(
+            "Failed to enter MMCSS for {} (task '{}'): {e}. Falling back to {}.",
+            profile.label, profile.task_name, profile.fallback_label
+        );
+        apply_fallback_priority(profile);
+        ThreadPolicyGuard { mmcss_handle: None }
     }
-}
-
-#[inline(always)]
-fn qpc_freq_hz() -> Option<u64> {
-    // SAFETY: `QueryPerformanceFrequency` writes into a valid stack local and does
-    // not retain the pointer after the call returns.
-    unsafe {
-        let mut hz = 0i64;
-        Performance::QueryPerformanceFrequency(&mut hz).ok()?;
-        u64::try_from(hz).ok().filter(|hz| *hz > 0)
-    }
-}
-
-#[inline(always)]
-#[must_use]
-pub fn qpc_ticks_to_nanos(ticks: u64) -> Option<u64> {
-    let hz = (*QPC_FREQ_HZ)?;
-    ((u128::from(ticks) * 1_000_000_000u128) / u128::from(hz))
-        .try_into()
-        .ok()
-}
-
-#[inline(always)]
-#[must_use]
-pub fn current_qpc_nanos() -> Option<u64> {
-    // SAFETY: `QueryPerformanceCounter` writes into a valid stack local and does
-    // not retain the pointer after the call returns.
-    unsafe {
-        let mut ticks = 0i64;
-        Performance::QueryPerformanceCounter(&mut ticks).ok()?;
-        qpc_ticks_to_nanos(u64::try_from(ticks).ok()?)
-    }
-}
-
-#[inline(always)]
-#[must_use]
-pub fn current_host_nanos() -> u64 {
-    current_qpc_nanos().unwrap_or(0)
 }

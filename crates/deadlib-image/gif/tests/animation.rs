@@ -82,6 +82,25 @@ fn offsets_transparency_background_and_previous() {
 }
 
 #[test]
+fn offscreen_render_validates_before_applying_pending_disposal() {
+    let mut compositor = Compositor::new(&header()).unwrap();
+    let visible = frame(0, 0, 4, 3, 1, Disposal::Previous);
+    let drawn = rgba(&[1; 12], [0; 4]);
+    assert_eq!(compositor.render(&visible).unwrap().rgba, drawn);
+
+    let mut offscreen = frame(4, 0, 4, 3, 255, Disposal::Previous);
+    assert!(matches!(
+        compositor.render(&offscreen),
+        Err(Error::Invalid("pixel index outside active palette"))
+    ));
+    assert_eq!(compositor.pixels(), drawn);
+    offscreen.indices.fill(1);
+    let rendered = compositor.render(&offscreen).unwrap();
+    assert_eq!(rendered.rgba, rgba(&[0; 12], [0; 4]));
+    assert_eq!(rendered.control, offscreen.control);
+}
+
+#[test]
 fn consecutive_previous_first_previous_local_palette_clipping_and_timing() {
     let mut c = Compositor::new(&header()).unwrap();
     let first = frame(0, 0, 4, 3, 1, Disposal::Previous);
@@ -90,6 +109,11 @@ fn consecutive_previous_first_previous_local_palette_clipping_and_timing() {
     assert_eq!(
         c.render(&second).unwrap().rgba,
         rgba(&[0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 2, 2], [0; 4])
+    );
+    let same_clipped_rect = frame(2, 1, 2, 2, 3, Disposal::Previous);
+    assert_eq!(
+        c.render(&same_clipped_rect).unwrap().rgba,
+        rgba(&[0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 3, 3], [0; 4])
     );
     let mut third = frame(3, 2, 1, 1, 0, Disposal::Unspecified);
     third.local_palette = Some(vec![[23, 24, 25], [3, 4, 5]]);
@@ -107,6 +131,7 @@ fn consecutive_previous_first_previous_local_palette_clipping_and_timing() {
 struct Font;
 impl TextRasterizer for Font {
     fn rasterize(&mut self, ch: u8, _w: u8, _h: u8, mask: &mut [u8]) -> Result<(), Error> {
+        assert!(mask.iter().all(|&pixel| pixel == 0));
         if ch != b' ' {
             mask[0] = 1;
         }
@@ -151,6 +176,50 @@ fn repeated_text_uses_active_palette_without_allocation_churn() {
         });
     }
 }
+
+#[test]
+fn rasterizer_error_leaves_canvas_and_disposal_pending() {
+    struct FailingFont;
+    impl TextRasterizer for FailingFont {
+        fn rasterize(&mut self, ch: u8, _w: u8, _h: u8, mask: &mut [u8]) -> Result<(), Error> {
+            mask.fill(1);
+            if ch == b'B' {
+                return Err(Error::Invalid("font failed"));
+            }
+            Ok(())
+        }
+    }
+
+    let mut compositor = Compositor::new(&header()).unwrap();
+    compositor
+        .render(&frame(0, 0, 4, 3, 1, Disposal::Previous))
+        .unwrap();
+    let text = PlainText {
+        left: 3,
+        top: 2,
+        width: 4,
+        height: 2,
+        cell_width: 2,
+        cell_height: 2,
+        foreground_index: 2,
+        background_index: 0,
+        control: None,
+        data: vec![b"A".to_vec(), b"B".to_vec()],
+    };
+    assert!(matches!(
+        compositor.render_text(&text, &mut FailingFont),
+        Err(Error::Invalid("font failed"))
+    ));
+    assert_eq!(compositor.pixels(), rgba(&[1; 12], [0; 4]));
+    assert_eq!(
+        compositor
+            .render(&frame(0, 0, 1, 1, 3, Disposal::Keep))
+            .unwrap()
+            .rgba,
+        rgba(&[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0; 4])
+    );
+}
+
 #[test]
 fn extensions_roundtrip_scope_and_text_rendering() {
     let mut g = Gif::new(header());
@@ -251,6 +320,118 @@ fn missing_and_external_palette() {
         ),
     ] {
         assert_eq!(e.loop_count(), Some(count));
+    }
+}
+
+#[test]
+fn owned_canvas_reuses_pixels_and_keeps_the_current_display() {
+    let mut compositor = Compositor::new(&header()).unwrap();
+    compositor
+        .render(&frame(1, 1, 2, 2, 2, Disposal::Background))
+        .unwrap();
+    let expected = compositor.pixels().to_vec();
+    let pointer = compositor.pixels().as_ptr();
+    let (image, churn) = alloc::measure(|| compositor.into_image());
+    assert_eq!((churn.allocs, churn.reallocs), (0, 0));
+    image.validate().unwrap();
+    assert_eq!((image.width, image.height), (4, 3));
+    assert_eq!((image.color_type, image.bit_depth), (ColorType::Rgba, 8));
+    let Samples::U8(pixels) = image.samples else {
+        panic!("RGBA8 canvas must have byte samples");
+    };
+    assert_eq!(pixels.as_ptr(), pointer);
+    assert_eq!(pixels, expected);
+}
+
+#[test]
+fn global_external_and_mutated_local_palettes_survive_reset() {
+    for global in [false, true] {
+        let mut header = Header::new(2, 1);
+        if global {
+            header.global_palette = Some(vec![[11, 12, 13], [21, 22, 23]]);
+        }
+        let mut compositor = Compositor::with_options(
+            &header,
+            CompositeOptions {
+                background: Background::Transparent,
+                external_palette: Some(vec![[31, 32, 33], [41, 42, 43]]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = if global {
+            [11, 12, 13, 255, 21, 22, 23, 255]
+        } else {
+            [31, 32, 33, 255, 41, 42, 43, 255]
+        };
+        let mut frame = Frame::new(2, 1, vec![0, 1]);
+        assert_eq!(compositor.render(&frame).unwrap().rgba, expected);
+
+        frame.local_palette = Some(vec![[51, 52, 53], [61, 62, 63]]);
+        assert_eq!(
+            compositor.render(&frame).unwrap().rgba,
+            [51, 52, 53, 255, 61, 62, 63, 255]
+        );
+        frame.local_palette.as_mut().unwrap()[1] = [71, 72, 73];
+        assert_eq!(
+            compositor.render(&frame).unwrap().rgba,
+            [51, 52, 53, 255, 71, 72, 73, 255]
+        );
+
+        frame.local_palette = None;
+        assert_eq!(compositor.render(&frame).unwrap().rgba, expected);
+        compositor.reset();
+        assert_eq!(compositor.pixels(), [0; 8]);
+        assert_eq!(compositor.render(&frame).unwrap().rgba, expected);
+    }
+}
+
+#[test]
+fn uniform_and_mixed_rows_preserve_transparency_and_clipping() {
+    for width in [1u16, 15, 16, 17, 31, 32, 33, 255, 256, 257] {
+        for different in [None, Some(0), Some(width / 2), Some(width - 1)] {
+            for (colors, transparent) in [
+                (4, None),
+                (4, Some(1)),
+                (4, Some(2)),
+                (2, None),
+                (2, Some(0)),
+                (2, Some(1)),
+            ] {
+                let mut h = header();
+                h.global_palette.as_mut().unwrap().truncate(colors);
+                h.width = width + 2;
+                h.height = 4;
+                let mut f = frame(2, 2, width + 3, 3, 1, Disposal::Keep);
+                f.control.as_mut().unwrap().transparent_index = transparent;
+                let stride = f.width as usize;
+                f.indices[stride..2 * stride].fill(if colors == 2 { 0 } else { 2 });
+                if let Some(column) = different {
+                    f.indices[column as usize] = if colors == 2 { 0 } else { 3 };
+                }
+                let background = [5, 6, 7, 8];
+                let mut expected = vec![background; h.width as usize * h.height as usize];
+                for y in 2..h.height as usize {
+                    for x in 2..h.width as usize {
+                        let index = f.indices[(y - 2) * stride + x - 2];
+                        if Some(index) != transparent {
+                            let color = h.global_palette.as_ref().unwrap()[index as usize];
+                            expected[y * h.width as usize + x] =
+                                [color[0], color[1], color[2], 255];
+                        }
+                    }
+                }
+                let mut compositor = Compositor::with_options(
+                    &h,
+                    CompositeOptions {
+                        background: Background::Color(background),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(compositor.render(&f).unwrap().rgba, expected.as_flattened());
+            }
+        }
     }
 }
 

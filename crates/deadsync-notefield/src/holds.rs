@@ -1,4 +1,5 @@
 use crate::feedback::{hold_glow_color, itg_actor_glow_alpha};
+use crate::note_animation::{NoteAnimationSamples, NoteFrameClock};
 use crate::style::*;
 use crate::transforms::{
     NoteAlphaParams, NoteAppearanceCache, appearance_needs_rows, appearance_note_alpha_glow_cached,
@@ -12,7 +13,7 @@ use deadsync_core::song_time::SongTimeNs;
 use deadsync_core::{input::MAX_COLS, note::NoteType};
 use deadsync_gameplay::let_go_head_beat as gameplay_let_go_head_beat;
 use deadsync_noteskin::{HoldVisuals, NoteAnimPart, NoteskinSlot};
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HoldAnimParts {
@@ -84,9 +85,16 @@ pub(crate) struct HoldPathSample {
     pub arrow_px: f32,
     pub position_offset: [f32; 3],
     pub spline_derivative: [f32; 3],
+    pub rotation_y_deg: Option<f32>,
     pub spline_absolute: bool,
     pub spline_step: f32,
     pub cap_step: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StaticHoldBodyPosition {
+    pub center_x: f32,
+    pub world_z: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -99,6 +107,7 @@ struct HoldPathEndpoint {
 /// Canonical body and cap inputs after concrete noteskin/state resolution.
 #[derive(Debug)]
 pub(crate) struct HoldBodyCapRequest<'a, S> {
+    pub animation: Option<&'a NoteAnimationSamples>,
     pub body_slot: Option<&'a S>,
     pub top_cap_slot: Option<&'a S>,
     pub bottom_cap_slot: Option<&'a S>,
@@ -124,6 +133,8 @@ pub(crate) struct HoldBodyCapRequest<'a, S> {
     pub appearance: NoteAlphaParams,
     pub appearance_cache: NoteAppearanceCache,
     pub use_legacy_sprites: bool,
+    /// Legacy sprite bodies with constant position, no twist, and full alpha.
+    pub static_body_position: Option<StaticHoldBodyPosition>,
     pub rotation_y_deg: f32,
     pub twirl: f32,
     pub depth_test: bool,
@@ -134,6 +145,27 @@ pub(crate) struct HoldBodyCapRequest<'a, S> {
 }
 
 impl<S> Copy for HoldBodyCapRequest<'_, S> {}
+
+impl<S> HoldBodyCapRequest<'_, S> {
+    fn path_rotation(&self, sample: HoldPathSample) -> f32 {
+        sample.rotation_y_deg.unwrap_or_else(|| {
+            self.rotation_y_deg + visual_note_rotation_y(sample.adjusted_travel, self.twirl)
+        })
+    }
+}
+
+impl<S: NoteskinSlot> HoldBodyCapRequest<'_, S> {
+    #[inline]
+    fn part_uv(&self, slot: &S, phase: f32, translation: [f32; 2], is_model: bool) -> [f32; 4] {
+        let uv_elapsed = if is_model { phase } else { self.elapsed_s };
+        let clock = NoteFrameClock::Phase(phase);
+        if let Some(animation) = self.animation {
+            animation.uv(slot, clock, uv_elapsed, Some(translation))
+        } else {
+            clock.sample_uv(slot, uv_elapsed, Some(translation))
+        }
+    }
+}
 
 impl<S> Clone for HoldBodyCapRequest<'_, S> {
     fn clone(&self) -> Self {
@@ -553,6 +585,7 @@ fn compose_hold_sprite<S, F>(
     // directed coordinates used by ITGmania's hold strips via explicit flips.
     let [u0, v0, u1, v1] = pass.uv;
     let mut sprite = FlatSprite {
+        vertex_color_encoding: Default::default(),
         center: pass.center,
         world_z: pass.world_z,
         size: pass.size,
@@ -627,17 +660,16 @@ where
         return RenderedHoldBody::default();
     }
 
-    let body_frame = body_slot.frame_index_from_phase(request.body_phase);
     let scale = request.target_arrow_px / 64.0;
     let segment_height = (texture_height * scale).max(f32::EPSILON);
     let is_model = body_slot.model().is_some();
-    let uv_elapsed = if is_model {
-        request.body_phase
-    } else {
-        request.elapsed_s
-    };
     let body_uv = maybe_flip_uv_vert(
-        body_slot.uv_for_note_at(body_frame, uv_elapsed, request.body_uv_translation),
+        request.part_uv(
+            body_slot,
+            request.body_phase,
+            request.body_uv_translation,
+            is_model,
+        ),
         request.body_flipped,
     );
     let visible_top_distance = clipped_top - request.y_head;
@@ -789,6 +821,8 @@ where
     P: Fn(f32) -> HoldPathSample,
 {
     let [u0, u1, v_top, v_bottom] = uv;
+    let width = scale_hold_part(slot.source_size(), request.target_arrow_px)[0];
+    let static_rotation_y_deg = request.rotation_y_deg + 0.0;
     let mut rendered = RenderedHoldBody::default();
     let mut emitted = 0;
     while phase + SEGMENT_PHASE_EPS < phase_end && emitted < max_segments {
@@ -819,8 +853,26 @@ where
             request.lane_reverse && request.top_anchor_reverse,
         );
         let center_y = f32::midpoint(segment_top, segment_bottom);
-        let sample = sample_path(center_y);
-        let (alpha, glow) = hold_alpha_glow(request, sample);
+        let (center_x, world_z, rotation_y_deg, alpha, glow) =
+            if let Some(position) = request.static_body_position {
+                (
+                    position.center_x,
+                    position.world_z,
+                    static_rotation_y_deg,
+                    1.0,
+                    0.0,
+                )
+            } else {
+                let sample = sample_path(center_y);
+                let (alpha, glow) = hold_alpha_glow(request, sample);
+                (
+                    sample.center_x,
+                    sample.world_z,
+                    request.path_rotation(sample),
+                    alpha,
+                    glow,
+                )
+            };
         if alpha > f32::EPSILON || glow > f32::EPSILON {
             rendered.top = Some(rendered.top.map_or(segment_top, |v| v.min(segment_top)));
             rendered.bottom = Some(
@@ -832,21 +884,17 @@ where
                 draws,
                 HoldSpritePass {
                     slot,
-                    center: [sample.center_x, center_y],
-                    size: [
-                        scale_hold_part(slot.source_size(), request.target_arrow_px)[0],
-                        segment_size,
-                    ],
+                    center: [center_x, center_y],
+                    size: [width, segment_size],
                     uv: [u0, v0, u1, v1],
-                    rotation_y_deg: request.rotation_y_deg
-                        + visual_note_rotation_y(sample.adjusted_travel, request.twirl),
+                    rotation_y_deg,
                     rotation_z_deg: 0.0,
                     diffuse: request.diffuse,
                     alpha,
                     glow,
                     diffuse_z: request.body_z,
                     glow_z: request.glow_z,
-                    world_z: sample.world_z,
+                    world_z,
                 },
                 sprite_source,
             );
@@ -1134,8 +1182,7 @@ where
                             slice_height,
                         ],
                         uv: [u0, slice_v0, u1, slice_v1],
-                        rotation_y_deg: request.rotation_y_deg
-                            + visual_note_rotation_y(center.adjusted_travel, request.twirl),
+                        rotation_y_deg: request.path_rotation(center),
                         rotation_z_deg: 0.0,
                         diffuse: request.diffuse,
                         alpha,
@@ -1212,7 +1259,7 @@ fn append_hold_body_mesh_slice<S: NoteskinSlot>(
             top,
             top_y,
             top.arrow_px * width_ratio * 0.5,
-            request.rotation_y_deg + visual_note_rotation_y(top.adjusted_travel, request.twirl),
+            request.path_rotation(top),
             u0,
             u1,
             v0,
@@ -1245,7 +1292,7 @@ fn append_hold_body_mesh_slice<S: NoteskinSlot>(
         bottom,
         bottom_y,
         bottom.arrow_px * width_ratio * 0.5,
-        request.rotation_y_deg + visual_note_rotation_y(bottom.adjusted_travel, request.twirl),
+        request.path_rotation(bottom),
         u0,
         u1,
         v1,
@@ -1339,16 +1386,15 @@ fn compose_top_cap<S, F, P>(
     {
         return;
     }
-    let frame = slot.frame_index_from_phase(request.top_cap_phase);
     let is_model = slot.model().is_some();
-    let uv_elapsed = if is_model {
-        request.top_cap_phase
-    } else {
-        request.elapsed_s
-    };
     // NoteDisplay::DrawHoldPart flips top/bottom only, including swapped caps.
     let uv = maybe_flip_uv_vert(
-        slot.uv_for_note_at(frame, uv_elapsed, request.top_cap_uv_translation),
+        request.part_uv(
+            slot,
+            request.top_cap_phase,
+            request.top_cap_uv_translation,
+            is_model,
+        ),
         request.body_flipped,
     );
     let [u0, mut v0, u1, mut v1] = uv;
@@ -1370,7 +1416,7 @@ fn compose_top_cap<S, F, P>(
             top,
             cap_top,
             scale_hold_part(slot.source_size(), top.arrow_px)[0] * 0.5,
-            request.rotation_y_deg + visual_note_rotation_y(top.adjusted_travel, request.twirl),
+            request.path_rotation(top),
             u0,
             u1,
             v0,
@@ -1408,8 +1454,7 @@ fn compose_top_cap<S, F, P>(
                 bottom,
                 cap_bottom,
                 scale_hold_part(slot.source_size(), bottom.arrow_px)[0] * 0.5,
-                request.rotation_y_deg
-                    + visual_note_rotation_y(bottom.adjusted_travel, request.twirl),
+                request.path_rotation(bottom),
                 u0,
                 u1,
                 v1,
@@ -1450,8 +1495,7 @@ fn compose_top_cap<S, F, P>(
                 center: center_xy,
                 size: [cap_width, draw_height],
                 uv: [u0, v0, u1, v1],
-                rotation_y_deg: request.rotation_y_deg
-                    + visual_note_rotation_y(center.adjusted_travel, request.twirl),
+                rotation_y_deg: request.path_rotation(center),
                 rotation_z_deg: 0.0,
                 diffuse: request.diffuse,
                 alpha,
@@ -1529,8 +1573,7 @@ fn compose_cap_mesh<S, P>(
                     sample,
                     next_y,
                     scale_hold_part(slot.source_size(), sample.arrow_px)[0] * 0.5,
-                    request.rotation_y_deg
-                        + visual_note_rotation_y(sample.adjusted_travel, request.twirl),
+                    request.path_rotation(sample),
                     u0,
                     u1,
                     v,
@@ -1662,15 +1705,14 @@ fn compose_bottom_cap<S, F, P>(
     {
         return;
     }
-    let frame = slot.frame_index_from_phase(request.bottom_cap_phase);
     let is_model = slot.model().is_some();
-    let uv_elapsed = if is_model {
-        request.bottom_cap_phase
-    } else {
-        request.elapsed_s
-    };
     let uv = maybe_flip_uv_vert(
-        slot.uv_for_note_at(frame, uv_elapsed, request.bottom_cap_uv_translation),
+        request.part_uv(
+            slot,
+            request.bottom_cap_phase,
+            request.bottom_cap_uv_translation,
+            is_model,
+        ),
         request.body_flipped,
     );
     let [u0, base_v0, u1, base_v1] = uv;
@@ -1718,7 +1760,7 @@ fn compose_bottom_cap<S, F, P>(
                 top,
                 draw_top,
                 scale_hold_part(slot.source_size(), top.arrow_px)[0] * 0.5,
-                request.rotation_y_deg + visual_note_rotation_y(top.adjusted_travel, request.twirl),
+                request.path_rotation(top),
                 u0,
                 u1,
                 v0,
@@ -1734,7 +1776,7 @@ fn compose_bottom_cap<S, F, P>(
             bottom,
             draw_bottom,
             scale_hold_part(slot.source_size(), bottom.arrow_px)[0] * 0.5,
-            request.rotation_y_deg + visual_note_rotation_y(bottom.adjusted_travel, request.twirl),
+            request.path_rotation(bottom),
             u0,
             u1,
             v1,
@@ -1774,8 +1816,7 @@ fn compose_bottom_cap<S, F, P>(
                 center: center_xy,
                 size: [cap_width, cap_draw_height],
                 uv: [u0, v0, u1, v1],
-                rotation_y_deg: request.rotation_y_deg
-                    + visual_note_rotation_y(center.adjusted_travel, request.twirl),
+                rotation_y_deg: request.path_rotation(center),
                 rotation_z_deg: 0.0,
                 diffuse: request.diffuse,
                 alpha,
@@ -2077,10 +2118,12 @@ pub(crate) const fn hold_strip_draw(
     z: i16,
 ) -> FlatDraw {
     FlatDraw::TexturedMesh(FlatTexturedMesh {
+        vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::Float,
         environment: None,
         offset: [0.0, 0.0],
         world_z: 0.0,
         local_transform: Matrix4::IDENTITY,
+        direct_affine_placement: true,
         texture: deadlib_present::actors::MeshTexture::Key(texture),
         tint: [1.0, 1.0, 1.0, 1.0],
         glow: [1.0, 1.0, 1.0, 0.0],
@@ -2107,10 +2150,12 @@ pub(crate) const fn hold_strip_glow_draw(
     z: i16,
 ) -> FlatDraw {
     FlatDraw::TexturedMesh(FlatTexturedMesh {
+        vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::Float,
         environment: None,
         offset: [0.0, 0.0],
         world_z: 0.0,
         local_transform: Matrix4::IDENTITY,
+        direct_affine_placement: true,
         texture: deadlib_present::actors::MeshTexture::Key(texture),
         tint: [1.0, 1.0, 1.0, 0.0],
         glow: [1.0, 1.0, 1.0, 1.0],
@@ -2138,10 +2183,12 @@ const fn hold_reusable_strip_draw(
     z: i16,
 ) -> FlatDraw {
     FlatDraw::TexturedMesh(FlatTexturedMesh {
+        vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::Float,
         environment: None,
         offset: [0.0, 0.0],
         world_z: 0.0,
         local_transform: Matrix4::IDENTITY,
+        direct_affine_placement: true,
         texture: deadlib_present::actors::MeshTexture::Key(texture),
         tint: [1.0, 1.0, 1.0, 1.0],
         glow: [1.0, 1.0, 1.0, 0.0],
@@ -2168,10 +2215,12 @@ const fn hold_reusable_strip_glow_draw(
     z: i16,
 ) -> FlatDraw {
     FlatDraw::TexturedMesh(FlatTexturedMesh {
+        vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::Float,
         environment: None,
         offset: [0.0, 0.0],
         world_z: 0.0,
         local_transform: Matrix4::IDENTITY,
+        direct_affine_placement: true,
         texture: deadlib_present::actors::MeshTexture::Key(texture),
         tint: [1.0, 1.0, 1.0, 0.0],
         glow: [1.0, 1.0, 1.0, 1.0],
@@ -2409,6 +2458,7 @@ mod tests {
             ..NoteAlphaParams::default()
         };
         HoldBodyCapRequest {
+            animation: None,
             body_slot: body,
             top_cap_slot: top,
             bottom_cap_slot: bottom,
@@ -2432,6 +2482,7 @@ mod tests {
             appearance,
             appearance_cache: crate::transforms::note_appearance_cache(9.0, 0.0, appearance),
             use_legacy_sprites: true,
+            static_body_position: None,
             rotation_y_deg: 0.0,
             twirl: 0.0,
             depth_test: false,
@@ -2545,6 +2596,7 @@ mod tests {
                 arrow_px: 64.0,
                 position_offset: [12.0, 54.0, 0.05],
                 spline_derivative: derivative,
+                rotation_y_deg: None,
                 ..Default::default()
             };
             let row = hold_path_row(sample, 200.0, 32.0, angle, 0.0, 1.0, 0.5, [1.0; 4]);
@@ -2578,6 +2630,7 @@ mod tests {
         HoldPathSample {
             position_offset: [0.0; 3],
             spline_derivative: [0.0; 3],
+            rotation_y_deg: None,
             spline_absolute: false,
             spline_step: 0.0,
             cap_step: 0.0,
@@ -2611,6 +2664,7 @@ mod tests {
                                 12.0 - base.world_z,
                             ],
                             spline_derivative: [0.0, direction * 200.0, 0.0],
+                            rotation_y_deg: None,
                             spline_absolute: true,
                             spline_step: zoom,
                             arrow_px: 32.0 + spline_y * 0.2,
@@ -2670,6 +2724,7 @@ mod tests {
                             world_z: center[2],
                             position_offset: [0.0, center[1], 0.0],
                             spline_derivative: forward,
+                            rotation_y_deg: None,
                             spline_absolute: true,
                             cap_step: if index == 0 { 0.0 } else { 1.0 },
                             ..straight_path(0.0)
@@ -2711,6 +2766,7 @@ mod tests {
             for zoom in [0.4, 0.7, 1.0] {
                 let sample = HoldPathSample {
                     spline_derivative: derivative,
+                    rotation_y_deg: None,
                     spline_absolute: true,
                     ..straight_path(100.0)
                 };
@@ -2795,6 +2851,104 @@ mod tests {
     }
 
     #[test]
+    fn static_hold_tiles_match_sampled_draws_bitwise() {
+        use std::cell::Cell;
+
+        let mut body = TestSlot::sprite("body");
+        body.def.size = [24, 16];
+        let mut top = TestSlot::sprite("top");
+        top.def.size = [20, 12];
+        let mut bottom = TestSlot::sprite("bottom");
+        bottom.def.size = [28, 12];
+        let mut scratch = HoldMeshScratch::with_columns(0);
+        let appearance = NoteAlphaParams::default();
+        let mut request = body_cap_request(Some(&body), Some(&top), Some(&bottom));
+        request.appearance = appearance;
+        request.appearance_cache = crate::transforms::note_appearance_cache(9.0, 0.0, appearance);
+        request.y_tail = 300.25;
+        request.draw_span = Some((106.25, 299.0));
+        request.draw_bounds = [94.0, 306.5];
+        request.diffuse = [0.25, 0.55, 0.75, 0.75];
+        request.body_uv_translation = [0.125, -0.25];
+        request.rotation_y_deg = -0.0;
+
+        for zoom in [0.5, 1.0, 1.5] {
+            for (reverse, top_anchor) in [(false, false), (true, false), (true, true)] {
+                request.target_arrow_px = 64.0 * zoom;
+                request.lane_reverse = reverse;
+                request.body_flipped = reverse;
+                request.top_anchor_reverse = top_anchor;
+                let position = StaticHoldBodyPosition {
+                    center_x: -112.375 * zoom,
+                    world_z: if reverse { -0.0 } else { 14.25 * zoom },
+                };
+                let calls = Cell::new(0);
+                let sample_path = |y: f32, _| {
+                    calls.set(calls.get() + 1);
+                    HoldPathSample {
+                        adjusted_travel: (y - 104.5) * if reverse { -1.0 } else { 1.0 },
+                        center_x: position.center_x,
+                        world_z: position.world_z,
+                        arrow_px: request.target_arrow_px,
+                        ..HoldPathSample::default()
+                    }
+                };
+                let mut sampled = Vec::new();
+                compose_hold_body_caps(
+                    &mut sampled,
+                    &mut scratch,
+                    request,
+                    &sample_path,
+                    &test_source,
+                );
+                let sampled_calls = calls.replace(0);
+                let mut reused = Vec::new();
+                compose_hold_body_caps(
+                    &mut reused,
+                    &mut scratch,
+                    HoldBodyCapRequest {
+                        static_body_position: Some(position),
+                        ..request
+                    },
+                    &sample_path,
+                    &test_source,
+                );
+                assert_eq!(sampled.len(), reused.len());
+                let mut body_tiles = 0;
+                for (expected, actual) in sampled.iter().zip(&reused) {
+                    let (FlatDraw::Sprite(expected), FlatDraw::Sprite(actual)) = (expected, actual)
+                    else {
+                        panic!("expected a legacy hold sprite");
+                    };
+                    let key = expected.source.texture_key();
+                    body_tiles += usize::from(key == Some("body"));
+                    assert_eq!(actual.source.texture_key(), key);
+                    assert_eq!(
+                        actual.center.map(f32::to_bits),
+                        expected.center.map(f32::to_bits),
+                    );
+                    assert_eq!(actual.size.map(f32::to_bits), expected.size.map(f32::to_bits));
+                    assert_eq!(
+                        actual.uv_rect.map(f32::to_bits),
+                        expected.uv_rect.map(f32::to_bits),
+                    );
+                    assert_eq!(actual.world_z.to_bits(), expected.world_z.to_bits());
+                    assert_eq!(actual.rot_y_deg.to_bits(), expected.rot_y_deg.to_bits());
+                    assert_eq!(actual.tint.map(f32::to_bits), expected.tint.map(f32::to_bits));
+                    assert_eq!(actual.glow.map(f32::to_bits), expected.glow.map(f32::to_bits));
+                    assert_eq!(
+                        (actual.flip_x, actual.flip_y, actual.z),
+                        (expected.flip_x, expected.flip_y, expected.z),
+                    );
+                }
+                assert!(body_tiles > 1);
+                assert!(calls.get() > 0, "caps still sample their endpoints");
+                assert_eq!(sampled_calls, calls.get() + body_tiles);
+            }
+        }
+    }
+
+    #[test]
     fn hold_parts_keep_native_width_and_tile_height() {
         for resolution in [1, 2] {
             let mut body = TestSlot::sprite("body");
@@ -2825,6 +2979,7 @@ mod tests {
                             &|y, _| HoldPathSample {
                                 position_offset: [0.0; 3],
                                 spline_derivative: [0.0; 3],
+                                rotation_y_deg: None,
                                 spline_step: 0.0,
                                 cap_step: 0.0,
                                 arrow_px: 64.0 * zoom,
@@ -2931,6 +3086,7 @@ mod tests {
                     let sample = |y: f32| HoldPathSample {
                         position_offset: [0.0; 3],
                         spline_derivative: [0.0; 3],
+                        rotation_y_deg: None,
                         spline_step: 0.0,
                         cap_step: 0.0,
                         adjusted_travel: (y - 256.0) * zoom,
@@ -3032,6 +3188,7 @@ mod tests {
                 let sample = |y: f32| HoldPathSample {
                     position_offset: [0.0; 3],
                     spline_derivative: [0.0; 3],
+                    rotation_y_deg: None,
                     spline_step: 0.0,
                     cap_step: 0.0,
                     spline_absolute: false,
@@ -3159,6 +3316,7 @@ mod tests {
         let sample = |y: f32| HoldPathSample {
             position_offset: [0.0; 3],
             spline_derivative: [0.0; 3],
+            rotation_y_deg: None,
             spline_step: 0.0,
             cap_step: 0.0,
             spline_absolute: false,
@@ -3195,6 +3353,7 @@ mod tests {
         let sample = HoldPathSample {
             position_offset: [0.0; 3],
             spline_derivative: [0.0; 3],
+            rotation_y_deg: None,
             spline_step: 0.0,
             cap_step: 0.0,
             spline_absolute: false,
@@ -3273,6 +3432,7 @@ mod tests {
         let curved_path = |y: f32| HoldPathSample {
             position_offset: [0.0; 3],
             spline_derivative: [0.0; 3],
+            rotation_y_deg: None,
             spline_step: 0.0,
             cap_step: 0.0,
             spline_absolute: false,
@@ -3335,6 +3495,7 @@ mod tests {
                     HoldPathSample {
                         position_offset: [0.0; 3],
                         spline_derivative: [0.0; 3],
+                        rotation_y_deg: None,
                         spline_step: 0.0,
                         cap_step: 0.0,
                         spline_absolute: false,
@@ -3412,6 +3573,7 @@ mod tests {
         let sample = |y: f32| HoldPathSample {
             position_offset: [0.0; 3],
             spline_derivative: [0.0; 3],
+            rotation_y_deg: None,
             spline_step: 0.0,
             cap_step: 0.0,
             spline_absolute: false,
@@ -4182,6 +4344,7 @@ mod tests {
                 &|y, _| HoldPathSample {
                     position_offset: [0.0; 3],
                     spline_derivative: [0.0; 3],
+                    rotation_y_deg: None,
                     spline_step: 0.0,
                     cap_step: 0.0,
                     adjusted_travel: if reason == "hidden" { 0.0 } else { y },
@@ -4210,6 +4373,8 @@ mod tests {
                     TestSlot::sprite("bottom")
                 };
                 let mut request = body_cap_request(None, Some(&top), Some(&bottom));
+                let animation = NoteAnimationSamples::new();
+                request.animation = Some(&animation);
                 request.y_tail = 80.0;
                 request.body_flipped = flipped;
                 request.lane_reverse = reverse;
@@ -4217,13 +4382,16 @@ mod tests {
                 request.top_cap_uv_translation = [0.01, 0.02];
                 request.bottom_cap_uv_translation = [0.01, 0.02];
                 let mut draws = Vec::new();
-                compose_hold_body_caps(
-                    &mut draws,
-                    &mut HoldMeshScratch::default(),
-                    request,
-                    &|y, _| straight_path(y),
-                    &test_source,
-                );
+                for _ in 0..2 {
+                    draws.clear();
+                    compose_hold_body_caps(
+                        &mut draws,
+                        &mut HoldMeshScratch::default(),
+                        request,
+                        &|y, _| straight_path(y),
+                        &test_source,
+                    );
+                }
                 assert_eq!(draws.len(), 4);
                 let [u0, mut v0, u1, mut v1] = [
                     0.1_f32 + 0.01,
@@ -4445,6 +4613,7 @@ mod tests {
                             &|y, _| HoldPathSample {
                                 position_offset: [0.0; 3],
                                 spline_derivative: [0.0; 3],
+                                rotation_y_deg: None,
                                 spline_step: 0.0,
                                 cap_step: 0.0,
                                 arrow_px: 64.0 * zoom,

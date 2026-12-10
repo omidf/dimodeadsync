@@ -1,5 +1,10 @@
 //! Little-endian, bounded serialization of the shared compiler representation.
-use crate::{Program, bytecode::*, chunk51::Wire};
+use crate::{
+    Error, ErrorKind, Program,
+    bytecode::*,
+    chunk51::Wire,
+    memory::{PackedCode, PackedConstants, PackedDebug},
+};
 use std::mem::size_of;
 
 // Bump for a wire-layout change. Cargo's build identity also invalidates entries
@@ -137,6 +142,18 @@ impl Writer {
         self.count(bytes.len())?;
         self.put(bytes)
     }
+    fn metadata_list(
+        &mut self,
+        metadata: crate::memory::MetadataView<'_>,
+        mut write: impl FnMut(&mut Self, InstructionMetadata) -> Option<()>,
+    ) -> Option<()> {
+        self.u32(u32::try_from(metadata.len()).ok()?)?;
+        for record in metadata.iter() {
+            write(self, record)?;
+        }
+        Some(())
+    }
+
     fn list<T>(
         &mut self,
         values: &[T],
@@ -167,7 +184,7 @@ impl Writer {
         self.u8(u8::from(p.vararg))?;
         self.u8(u8::from(p.compat_arg))?;
         self.upvalues(&p.upvalues)?;
-        self.list(&p.code, |w, i| {
+        self.list(p.code(), |w, i| {
             if OPS.get(i.op as usize) != Some(&i.op) {
                 return None;
             }
@@ -176,15 +193,17 @@ impl Writer {
             w.u16(i.b)?;
             w.u32(i.c)
         })?;
-        self.words(&p.lines)?;
-        self.words(&p.gc_live)?;
-        self.list(&p.gc_maps, |w, mask| {
-            for &word in mask {
-                w.u64(word)?;
-            }
-            Some(())
+        self.metadata_list(p.metadata(), |w, metadata| {
+            w.u32(p.adjust_line(metadata.line))
         })?;
-        self.list(&p.constants, |w, k| match k {
+        self.metadata_list(p.metadata(), |w, metadata| w.u32(metadata.gc_live))?;
+        self.count(p.gc_maps.len())?;
+        for mask in p.gc_maps.iter() {
+            for word in mask {
+                self.u64(word)?;
+            }
+        }
+        self.list(p.constants(), |w, k| match k {
             Constant::Nil => w.u8(0),
             Constant::Boolean(value) => {
                 w.u8(1)?;
@@ -194,9 +213,9 @@ impl Writer {
                 w.u8(2)?;
                 w.u64(value.to_bits())
             }
-            Constant::String(value) => {
+            Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_) => {
                 w.u8(3)?;
-                w.bytes(value)
+                w.bytes(k.string(p.constant_strings())?)
             }
         })?;
         self.list(&p.bindings, |w, binding| {
@@ -205,19 +224,19 @@ impl Writer {
         })?;
         let d = &p.debug;
         self.u16(d.stack)?;
-        for n in d.defined {
+        for n in p.defined {
             self.u32(n)?;
         }
-        self.list(&d.upvalues, |w, name| w.bytes(name))?;
-        self.list(&d.locals, |w, local| {
-            w.bytes(&local.name)?;
+        self.list(d.upvalues(), |w, name| w.bytes(d.name(name)))?;
+        self.list(d.locals(), |w, local| {
+            w.bytes(d.name(&local.name))?;
             w.u32(local.start)?;
             w.u32(local.end)?;
             w.u16(local.register)
         })?;
-        self.list(&d.calls, |w, call| {
+        self.list(d.calls(), |w, call| {
             w.u32(call.pc)?;
-            w.bytes(&call.name)?;
+            w.bytes(p.call_name(call))?;
             w.u8(match call.kind {
                 NameKind::Unknown => 0,
                 NameKind::Local => 1,
@@ -226,12 +245,17 @@ impl Writer {
                 NameKind::Field => 4,
                 NameKind::Method => 5,
             })?;
-            w.u32(call.temporaries.start)?;
-            w.u32(call.temporaries.end)
+            let range = call.temporary_range()?;
+            w.u32(range.start)?;
+            w.u32(range.end)
         })?;
-        self.words(&d.active_lines)?;
-        self.words(&d.hook_lines)?;
-        self.bytes(&d.temporaries)?;
+        self.list(p.debug.active_lines(), |w, line| {
+            w.u32(p.adjust_line(*line))
+        })?;
+        self.metadata_list(p.metadata(), |w, metadata| {
+            w.u32(p.adjust_hook_line(metadata.hook_line))
+        })?;
+        self.bytes(d.temporaries())?;
         self.u8(u8::from(d.native.is_some()))?;
         if let Some(n) = &d.native {
             self.u32(n.source)?;
@@ -296,11 +320,26 @@ impl<'a> Reader<'a> {
         self.charge(bytes.len())?;
         Some(bytes.into())
     }
+    fn debug_name(&mut self, pool: &mut DebugNames) -> Option<DebugName> {
+        let bytes = self.bytes()?;
+        self.charge(bytes.len())?;
+        let before = pool.wide.len();
+        let name = DebugName::store(pool, bytes).ok()?;
+        self.charge((pool.wide.len() - before) * size_of::<std::ops::Range<usize>>())?;
+        Some(name)
+    }
     fn list<T>(
         &mut self,
         minimum: usize,
-        mut read: impl FnMut(&mut Self) -> Option<T>,
+        read: impl FnMut(&mut Self) -> Option<T>,
     ) -> Option<Box<[T]>> {
+        Some(self.list_vec(minimum, read)?.into_boxed_slice())
+    }
+    fn list_vec<T>(
+        &mut self,
+        minimum: usize,
+        mut read: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Option<Vec<T>> {
         let n = self.u32()? as usize;
         if n > (self.bytes.len() - self.position) / minimum {
             return None;
@@ -310,11 +349,71 @@ impl<'a> Reader<'a> {
         for _ in 0..n {
             out.push(read(self)?);
         }
-        Some(out.into_boxed_slice())
+        Some(out)
     }
     fn words(&mut self) -> Option<Box<[u32]>> {
         self.list(4, Self::u32)
     }
+    fn metadata_words(&mut self, count: usize) -> Option<&'a [[u8; 4]]> {
+        if self.u32()? as usize != count {
+            return None;
+        }
+        Some(self.take(count.checked_mul(4)?)?.as_chunks::<4>().0)
+    }
+
+    fn instruction_columns(&mut self) -> Option<(&'a [[u8; 8]], &'a [[u8; 4]], &'a [[u8; 4]])> {
+        let count = self.u32()? as usize;
+        let code = self.take(count.checked_mul(8)?)?.as_chunks::<8>().0;
+        let lines = self.metadata_words(count)?;
+        let live = self.metadata_words(count)?;
+        self.charge(PackedCode::byte_count(count)?)?;
+        Some((code, lines, live))
+    }
+
+    fn packed_instructions(
+        &mut self,
+        code: &[[u8; 8]],
+        lines: &[[u8; 4]],
+        live: &[[u8; 4]],
+        hooks: &[[u8; 4]],
+    ) -> Option<PackedCode> {
+        // Charge the complete overflow storage before constructing it.
+        let extra = lines.iter().zip(hooks).zip(live).try_fold(
+            0usize,
+            |bytes, ((&line, &hook), &map)| {
+                bytes.checked_add(PackedCode::metadata_extra_bytes(
+                    u32::from_le_bytes(line),
+                    u32::from_le_bytes(hook),
+                    u32::from_le_bytes(map),
+                ))
+            },
+        )?;
+        self.charge(extra)?;
+        let mut instructions = PackedCode::default();
+        instructions
+            .try_write(code.len(), |pc| {
+                let [op, a, b0, b1, c0, c1, c2, c3] = code[pc];
+                let op = *OPS.get(op as usize).ok_or_else(|| {
+                    Error::new_static(ErrorKind::Bytecode, 0, "invalid cached opcode")
+                })?;
+                Ok((
+                    Instruction {
+                        op,
+                        a,
+                        b: u16::from_le_bytes([b0, b1]),
+                        c: u32::from_le_bytes([c0, c1, c2, c3]),
+                    },
+                    InstructionMetadata {
+                        line: u32::from_le_bytes(lines[pc]),
+                        hook_line: u32::from_le_bytes(hooks[pc]),
+                        gc_live: u32::from_le_bytes(live[pc]),
+                    },
+                ))
+            })
+            .ok()?;
+        Some(instructions)
+    }
+
     fn upvalues(&mut self) -> Option<Box<[Upvalue]>> {
         self.list(3, |r| {
             let tag = r.u8()?;
@@ -332,22 +431,19 @@ impl<'a> Reader<'a> {
         let vararg = self.boolean()?;
         let compat_arg = self.boolean()?;
         let upvalues = self.upvalues()?;
-        let code = self.list(8, |r| {
-            Some(Instruction {
-                op: *OPS.get(r.u8()? as usize)?,
-                a: r.u8()?,
-                b: r.u16()?,
-                c: r.u32()?,
-            })
-        })?;
-        let lines = self.words()?;
-        let gc_live = self.words()?;
+        let (code, lines, live) = self.instruction_columns()?;
         let gc_maps = self.list(32, |r| Some([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))?;
         let constants = self.list(1, |r| match r.u8()? {
             0 => Some(Constant::Nil),
             1 => Some(Constant::Boolean(r.boolean()?)),
             2 => Some(Constant::Number(f64::from_bits(r.u64()?))),
-            3 => Some(Constant::String(r.boxed()?)),
+            3 => {
+                let bytes = r.bytes()?;
+                r.charge(crate::memory::text::OwnedBytes::allocation_size(
+                    bytes.len(),
+                )?)?;
+                Constant::try_string(bytes).ok()
+            }
             _ => None,
         })?;
         let bindings = self.list(8, |r| {
@@ -358,18 +454,19 @@ impl<'a> Reader<'a> {
         })?;
         let stack = self.u16()?;
         let defined = [self.u32()?, self.u32()?];
-        let names = self.list(4, Self::boxed)?;
-        let locals = self.list(14, |r| {
+        let mut debug_names = DebugNames::default();
+        let mut names = self.list_vec(4, |r| r.debug_name(&mut debug_names))?;
+        let mut locals = self.list_vec(14, |r| {
             Some(DebugLocal {
-                name: r.boxed()?,
+                name: r.debug_name(&mut debug_names)?,
                 start: r.u32()?,
                 end: r.u32()?,
                 register: r.u16()?,
             })
         })?;
-        let calls = self.list(17, |r| {
+        let mut calls = self.list_vec(17, |r| {
             let pc = r.u32()?;
-            let name = r.boxed()?;
+            let name = r.debug_name(&mut debug_names)?;
             let kind = match r.u8()? {
                 0 => NameKind::Unknown,
                 1 => NameKind::Local,
@@ -379,16 +476,30 @@ impl<'a> Reader<'a> {
                 5 => NameKind::Method,
                 _ => return None,
             };
-            Some(DebugCall {
-                pc,
-                name,
-                kind,
-                temporaries: r.u32()?..r.u32()?,
-            })
+            DebugCall::new(pc, name, kind, r.u32()?..r.u32()?)
         })?;
         let active_lines = self.words()?;
-        let hook_lines = self.words()?;
-        let temporaries = self.boxed()?;
+        let hooks = self.metadata_words(code.len())?;
+        let instructions = self.packed_instructions(code, lines, live, hooks)?;
+        let temporaries = self.bytes()?;
+        // The call records start at word alignment. Earlier reader charges
+        // cover the record arrays and names, but not the alignment padding or
+        // the borrowed temporary bytes that will be copied into the block.
+        let prefix = size_of_val(names.as_slice())
+            .checked_add(size_of_val(locals.as_slice()))?
+            .checked_add(size_of_val(debug_names.wide.as_slice()))?;
+        let padding = prefix.checked_next_multiple_of(align_of::<DebugCall>())? - prefix;
+        let covered = prefix
+            .checked_add(size_of_val(calls.as_slice()))?
+            .checked_add(size_of_val(active_lines.as_ref()))?
+            .checked_add(debug_names.bytes.len())?;
+        let packed = covered
+            .checked_add(padding)?
+            .checked_add(temporaries.len())?;
+        if packed > u32::MAX as usize {
+            self.charge(size_of::<[usize; 7]>())?;
+        }
+        self.charge(packed.checked_next_multiple_of(size_of::<u32>())? - covered)?;
         let native = if self.boolean()? {
             self.charge(size_of::<NativeDebug>())?;
             Some(Box::new(NativeDebug {
@@ -408,63 +519,63 @@ impl<'a> Reader<'a> {
         } else {
             None
         };
-        Some(Prototype {
-            registers,
-            params,
-            vararg,
-            compat_arg,
-            upvalues,
-            code,
-            lines,
-            gc_live,
-            gc_maps,
-            constants,
-            bindings,
-            debug: DebugInfo {
-                stack,
-                native,
-                defined,
-                upvalues: names,
-                locals,
-                calls,
-                active_lines,
-                hook_lines,
+        let mut storage = PackedDebug::default();
+        storage
+            .try_replace(
+                &mut names,
+                &mut locals,
+                &mut calls,
+                &active_lines,
+                &debug_names,
                 temporaries,
+            )
+            .ok()?;
+        Some(Prototype::new(
+            PrototypeBody {
+                registers,
+                params,
+                vararg,
+                compat_arg,
+                upvalues,
+                instructions,
+                gc_maps: RegisterMaps::Owned(gc_maps),
+                constant_pool: PackedConstants::from_values(constants),
+                bindings,
+                debug: DebugInfo {
+                    stack,
+                    native,
+                    storage,
+                },
+                ..PrototypeBody::default()
             },
-        })
+            defined,
+        ))
     }
 }
 
-fn decoded_bytes(data: &ProgramData) -> usize {
+fn decoded_bytes(data: &ProgramOwner) -> usize {
     let mut bytes = size_of::<ProgramData>()
         + 4 * size_of::<usize>()
-        + data.name.len()
+        + data.name().len()
         + size_of_val(data.sources.as_ref())
         + data.sources.iter().map(|s| s.len()).sum::<usize>()
         + size_of_val(data.prototypes.as_ref());
     for p in &data.prototypes {
-        bytes += size_of_val(p.code.as_ref())
-            + size_of_val(p.lines.as_ref())
-            + size_of_val(p.gc_live.as_ref())
-            + size_of_val(p.gc_maps.as_ref())
+        bytes += p.instructions.heap_bytes()
+            // Cache decoding materializes the full map array.
+            + p.gc_maps.len() * size_of::<[u64; 4]>()
             + size_of_val(p.upvalues.as_ref())
-            + size_of_val(p.constants.as_ref())
+            + size_of_val(p.constants())
+            + p.constant_strings().len()
             + size_of_val(p.bindings.as_ref())
+            // Each pooled debug name occupies its own range. Decoding these
+            // names into separate boxes uses the same byte payload.
             + p.debug.heap_bytes()
             + p.bindings
                 .iter()
                 .map(|b| size_of_val(b.upvalues.as_ref()))
                 .sum::<usize>()
-            + p.constants
-                .iter()
-                .map(|k| {
-                    if let Constant::String(s) = k {
-                        s.len()
-                    } else {
-                        0
-                    }
-                })
-                .sum::<usize>();
+            + p.constants().iter().map(Constant::owned_bytes).sum::<usize>();
     }
     if data.prototypes.iter().any(|p| p.debug.native.is_some()) {
         bytes += data.prototypes.len();
@@ -498,7 +609,7 @@ pub(super) fn encode(
     w.bytes(source)?;
     w.bytes(name)?;
     w.u32(program.data.entry)?;
-    w.bytes(&program.data.name)?;
+    w.bytes(program.data.name())?;
     w.list(&program.data.sources, |w, s| w.bytes(s))?;
     w.list(&program.data.prototypes, Writer::prototype)?;
     w.u32(checksum(&w.bytes))?;
@@ -553,9 +664,9 @@ pub(super) fn decode(
         for (index, p) in prototypes.iter().enumerate() {
             let n = p.debug.native.as_ref()?;
             let w = &n.wire;
-            if w.constants > p.constants.len()
-                || w.names > p.debug.upvalues.len()
-                || w.locals.len() != p.debug.locals.len()
+            if w.constants > p.constants().len()
+                || w.names > p.debug.upvalues().len()
+                || w.locals.len() != p.debug.locals().len()
                 || w.vararg & !7 != 0
                 || (w.vararg & 2 != 0) != p.vararg
                 || (w.vararg & 4 != 0) != p.compat_arg
@@ -578,13 +689,7 @@ pub(super) fn decode(
             return None;
         }
     }
-    let program = Program::try_from_data(ProgramData {
-        prototypes,
-        entry,
-        name: program_name,
-        sources,
-    })
-    .ok()?;
+    let program = Program::try_from_parts(prototypes, entry, program_name, sources).ok()?;
     program.verify().ok()?;
     Some(program)
 }

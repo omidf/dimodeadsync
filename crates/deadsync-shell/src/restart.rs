@@ -1,17 +1,7 @@
 use deadsync_chart::SongData;
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_profile::{PlayStyle, PlayerSide, player_side_index};
-use deadsync_rules::scroll::ScrollSpeedSetting;
-use deadsync_theme_simply_love::screens::SimplyLoveScreen as Screen;
-use deadsync_theme_simply_love::views::ScoreInfo;
-use std::sync::Arc;
-
-pub struct RestartPayload {
-    pub song: Arc<SongData>,
-    pub chart_hashes: [String; MAX_PLAYERS],
-    pub music_rate: f32,
-    pub scroll_speed: [ScrollSpeedSetting; MAX_PLAYERS],
-}
+use crate::ThemeScreen as Screen;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestartPrepareSource {
@@ -40,65 +30,39 @@ pub enum GameplayReloadSource {
     Unavailable,
 }
 
-pub fn restart_payload_from_eval(
-    score_info: &[Option<ScoreInfo>; MAX_PLAYERS],
-) -> Option<RestartPayload> {
-    let mut song = None;
-    let mut chart_hashes = std::array::from_fn(|_| String::new());
-    let mut scroll_speed = [ScrollSpeedSetting::default(); MAX_PLAYERS];
-    let mut music_rate = None;
-
-    for entry in score_info.iter().flatten() {
-        song.get_or_insert_with(|| entry.song.clone());
-        let side = player_side_index(entry.side);
-        chart_hashes[side].clone_from(&entry.chart.short_hash);
-        scroll_speed[side] = entry.speed_mod;
-        if music_rate.is_none() && entry.music_rate.is_finite() && entry.music_rate > 0.0 {
-            music_rate = Some(entry.music_rate);
-        }
-    }
-
-    song.map(|song| RestartPayload {
-        song,
-        chart_hashes,
-        music_rate: music_rate.unwrap_or(1.0),
-        scroll_speed,
-    })
-}
-
-pub const fn gameplay_restart_prepare_source(
+pub fn gameplay_restart_prepare_source(
     screen: Screen,
     gameplay_state_active: bool,
     evaluation_payload_available: bool,
 ) -> RestartPrepareSource {
     if gameplay_state_active {
         RestartPrepareSource::Gameplay
-    } else if matches!(screen, Screen::Evaluation) && evaluation_payload_available {
+    } else if screen == Screen::Evaluation && evaluation_payload_available {
         RestartPrepareSource::Evaluation
     } else {
         RestartPrepareSource::Unavailable
     }
 }
 
-pub const fn practice_restart_prepare_source(
+pub fn practice_restart_prepare_source(
     screen: Screen,
     evaluation_payload_available: bool,
 ) -> RestartPrepareSource {
-    if matches!(screen, Screen::Evaluation) && evaluation_payload_available {
+    if practice_from_eval_allowed(screen, evaluation_payload_available) {
         RestartPrepareSource::Evaluation
     } else {
         RestartPrepareSource::Unavailable
     }
 }
 
-pub const fn gameplay_restart_route(
+pub fn gameplay_restart_route(
     screen: Screen,
     restartable_state: bool,
     gameplay_state_active: bool,
 ) -> GameplayRestartRoute {
     if !restartable_state {
         GameplayRestartRoute::MissingState
-    } else if matches!(screen, Screen::Gameplay) && gameplay_state_active {
+    } else if screen == Screen::Gameplay && gameplay_state_active {
         GameplayRestartRoute::FastGameplayExit
     } else {
         GameplayRestartRoute::Navigate(Screen::Gameplay)
@@ -120,14 +84,14 @@ pub const fn fast_gameplay_restart_plan(
     }
 }
 
-pub const fn gameplay_reload_source(
+pub fn gameplay_reload_source(
     screen: Screen,
     gameplay_state_active: bool,
     evaluation_payload_available: bool,
 ) -> GameplayReloadSource {
     if gameplay_state_active {
         GameplayReloadSource::Gameplay
-    } else if matches!(screen, Screen::Evaluation) && evaluation_payload_available {
+    } else if practice_from_eval_allowed(screen, evaluation_payload_available) {
         GameplayReloadSource::Evaluation
     } else {
         GameplayReloadSource::Unavailable
@@ -135,16 +99,16 @@ pub const fn gameplay_reload_source(
 }
 
 #[inline(always)]
-pub const fn practice_from_eval_allowed(
+pub fn practice_from_eval_allowed(
     screen: Screen,
     evaluation_payload_available: bool,
 ) -> bool {
-    matches!(screen, Screen::Evaluation) && evaluation_payload_available
+    screen == Screen::Evaluation && evaluation_payload_available
 }
 
 #[inline(always)]
-pub const fn practice_reload_allowed(screen: Screen, practice_state_active: bool) -> bool {
-    matches!(screen, Screen::Practice) && practice_state_active
+pub fn practice_reload_allowed(screen: Screen, practice_state_active: bool) -> bool {
+    screen == Screen::Practice && practice_state_active
 }
 
 #[inline(always)]
@@ -184,7 +148,6 @@ pub fn restart_chart_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn restart_steps_preserve_versus_and_collapse_single_side() {
         assert_eq!(

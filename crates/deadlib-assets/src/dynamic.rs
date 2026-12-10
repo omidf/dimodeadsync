@@ -1,8 +1,7 @@
-use crate::open_image_fallback_quiet;
-use deadlib_video as video;
-use image::RgbaImage;
-use log::{debug, warn};
-use rustc_hash::FxHashSet;
+use deadlib_hash::Xxh64;
+use deadlib_image::RgbaImage;
+use deadlib_log::{debug, warn};
+use deadlib_hash::FxHashSet;
 use std::{
     collections::HashSet,
     fs,
@@ -16,7 +15,6 @@ use std::{
     },
     time::Instant,
 };
-use twox_hash::XxHash64;
 
 static BANNER_CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -60,10 +58,10 @@ pub fn dynamic_image_cache_path_for(
 }
 
 fn banner_path_hash(path: &str) -> u64 {
-    let mut hasher = XxHash64::with_seed(0);
+    let mut hasher = Xxh64::with_seed(0);
     let bytes = path.as_bytes();
     let mut start = 0;
-    for index in memchr::memchr_iter(b'\\', bytes) {
+    for index in deadlib_text::bytes::matches(b'\\', bytes) {
         hasher.write(&bytes[start..index]);
         hasher.write(b"/");
         start = index + 1;
@@ -125,21 +123,10 @@ fn read_raw_banner_header(reader: &mut impl Read, file_len: usize) -> Option<(u3
 }
 
 fn validate_raw_banner(reader: &mut impl Read, file_len: usize) -> Option<()> {
-    let (_, _, payload_len) = read_raw_banner_header(reader, file_len)?;
-    // Prewarming only needs to verify the cache. Read every payload byte so
-    // truncation and I/O errors still trigger rebuilding, without owning pixels.
-    let mut remaining = payload_len;
-    if remaining == 0 {
-        return Some(());
-    }
-    // Larger chunks amortize file reads without an image-sized heap allocation.
-    let mut buffer = [0_u8; 64 * 1024];
-    while remaining != 0 {
-        let count = remaining.min(buffer.len());
-        reader.read_exact(&mut buffer[..count]).ok()?;
-        remaining -= count;
-    }
-    Some(())
+    // Prewarming checks the header against the opened file's length, not its
+    // pixels. Payload I/O errors are handled by the full read when the image
+    // is actually loaded, which can then rebuild the cache from its source.
+    read_raw_banner_header(reader, file_len).map(|_| ())
 }
 
 pub fn save_raw_cached_banner_image(cache_path: &Path, rgba: &RgbaImage) -> bool {
@@ -281,16 +268,17 @@ pub fn load_or_build_cached_dynamic_image(
     path: &Path,
     opts: BannerCacheOptions,
     cache_dir: &Path,
-) -> image::ImageResult<RgbaImage> {
+    decode: fn(&Path) -> deadlib_image_io::ImageResult<RgbaImage>,
+) -> deadlib_image_io::ImageResult<RgbaImage> {
     let Some((cache_path, path_hex)) = dynamic_image_cache_path_for(path, opts, cache_dir) else {
-        return build_cached_banner_rgba(path, opts);
+        return decode(path);
     };
 
     if let Some(rgba) = load_cached_banner_image(&cache_path, path) {
         return Ok(rgba);
     }
 
-    let rgba = build_cached_banner_rgba(path, opts)?;
+    let rgba = decode(path)?;
     save_cached_banner_image(&cache_path, &path_hex, &rgba);
     Ok(rgba)
 }
@@ -333,36 +321,26 @@ pub fn ensure_cached_dynamic_image_on_disk(
     path: &Path,
     opts: BannerCacheOptions,
     cache_dir: &Path,
-) -> image::ImageResult<bool> {
+    decode: fn(&Path) -> deadlib_image_io::ImageResult<RgbaImage>,
+) -> deadlib_image_io::ImageResult<bool> {
     let Some((cache_path, path_hex)) = dynamic_image_cache_path_for(path, opts, cache_dir) else {
         return Ok(false);
     };
-    ensure_cached_dynamic_image_at(path, opts, &cache_path, &path_hex)
+    ensure_cached_dynamic_image_at(path, &cache_path, &path_hex, decode)
 }
 
 fn ensure_cached_dynamic_image_at(
     path: &Path,
-    opts: BannerCacheOptions,
     cache_path: &Path,
     path_hex: &str,
-) -> image::ImageResult<bool> {
+    decode: fn(&Path) -> deadlib_image_io::ImageResult<RgbaImage>,
+) -> deadlib_image_io::ImageResult<bool> {
     if with_cached_banner(cache_path, path, validate_raw_banner).is_some() {
         return Ok(false);
     }
-    let rgba = build_cached_banner_rgba(path, opts)?;
+    let rgba = decode(path)?;
     save_cached_banner_image(cache_path, path_hex, &rgba);
     Ok(true)
-}
-
-fn build_cached_banner_rgba(
-    path: &Path,
-    _opts: BannerCacheOptions,
-) -> image::ImageResult<RgbaImage> {
-    if is_dynamic_video_path(path) {
-        return video::load_poster(path)
-            .map_err(|e| image::ImageError::IoError(std::io::Error::other(e)));
-    }
-    Ok(open_image_fallback_quiet(path)?.into_rgba8())
 }
 
 pub enum DynamicImagePrewarmOutcome {
@@ -454,7 +432,10 @@ pub fn dynamic_image_prewarm_workers(job_count: usize) -> usize {
 }
 
 #[inline(always)]
-fn prewarm_one_dynamic_image(job: DynamicImagePrewarmJob) -> DynamicImagePrewarmOutcome {
+fn prewarm_one_dynamic_image(
+    job: DynamicImagePrewarmJob,
+    decode: fn(&Path) -> deadlib_image_io::ImageResult<RgbaImage>,
+) -> DynamicImagePrewarmOutcome {
     let DynamicImagePrewarmJob {
         path,
         opts,
@@ -471,8 +452,10 @@ fn prewarm_one_dynamic_image(job: DynamicImagePrewarmJob) -> DynamicImagePrewarm
 
     let started = Instant::now();
     let cached = cache_location.map_or_else(
-        || ensure_cached_dynamic_image_on_disk(&path, opts, &cache_dir),
-        |location| ensure_cached_dynamic_image_at(&path, opts, &location.path, &location.path_hex),
+        || ensure_cached_dynamic_image_on_disk(&path, opts, &cache_dir, decode),
+        |location| {
+            ensure_cached_dynamic_image_at(&path, &location.path, &location.path_hex, decode)
+        },
     );
     match cached {
         Ok(true) => DynamicImagePrewarmOutcome::Built {
@@ -572,6 +555,7 @@ pub fn prewarm_dynamic_image_jobs_with_progress<F>(
     jobs: Vec<DynamicImagePrewarmJob>,
     duplicate: usize,
     label: &'static str,
+    decode: fn(&Path) -> deadlib_image_io::ImageResult<RgbaImage>,
     progress: &mut F,
 ) where
     F: FnMut(usize, usize, Option<&Path>),
@@ -598,7 +582,7 @@ pub fn prewarm_dynamic_image_jobs_with_progress<F>(
         worker_count,
         |job| {
             let label = job.label;
-            let outcome = prewarm_one_dynamic_image(job);
+            let outcome = prewarm_one_dynamic_image(job, decode);
             DynamicImagePrewarmResult { label, outcome }
         },
         |results| {
@@ -680,7 +664,7 @@ pub fn prewarm_dynamic_image_jobs_with_progress<F>(
 pub fn dedupe_dynamic_keys(keys: Vec<String>) -> Vec<String> {
     let mut keys = keys;
     let mut seen =
-        FxHashSet::<&str>::with_capacity_and_hasher(keys.len(), rustc_hash::FxBuildHasher);
+        FxHashSet::<&str>::with_capacity_and_hasher(keys.len(), deadlib_hash::FxBuildHasher);
     let mut keep = Vec::with_capacity(keys.len());
     keep.extend(keys.iter().map(|key| seen.insert(key.as_str())));
     drop(seen);
@@ -768,7 +752,7 @@ mod tests {
         fn new(name: &str) -> Self {
             let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "deadsync-assets-{name}-{}-{id}",
+                "deadlib-assets-{name}-{}-{id}",
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&path);
@@ -792,7 +776,7 @@ mod tests {
     }
 
     fn write_test_png(path: &Path, color: [u8; 4]) {
-        test_rgba(color).save(path).unwrap();
+        deadlib_image_io::save_png(path, &test_rgba(color)).unwrap();
     }
 
     fn load_raw_cached_banner_image(path: &Path) -> Option<RgbaImage> {
@@ -896,9 +880,9 @@ mod tests {
     fn prepared_dynamic_image_cache_location_builds_the_expected_entry() {
         let dir = TempDir::new("prepared-prewarm-location");
         let cache_dir = dir.path().join("cache");
-        let source = dir.path().join("banner.png");
+        let source = dir.path().join("banner.mp4");
         let opts = BannerCacheOptions { enabled: true };
-        write_test_png(&source, [4, 3, 2, 1]);
+        fs::write(&source, b"poster source").unwrap();
         let expected_cache = dynamic_image_cache_path_for(&source, opts, &cache_dir)
             .expect("test source canonicalizes")
             .0;
@@ -922,12 +906,19 @@ mod tests {
             jobs,
             0,
             "Artwork",
+            |path| {
+                assert_eq!(path.file_name().unwrap(), "banner.mp4");
+                Ok(test_rgba([4, 3, 2, 1]))
+            },
             &mut |completed, total, path| {
                 progress.push((completed, total, path.map(Path::to_path_buf)));
             },
         );
 
-        assert!(expected_cache.is_file());
+        assert_eq!(
+            load_raw_cached_banner_image(&expected_cache),
+            Some(test_rgba([4, 3, 2, 1]))
+        );
         assert_eq!(progress, [(0, 1, None), (1, 1, Some(source))]);
     }
 
@@ -955,6 +946,7 @@ mod tests {
             jobs,
             duplicate,
             "Artwork",
+            |_| panic!("missing artwork must never reach the decoder"),
             &mut |completed, total, path| {
                 progress.push((completed, total, path.map(Path::to_path_buf)));
             },
@@ -1010,7 +1002,7 @@ mod tests {
         let dir = TempDir::new("raw-cache-round-trip");
         let cache_path = dir.path().join("banner.rgba");
         let expected = RgbaImage::from_fn(7, 3, |x, y| {
-            image::Rgba([x as u8, y as u8, x.wrapping_mul(y) as u8, 255])
+            deadlib_image::Rgba([x as u8, y as u8, x.wrapping_mul(y) as u8, 255])
         });
 
         assert!(save_raw_cached_banner_image(&cache_path, &expected));
@@ -1033,10 +1025,97 @@ mod tests {
     }
 
     #[test]
+    fn raw_banner_prewarm_reads_only_the_header() {
+        let rgba = RgbaImage::from_pixel(512, 128, deadlib_image::Rgba([1, 2, 3, 4]));
+        let mut bytes = Vec::new();
+        write_raw_cached_banner(&mut bytes, &rgba).unwrap();
+        let file_len = bytes.len();
+
+        // The reader exposes no payload bytes, but the opened file's metadata
+        // would report its complete length. Prewarming must not request pixels.
+        let mut header = &bytes[..BANNER_CACHE_HEADER_SIZE];
+        assert_eq!(validate_raw_banner(&mut header, file_len), Some(()));
+        assert!(header.is_empty());
+    }
+
+    #[test]
+    fn raw_banner_prewarm_rejects_invalid_headers_and_lengths() {
+        let rgba = test_rgba([1, 2, 3, 4]);
+        let mut bytes = Vec::new();
+        write_raw_cached_banner(&mut bytes, &rgba).unwrap();
+        let file_len = bytes.len();
+        assert_eq!(
+            validate_raw_banner(&mut bytes.as_slice(), file_len - 1),
+            None
+        );
+        assert_eq!(
+            validate_raw_banner(&mut bytes.as_slice(), file_len + 1),
+            None
+        );
+        assert_eq!(validate_raw_banner(&mut &bytes[..8], file_len), None);
+
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] ^= 1;
+        assert_eq!(
+            validate_raw_banner(&mut bad_magic.as_slice(), file_len),
+            None
+        );
+
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(validate_raw_banner(&mut bytes.as_slice(), file_len), None);
+    }
+
+    #[test]
+    fn artwork_prewarm_reuses_fresh_cache_and_rebuilds_invalid_or_stale_cache() {
+        let dir = TempDir::new("prewarm-cache-freshness");
+        let src = dir.path().join("banner.png");
+        let cache_dir = dir.path().join("cache");
+        let opts = BannerCacheOptions { enabled: true };
+        let expected = test_rgba([1, 2, 3, 4]);
+        write_test_png(&src, [1, 2, 3, 4]);
+        let (cache_path, _) = dynamic_image_cache_path_for(&src, opts, &cache_dir).unwrap();
+        assert!(save_raw_cached_banner_image(&cache_path, &expected));
+
+        assert!(
+            !ensure_cached_dynamic_image_on_disk(&src, opts, &cache_dir, |_| {
+                panic!("fresh artwork cache must not decode its source")
+            })
+            .unwrap()
+        );
+
+        let rebuild = || {
+            ensure_cached_dynamic_image_on_disk(&src, opts, &cache_dir, deadlib_image_io::open)
+                .unwrap()
+        };
+
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&cache_path)
+            .unwrap();
+        file.set_len((BANNER_CACHE_HEADER_SIZE + 3) as u64).unwrap();
+        drop(file);
+        assert!(rebuild());
+        assert_eq!(
+            load_cached_banner_image(&cache_path, &src),
+            Some(expected.clone())
+        );
+
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&cache_path)
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .unwrap();
+        drop(file);
+        assert!(rebuild());
+        assert_eq!(load_cached_banner_image(&cache_path, &src), Some(expected));
+    }
+
+    #[test]
     fn raw_banner_cache_load_rejects_wrong_payload_lengths() {
         let dir = TempDir::new("raw-cache-length-validation");
         let cache_path = dir.path().join("banner.rgba");
-        let expected = RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 4]));
+        let expected = RgbaImage::from_pixel(4, 2, deadlib_image::Rgba([1, 2, 3, 4]));
         assert!(save_raw_cached_banner_image(&cache_path, &expected));
 
         let mut truncated = fs::read(&cache_path).unwrap();
@@ -1071,8 +1150,10 @@ mod tests {
             &test_rgba([9, 8, 7, 6])
         ));
 
-        let rgba = load_or_build_cached_dynamic_image(&src, opts, &cache_dir)
-            .expect("cache hit should load cached image");
+        let rgba = load_or_build_cached_dynamic_image(&src, opts, &cache_dir, |_| {
+            panic!("cache hit must not decode the source")
+        })
+        .expect("cache hit should load cached image");
 
         assert_eq!(rgba, expected);
         assert!(stale_path.is_file());

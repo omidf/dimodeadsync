@@ -1,10 +1,15 @@
 pub mod arrowcloud;
 pub mod banners;
 pub mod beginner;
+mod cache_json;
 pub mod downloads;
+pub mod gameplay_lobby;
 pub mod groovestats;
 pub mod itgdb;
 pub mod lobbies;
+pub mod lobby_selection;
+pub mod lobby_wait;
+mod network;
 pub mod pack_archive;
 pub mod pack_page;
 pub mod player_leaderboards;
@@ -66,13 +71,13 @@ pub fn boxed_request_error(
     Box::new(error)
 }
 
-impl From<deadsync_net::NetworkError> for OnlineRequestError {
-    fn from(error: deadsync_net::NetworkError) -> Self {
+impl From<deadlib_net::NetworkError> for OnlineRequestError {
+    fn from(error: deadlib_net::NetworkError) -> Self {
         match error {
-            deadsync_net::NetworkError::Timeout => Self::Timeout,
-            deadsync_net::NetworkError::HttpStatus(status) => Self::HttpStatus(status),
-            deadsync_net::NetworkError::Request(message) => Self::Request(message),
-            deadsync_net::NetworkError::Decode(message) => Self::Decode(message),
+            deadlib_net::NetworkError::Timeout => Self::Timeout,
+            deadlib_net::NetworkError::HttpStatus(status) => Self::HttpStatus(status),
+            deadlib_net::NetworkError::Request(message) => Self::Request(message),
+            deadlib_net::NetworkError::Decode(message) => Self::Decode(message),
         }
     }
 }

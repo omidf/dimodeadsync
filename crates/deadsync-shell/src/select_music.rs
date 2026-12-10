@@ -1,13 +1,14 @@
 use deadsync_config as config;
 use deadsync_online::score_compat as scores;
 use deadsync_profile::{PlayerSide, compat as profile};
+use deadsync_profile_gameplay::stage_scores::scorebox_pane_filter;
 use deadsync_theme_simply_love::views::{
     SelectMusicHistorySideView, SelectMusicHistoryView, SelectMusicInitView,
     SelectMusicInteractionPolicyView, SelectMusicLastPlayedView, SelectMusicMediaPolicyView,
     SelectMusicPlaylistView, SelectMusicPolicyView, SelectMusicPresentationPolicyView,
     SelectMusicProfileView, SelectMusicSessionView, SelectMusicWheelPolicyView,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -219,7 +220,7 @@ pub(crate) fn init_view(dirs: &deadsync_config::dirs::AppDirs) -> SelectMusicIni
     let cfg = config::runtime::get();
     let session = session_view();
     SelectMusicInitView {
-        song_scan_roots: deadsync_simfile::app_runtime::collect_song_scan_roots(&songs_root),
+        song_scan_roots: crate::song_loading::collect_song_scan_roots(&songs_root),
         song_packs: deadsync_simfile::runtime_cache::get_song_cache().clone(),
         songs_root,
         courses_root: dirs.courses_dir(),
@@ -310,6 +311,7 @@ pub(crate) fn policy_view(config: &config::app_config::Config) -> SelectMusicPol
         interaction: SelectMusicInteractionPolicyView {
             wheel_switch_speed: config.music_wheel_switch_speed,
             wheel_style: config.select_music_wheel_style,
+            show_random_entries: false,
             hide_inactive_series: config.hide_inactive_series,
             initial_sort: config
                 .select_music_default_sort
@@ -332,15 +334,13 @@ pub(crate) fn policy_view(config: &config::app_config::Config) -> SelectMusicPol
             show_golf_pars: config.enable_golf && config.select_music_show_golf_pars,
             show_scorebox: config.show_select_music_scorebox,
             scorebox_cycle_enabled: deadsync_score::select_music_scorebox_filter_has_any(
-                crate::app::scorebox_pane_filter(config),
+                scorebox_pane_filter(config),
             ),
             scorebox_in_step_pane: config.select_music_scorebox_placement
                 == config::theme::SelectMusicScoreboxPlacement::StepPane,
             show_stage_display: config.show_select_music_stage_display,
             show_gameplay_timer: config.show_select_music_gameplay_timer,
-            step_artist_expanded: config
-                .select_music_step_artist_box_mode
-                .is_expanded(config.theme_flag),
+            step_artist_box_mode: config.select_music_step_artist_box_mode,
             breakdown_style: config.select_music_breakdown_style,
             pattern_info_mode: config.select_music_pattern_info_mode,
             chart_info_peak_nps: config.select_music_chart_info_peak_nps,
@@ -673,7 +673,10 @@ mod tests {
         assert!(view.presentation.scorebox_in_step_pane);
         assert!(!view.presentation.show_stage_display);
         assert!(!view.presentation.show_gameplay_timer);
-        assert!(view.presentation.step_artist_expanded);
+        assert_eq!(
+            view.presentation.step_artist_box_mode,
+            config::theme::SelectMusicStepArtistBoxMode::Expanded
+        );
         assert_eq!(
             view.presentation.breakdown_style,
             config::theme::BreakdownStyle::Sn

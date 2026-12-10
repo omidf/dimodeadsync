@@ -1,7 +1,10 @@
 //! Presentation compatible with Martin Natano's Simply Love Twitch module.
 //! Original copyright and permission notice: deadsync-online/src/twitch-LICENSE.
-use crate::{act, color, screens::flow::SimplyLoveScreen as Screen};
+use crate::{act, color};
+use deadsync_theme::{Screen, views::GameplayChatLayout};
+#[cfg(test)]
 use deadlib_assets::AssetManager;
+use deadlib_assets::AssetView;
 use deadlib_present::{
     actors::{Actor, DynamicText, TextAttribute, TextAttributes, TextContent},
     font,
@@ -22,23 +25,13 @@ pub struct Rect {
     pub h: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct GameplayLayout {
-    pub two_players: bool,
-    pub p2: bool,
-    pub centered: bool,
-    pub field_left: f32,
-    pub field_right: f32,
-    pub statistics: bool,
-}
-
 /// Logical coordinates follow the original module, constrained to free field space.
 pub fn placement(
     screen: Screen,
     w: f32,
     h: f32,
     sides: [bool; 2],
-    gameplay: Option<GameplayLayout>,
+    gameplay: Option<GameplayChatLayout>,
     tournament: bool,
 ) -> Option<Rect> {
     let cx = w * 0.5;
@@ -256,11 +249,6 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn clear(&mut self) {
-        self.key = None;
-        self.text = None;
-    }
-
     pub fn push(
         &mut self,
         actors: &mut Vec<Actor>,
@@ -268,7 +256,7 @@ impl Overlay {
         revision: u64,
         rect: Rect,
         options: TwitchOptions,
-        assets: &AssetManager,
+        assets: &dyn AssetView,
     ) {
         let key = (revision, rect, options.show_badges, options.show_emotes);
         if self.key != Some(key) {
@@ -330,6 +318,41 @@ impl Overlay {
             actors.push(act!(quad: align(0.0,0.0): xy(rect.x,rect.y): zoomto(rect.w,rect.h): diffuse(0.0,0.0,0.0,187.0/255.0): z(900)));
             actors.push(text.clone());
         }
+    }
+}
+
+impl deadsync_theme::views::TwitchChatPresentation<Actor, Entry, TwitchOptions> for Overlay {
+    fn push_chat(
+        &mut self,
+        actors: &mut Vec<Actor>,
+        assets: &dyn AssetView,
+        view: deadsync_theme::views::TwitchChatView<'_, Entry, TwitchOptions>,
+    ) {
+        if view.screen == Screen::Gameplay && !view.options.show_gameplay {
+            return;
+        }
+        let Some(rect) = placement(
+            view.screen,
+            deadlib_present::space::screen_width(),
+            deadlib_present::space::screen_height(),
+            view.sides,
+            view.gameplay,
+            view.tournament,
+        ) else {
+            return;
+        };
+        static CHANNEL_HINT: std::sync::LazyLock<[Arc<Entry>; 1]> = std::sync::LazyLock::new(|| [
+            Arc::new(Entry::Status {
+                text: "Set Twitch Channel in Streaming Services.".into(),
+                notice: None,
+            }),
+        ]);
+        let entries = if view.options.channel.is_empty() {
+            &CHANNEL_HINT[..]
+        } else {
+            view.entries
+        };
+        self.push(actors, entries, view.revision, rect, view.options, assets);
     }
 }
 
@@ -434,7 +457,7 @@ mod tests {
                         w,
                         480.0,
                         [true, true],
-                        Some(GameplayLayout {
+                        Some(GameplayChatLayout {
                             two_players: true,
                             p2: false,
                             centered: false,
@@ -449,7 +472,7 @@ mod tests {
             }
             for p2 in [false, true] {
                 for statistics in [false, true] {
-                    let game = GameplayLayout {
+                    let game = GameplayChatLayout {
                         two_players: false,
                         p2,
                         centered: true,
@@ -483,7 +506,7 @@ mod tests {
             |path| root.join(path),
         )
         .unwrap();
-        let mut assets = AssetManager::new();
+        let mut assets = AssetManager::<()>::new();
         assets.register_fonts(fonts.into_iter().map(|f| (f.name, f.font)));
         let rect = Rect {
             x: 0.0,
@@ -559,10 +582,9 @@ mod tests {
             |path| root.join(path),
         )
         .unwrap();
-        let mut builder = winit::event_loop::EventLoop::builder();
+        let mut builder = deadlib_window::event_loop::EventLoop::builder();
         #[cfg(target_os = "windows")]
         {
-            use winit::platform::windows::EventLoopBuilderExtWindows;
             builder.with_any_thread(true);
         }
         let event_loop = builder.build().unwrap();
@@ -570,15 +592,15 @@ mod tests {
         let window = Arc::new(
             event_loop
                 .create_window(
-                    winit::window::Window::default_attributes()
+                    deadlib_window::window::Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(854, 480)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(854, 480)),
                 )
                 .unwrap(),
         );
         let metrics = Metrics::centered(854.0, 480.0);
         let mut backend = deadlib_render::create_backend(
-            deadlib_render::BackendType::VulkanWgpu,
+            deadlib_render::BackendType::preferred_vulkan(),
             window,
             metrics.projection(),
             false,
@@ -687,6 +709,6 @@ mod tests {
         backend.draw(&frame, assets.textures(), false).unwrap();
         let image = backend.capture_frame().unwrap();
         assert!(image.get_pixel(25, 65)[0] < image.get_pixel(10, 65)[0], "the translucent panel must render over the background");
-        image.save(root.join("target/twitch-chat-preview.png")).unwrap();
+        deadlib_image_io::save_png(&root.join("target/twitch-chat-preview.png"), &image).unwrap();
     }
 }

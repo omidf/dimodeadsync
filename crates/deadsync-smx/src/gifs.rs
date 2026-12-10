@@ -54,15 +54,25 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hashbrown::{Equivalent, HashMap as RegistryMap};
-use image::codecs::gif::GifDecoder;
-use image::{AnimationDecoder, RgbaImage};
+use deadlib_collection::Equivalent;
+use deadlib_image_io::GifFrames;
 
 use crate::panels::{LEDS_PER_PANEL, PANELS};
+
+type RegistryMap<K, V> = deadlib_collection::HashMap<K, V, deadlib_hash::RandomFxBuildHasher>;
+
+/// Maps a chart's file difficulty to its tag in a results GIF filename.
+/// Unknown difficulties use the `medium` tag.
+#[must_use]
+pub fn difficulty_tag(difficulty: &str) -> &'static str {
+    ["beginner", "easy", "medium", "hard", "challenge", "edit"]
+        .into_iter()
+        .find(|tag| tag.eq_ignore_ascii_case(difficulty))
+        .unwrap_or("medium")
+}
 
 /// RGB bytes for one panel's LEDs in the 25-LED layout.
 pub const PANEL_RGB_BYTES: usize = LEDS_PER_PANEL * 3;
@@ -267,15 +277,8 @@ impl PanelAnim {
 
 // GIF decoding
 
-/// Decode one composited frame at a time; callers retain only LED samples.
-fn decode_gif(data: &[u8]) -> Result<impl Iterator<Item = image::Frame> + '_, &'static str> {
-    let decoder = GifDecoder::new(Cursor::new(data)).map_err(|_| "the GIF couldn't be read")?;
-    Ok(decoder.into_frames().filter_map(std::result::Result::ok))
-}
-
-fn frame_duration(frame: &image::Frame) -> f32 {
-    let (numer, denom) = frame.delay().numer_denom_ms();
-    let ms = numer as f32 / denom as f32;
+fn frame_duration(delay: u16) -> f32 {
+    let ms = f32::from(delay) * 10.0;
     if ms <= 0.0 || (28.0..=42.0).contains(&ms) {
         1.0 / 30.0
     } else {
@@ -283,7 +286,23 @@ fn frame_duration(frame: &image::Frame) -> f32 {
     }
 }
 
-fn is_marked(img: &RgbaImage, x: u32, marker_y: u32) -> bool {
+#[derive(Clone, Copy)]
+struct PixelView<'a> {
+    pixels: &'a [[u8; 4]],
+    width: usize,
+}
+
+impl<'a> PixelView<'a> {
+    fn new(rgba: &'a [u8], width: u32) -> Self {
+        Self { pixels: rgba.as_chunks::<4>().0, width: width as usize }
+    }
+
+    fn get_pixel(self, x: u32, y: u32) -> [u8; 4] {
+        self.pixels[y as usize * self.width + x as usize]
+    }
+}
+
+fn is_marked(img: PixelView<'_>, x: u32, marker_y: u32) -> bool {
     let px = img.get_pixel(x, marker_y);
     px[3] == 255 && px[0] >= 128
 }
@@ -292,20 +311,20 @@ fn is_marked(img: &RgbaImage, x: u32, marker_y: u32) -> bool {
 
 /// Sample one panel's LEDs from a 7x7-footprint block at (bx, by): the 16
 /// even/even pixels (outer 4x4) then the 9 odd/odd pixels (inner 3x3).
-fn sample_block_25(img: &RgbaImage, bx: u32, by: u32) -> PanelFrame {
+fn sample_block_25(img: PixelView<'_>, bx: u32, by: u32) -> PanelFrame {
     let mut out = [0u8; PANEL_RGB_BYTES];
     for dy in 0..4u32 {
         for dx in 0..4u32 {
             let led = (dy * 4 + dx) as usize;
             let px = img.get_pixel(bx + dx * 2, by + dy * 2);
-            out[led * 3..led * 3 + 3].copy_from_slice(&px.0[..3]);
+            out[led * 3..led * 3 + 3].copy_from_slice(&px[..3]);
         }
     }
     for dy in 0..3u32 {
         for dx in 0..3u32 {
             let led = 16 + (dy * 3 + dx) as usize;
             let px = img.get_pixel(bx + dx * 2 + 1, by + dy * 2 + 1);
-            out[led * 3..led * 3 + 3].copy_from_slice(&px.0[..3]);
+            out[led * 3..led * 3 + 3].copy_from_slice(&px[..3]);
         }
     }
     out
@@ -313,20 +332,20 @@ fn sample_block_25(img: &RgbaImage, bx: u32, by: u32) -> PanelFrame {
 
 /// Sample one panel's LEDs from a 4x4 block at (bx, by). The inner-ring bytes
 /// (LEDs 16..25) stay black; the pad's inner LEDs simply stay off.
-fn sample_block_16(img: &RgbaImage, bx: u32, by: u32) -> PanelFrame {
+fn sample_block_16(img: PixelView<'_>, bx: u32, by: u32) -> PanelFrame {
     let mut out = [0u8; PANEL_RGB_BYTES];
     for dy in 0..4u32 {
         for dx in 0..4u32 {
             let led = (dy * 4 + dx) as usize;
             let px = img.get_pixel(bx + dx, by + dy);
-            out[led * 3..led * 3 + 3].copy_from_slice(&px.0[..3]);
+            out[led * 3..led * 3 + 3].copy_from_slice(&px[..3]);
         }
     }
     out
 }
 
 /// Sample panel `p` (0..9, row-major 3x3) from a full-pad image.
-fn sample_full_pad_panel(img: &RgbaImage, panel: usize, size: PadSize) -> PanelFrame {
+fn sample_full_pad_panel(img: PixelView<'_>, panel: usize, size: PadSize) -> PanelFrame {
     let col = (panel % 3) as u32;
     let row = (panel / 3) as u32;
     match size {
@@ -360,22 +379,24 @@ const fn panel_canvas(w: u32, h: u32) -> Option<(PadSize, bool)> {
 /// and the size implied by its dimensions. `beats_per_loop` is left `None`;
 /// the registry fills it from the filename.
 pub fn decode_full_pad(data: &[u8]) -> Result<(FullPadAnim, PadSize), &'static str> {
-    let mut frames = decode_gif(data)?;
-    let first = frames.next().ok_or("the GIF has no frames")?;
-    let (w, h) = first.buffer().dimensions();
+    let mut frames = GifFrames::new(data).map_err(|_| "the GIF couldn't be read")?;
+    let (w, h) = frames.dimensions();
     let size = full_pad_size(w, h).ok_or("a full-pad GIF must be 23x24 or 14x15")?;
     let mut loop_frame = None;
     let mut panels: [Vec<PanelFrame>; PANELS] = std::array::from_fn(|_| Vec::new());
     let mut durations = Vec::new();
-    for frame in std::iter::once(first).chain(frames) {
-        let img = frame.buffer();
+    while let Some(frame) = frames.next_frame().ok().flatten() {
+        let img = PixelView::new(frame.rgba, w);
         if loop_frame.is_none() && is_marked(img, 0, h - 1) {
             loop_frame = Some(durations.len());
         }
         for (panel, samples) in panels.iter_mut().enumerate() {
             samples.push(sample_full_pad_panel(img, panel, size));
         }
-        durations.push(frame_duration(&frame));
+        durations.push(frame_duration(frame.control.map_or(0, |control| control.delay)));
+    }
+    if durations.is_empty() {
+        return Err("the GIF has no frames");
     }
     for samples in &mut panels {
         samples.shrink_to_fit();
@@ -395,17 +416,16 @@ pub fn decode_full_pad(data: &[u8]) -> Result<(FullPadAnim, PadSize), &'static s
 /// Decode a per-panel judgement GIF (7x8, 7x7, 4x5, or 4x4). Bare 7x7 / 4x4
 /// canvases have no marker row, so they loop from frame 0 with no outro.
 pub fn decode_panel(data: &[u8]) -> Result<(PanelAnim, PadSize), &'static str> {
-    let mut frames = decode_gif(data)?;
-    let first = frames.next().ok_or("the GIF has no frames")?;
-    let (w, h) = first.buffer().dimensions();
+    let mut frames = GifFrames::new(data).map_err(|_| "the GIF couldn't be read")?;
+    let (w, h) = frames.dimensions();
     let (size, has_marker_row) =
         panel_canvas(w, h).ok_or("a per-panel GIF must be 7x8, 7x7, 4x5, or 4x4")?;
     let mut loop_frame = None;
     let mut loop_end = None;
     let mut samples = Vec::new();
     let mut durations = Vec::new();
-    for frame in std::iter::once(first).chain(frames) {
-        let img = frame.buffer();
+    while let Some(frame) = frames.next_frame().ok().flatten() {
+        let img = PixelView::new(frame.rgba, w);
         if has_marker_row {
             if loop_frame.is_none() && is_marked(img, 0, h - 1) {
                 loop_frame = Some(samples.len());
@@ -418,7 +438,10 @@ pub fn decode_panel(data: &[u8]) -> Result<(PanelAnim, PadSize), &'static str> {
             PadSize::Leds16 => sample_block_16(img, 0, 0),
             PadSize::Leds25 => sample_block_25(img, 0, 0),
         });
-        durations.push(frame_duration(&frame));
+        durations.push(frame_duration(frame.control.map_or(0, |control| control.delay)));
+    }
+    if durations.is_empty() {
+        return Err("the GIF has no frames");
     }
     samples.shrink_to_fit();
     durations.shrink_to_fit();
@@ -657,7 +680,13 @@ impl GifRegistry {
                 reg.load_judgement(pack, path);
             });
         }
-        log::info!(
+        // The registries are immutable after load. More probe headroom
+        // speeds lookup without allocating more animation records.
+        reg.backgrounds
+            .reserve_index(reg.backgrounds.len().saturating_mul(2));
+        reg.judgements
+            .reserve_index(reg.judgements.len().saturating_mul(2));
+        deadlib_log::info!(
             "SMX gifs: loaded {} backgrounds, {} judgements from {}",
             reg.backgrounds.len(),
             reg.judgements.len(),
@@ -835,7 +864,7 @@ impl GifRegistry {
             return;
         };
         if beats.is_some() {
-            log::warn!(
+            deadlib_log::warn!(
                 "SMX gifs: {}: beat suffix is only used on backgrounds; ignored",
                 path.display()
             );
@@ -845,11 +874,11 @@ impl GifRegistry {
                 self.judgements
                     .insert(key(pack, &name, size), Arc::new(anim));
             }
-            Ok(_) => log::warn!(
+            Ok(_) => deadlib_log::warn!(
                 "SMX gifs: {} dimensions don't match its _16/_25 suffix; skipped",
                 path.display()
             ),
-            Err(e) => log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
+            Err(e) => deadlib_log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
         }
     }
 }
@@ -887,11 +916,11 @@ fn load_background_into(
                     ref_bpm: beats.and_then(|b| b.ref_bpm),
                 });
         }
-        Ok(_) => log::warn!(
+        Ok(_) => deadlib_log::warn!(
             "SMX gifs: {} dimensions don't match its _16/_25 suffix; skipped",
             path.display()
         ),
-        Err(e) => log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
+        Err(e) => deadlib_log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
     }
 }
 
@@ -1031,11 +1060,11 @@ pub fn load_scoped_background(dir: &Path, role: &str, size: PadSize) -> Vec<Back
                     ref_bpm: beats.and_then(|b| b.ref_bpm),
                 });
             }
-            Ok(_) => log::warn!(
+            Ok(_) => deadlib_log::warn!(
                 "SMX gifs: {} dimensions don't match its _16/_25 suffix; skipped",
                 path.display()
             ),
-            Err(e) => log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
+            Err(e) => deadlib_log::warn!("SMX gifs: {}: {e}; skipped", path.display()),
         }
     }
     variants
@@ -1046,7 +1075,7 @@ pub fn load_scoped_background(dir: &Path, role: &str, size: PadSize) -> Vec<Back
 fn read_named_gif(path: &Path) -> Option<(Vec<u8>, String, PadSize, Option<BeatSpec>)> {
     let stem = path.file_stem()?.to_str()?;
     let Some((name, size, beats)) = parse_stem(stem) else {
-        log::warn!(
+        deadlib_log::warn!(
             "SMX gifs: {} doesn't match <name>_<16|25>[@<beats>b<bpm>].gif; skipped",
             path.display()
         );
@@ -1055,7 +1084,7 @@ fn read_named_gif(path: &Path) -> Option<(Vec<u8>, String, PadSize, Option<BeatS
     match fs::read(path) {
         Ok(bytes) => Some((bytes, name, size, beats)),
         Err(e) => {
-            log::warn!("SMX gifs: failed to read {}: {e}; skipped", path.display());
+            deadlib_log::warn!("SMX gifs: failed to read {}: {e}; skipped", path.display());
             None
         }
     }
@@ -1212,7 +1241,25 @@ fn visit_pack(dir: &Path, pack: &str, visit: &mut impl FnMut(&str, &Path)) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgba;
+    use image::{Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    #[test]
+    fn difficulty_gif_tag_uses_the_file_difficulty() {
+        for (file_difficulty, tag) in [
+            ("Beginner", "beginner"),
+            ("Easy", "easy"),
+            ("Medium", "medium"),
+            ("Hard", "hard"),
+            ("Challenge", "challenge"),
+            ("Edit", "edit"),
+            ("hard", "hard"),
+            ("EDIT", "edit"),
+            ("Unknown", "medium"),
+        ] {
+            assert_eq!(difficulty_tag(file_difficulty), tag);
+        }
+    }
 
     // Pixel sampling (pure, on raw images)
 
@@ -1225,11 +1272,11 @@ mod tests {
         // Panel 4 (col 1, row 1, base 8,8): outer LED 5 (dx 1, dy 1) at (10,10).
         img.put_pixel(10, 10, Rgba([1, 2, 3, 255]));
 
-        let p0 = sample_full_pad_panel(&img, 0, PadSize::Leds25);
+        let p0 = sample_full_pad_panel(PixelView::new(img.as_raw(), img.width()), 0, PadSize::Leds25);
         assert_eq!(&p0[0..3], &[128, 64, 32]);
         assert_eq!(&p0[16 * 3..16 * 3 + 3], &[10, 20, 30]);
 
-        let p4 = sample_full_pad_panel(&img, 4, PadSize::Leds25);
+        let p4 = sample_full_pad_panel(PixelView::new(img.as_raw(), img.width()), 4, PadSize::Leds25);
         assert_eq!(&p4[5 * 3..5 * 3 + 3], &[1, 2, 3]);
     }
 
@@ -1240,11 +1287,11 @@ mod tests {
         // Panel 4 (col 1, row 1, base 5,5): LED 0 at (5,5).
         img.put_pixel(5, 5, Rgba([0, 255, 0, 255]));
 
-        let p0 = sample_full_pad_panel(&img, 0, PadSize::Leds16);
+        let p0 = sample_full_pad_panel(PixelView::new(img.as_raw(), img.width()), 0, PadSize::Leds16);
         assert_eq!(&p0[0..3], &[255, 0, 0]);
         assert!(p0[16 * 3..].iter().all(|&b| b == 0), "inner ring stays off");
 
-        let p4 = sample_full_pad_panel(&img, 4, PadSize::Leds16);
+        let p4 = sample_full_pad_panel(PixelView::new(img.as_raw(), img.width()), 4, PadSize::Leds16);
         assert_eq!(&p4[0..3], &[0, 255, 0]);
     }
 
@@ -1257,7 +1304,7 @@ mod tests {
         img.put_pixel(5, 5, Rgba([4, 4, 4, 255])); // inner LED 24 (dx 2, dy 2)
         img.put_pixel(1, 0, Rgba([9, 9, 9, 255])); // opposite parity: no LED
 
-        let f = sample_block_25(&img, 0, 0);
+        let f = sample_block_25(PixelView::new(img.as_raw(), img.width()), 0, 0);
         assert_eq!(&f[0..3], &[1, 1, 1]);
         assert_eq!(&f[16 * 3..16 * 3 + 3], &[2, 2, 2]);
         assert_eq!(&f[15 * 3..15 * 3 + 3], &[3, 3, 3]);
@@ -1272,7 +1319,7 @@ mod tests {
         img.put_pixel(0, 0, Rgba([5, 6, 7, 255]));
         img.put_pixel(3, 3, Rgba([8, 9, 10, 255]));
 
-        let f = sample_block_16(&img, 0, 0);
+        let f = sample_block_16(PixelView::new(img.as_raw(), img.width()), 0, 0);
         assert_eq!(&f[0..3], &[5, 6, 7]);
         assert_eq!(&f[15 * 3..15 * 3 + 3], &[8, 9, 10]);
         assert!(f[16 * 3..].iter().all(|&b| b == 0));

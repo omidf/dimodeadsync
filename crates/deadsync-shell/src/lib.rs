@@ -20,6 +20,7 @@ mod graphics;
 mod heart_rate;
 mod input;
 mod input_backend;
+mod input_delivery;
 mod input_trace;
 mod interaction;
 mod latest_worker_value;
@@ -28,6 +29,9 @@ mod lighting;
 pub mod live_case;
 mod local_profiles;
 mod main_menu;
+mod mounted_player_options;
+pub mod mounted_theme;
+mod title_menu;
 mod mappings;
 mod navigation;
 mod offset_prompt;
@@ -35,6 +39,7 @@ mod options_runtime;
 mod pad_config;
 mod player_options;
 mod post_song;
+mod post_game;
 mod profile_import;
 mod profile_load;
 mod profile_session;
@@ -49,6 +54,7 @@ mod select_music;
 mod session;
 mod session_results;
 mod smx_config;
+mod song_loading;
 mod song_search;
 mod stutter_diag;
 mod sync_analysis;
@@ -56,6 +62,7 @@ mod sync_analysis_cache;
 mod transition_effects;
 mod window;
 mod window_state;
+mod workshop;
 
 pub(crate) use command::Command;
 pub(crate) use course::CourseRunState;
@@ -67,10 +74,17 @@ pub(crate) use input_trace::GameplayInputTrace;
 #[cfg(test)]
 pub(crate) use interaction::ExitIntent;
 pub(crate) use interaction::ShellInteractionState;
-pub(crate) use navigation::{TransitionMusicPaths, TransitionState, transition_audio_plan};
 pub(crate) use runtime::ShellState;
 pub(crate) use session::SessionState;
 pub(crate) use stutter_diag::StutterDiagRecorder;
+
+pub(crate) type ActiveTheme = deadsync_theme_simply_love::SimplyLoveTheme;
+pub(crate) use deadsync_theme::Screen as ThemeScreen;
+pub(crate) type TransitionState = deadsync_theme::TransitionState<ThemeScreen>;
+
+#[cfg(test)]
+#[path = "../../../src/theme_registry.rs"]
+mod theme_registry;
 
 #[cfg(test)]
 mod tests {

@@ -40,12 +40,12 @@
 
 use super::share::era_key;
 use super::{DeclaredSync, HeldSong, RipOptions, RipSong, SongState};
+use crate::network;
 use crate::pack_archive::{self, ArchiveError, PackIndex};
 use crate::smo_songs::{self, PackCache};
 use crate::stepmaniaonline::{self, PackInfo, StepManiaOnlineError};
-use chrono::{Local, NaiveDate};
+use deadlib_os::calendar::{CivilDateTime, Date};
 use deadsync_chart::song::ITG_SYNC_OFFSET_SECONDS;
-use deadsync_net as network;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -168,10 +168,10 @@ fn keep(job: &KeepJob) -> Result<PathBuf, String> {
     // all fail has still used it. Unsaved, it is still unique on disk once
     // the pack lands, so a history that cannot be written does not stop it.
     let number = next_number(read_history(&job.history), &job.songs_root);
-    let day = Local::now().date_naive();
+    let day = CivilDateTime::local_now().date();
     let folder = booster_folder_name(number, day);
     if let Err(error) = write_history(&job.history, number) {
-        log::warn!("Could not save the booster count: {error}");
+        deadlib_log::warn!("Could not save the booster count: {error}");
     }
     super::keep_numbered(set, folder.clone(), number);
 
@@ -228,7 +228,7 @@ fn keep(job: &KeepJob) -> Result<PathBuf, String> {
         report();
         match outcome {
             Ok(landed) => {
-                log::info!(
+                deadlib_log::info!(
                     "Kept '{}' from pack {} as '{}' in '{folder}'.",
                     song.title,
                     song.pack_id,
@@ -238,7 +238,7 @@ fn keep(job: &KeepJob) -> Result<PathBuf, String> {
                 Some(landed)
             }
             Err(message) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "Could not keep '{}' from pack {}: {message}",
                     song.title,
                     song.pack_id
@@ -262,7 +262,7 @@ fn keep(job: &KeepJob) -> Result<PathBuf, String> {
     let staging = fill.staging;
     if kept.is_empty() {
         remove_staging(&staging);
-        log::warn!("Kept nothing for '{folder}': {NONE_KEPT}.");
+        deadlib_log::warn!("Kept nothing for '{folder}': {NONE_KEPT}.");
         return Err(NONE_KEPT.to_owned());
     }
     let banner = write_banner(
@@ -272,7 +272,7 @@ fn keep(job: &KeepJob) -> Result<PathBuf, String> {
     match commit_booster(&staging, &job.songs_root, &folder, &kept, banner) {
         Ok(group_dir) => {
             stepmaniaonline::queue_ready_song_dir(group_dir.clone(), &job.songs_root);
-            log::info!(
+            deadlib_log::info!(
                 "Kept '{}': {} of {} songs.",
                 group_dir.display(),
                 kept.len(),
@@ -283,7 +283,7 @@ fn keep(job: &KeepJob) -> Result<PathBuf, String> {
         Err(error) => {
             remove_staging(&staging);
             let message = smo_songs::describe_song_error(&error);
-            log::warn!("Could not file '{folder}': {message}");
+            deadlib_log::warn!("Could not file '{folder}': {message}");
             Err(message)
         }
     }
@@ -291,7 +291,7 @@ fn keep(job: &KeepJob) -> Result<PathBuf, String> {
 
 fn remove_staging(staging: &Path) {
     if let Err(error) = stepmaniaonline::remove_temp_path(staging) {
-        log::warn!("Could not remove a booster staging folder: {error}");
+        deadlib_log::warn!("Could not remove a booster staging folder: {error}");
     }
 }
 
@@ -329,7 +329,7 @@ fn each_card<T: Default + Send>(
                 .spawn_scoped(scope, run);
             match spawned {
                 Ok(_) => started += 1,
-                Err(error) => log::warn!("Could not start a booster download: {error}"),
+                Err(error) => deadlib_log::warn!("Could not start a booster download: {error}"),
             }
         }
         if started == 0 {
@@ -411,12 +411,8 @@ fn next_number(history: u32, songs_root: &Path) -> u32 {
     history.max(on_disk).saturating_add(1)
 }
 
-fn booster_folder_name(number: u32, day: NaiveDate) -> String {
-    format!(
-        "{}{number} - {}",
-        super::BOOSTER_PREFIX,
-        day.format("%Y-%m-%d")
-    )
+fn booster_folder_name(number: u32, day: Date) -> String {
+    format!("{}{number} - {}", super::BOOSTER_PREFIX, day)
 }
 
 /// What an earlier run was doing when it was closed: a song's download and
@@ -434,7 +430,7 @@ fn sweep_leftovers(songs_root: &Path, downloads: &Path) {
                 && name.ends_with(".part")
                 && let Err(error) = stepmaniaonline::remove_temp_path(&entry.path())
             {
-                log::warn!("Could not remove an old booster download: {error}");
+                deadlib_log::warn!("Could not remove an old booster download: {error}");
             }
         }
     };
@@ -467,7 +463,7 @@ fn group_boosters(songs_root: &Path) {
             continue;
         };
         if let Err(error) = replace_file(&path, grouped.as_bytes()) {
-            log::warn!("Could not add the series to '{}': {error}", path.display());
+            deadlib_log::warn!("Could not add the series to '{}': {error}", path.display());
         }
     }
 }
@@ -704,7 +700,7 @@ impl Fill {
         {
             return Ok(Arc::clone(cache));
         }
-        log::info!("Pack {pack_id} changed on StepManiaOnline; reading its index again.");
+        deadlib_log::info!("Pack {pack_id} changed on StepManiaOnline; reading its index again.");
         let song_count = self
             .catalogue
             .iter()
@@ -722,7 +718,7 @@ impl Fill {
     fn clear_song(&self, temp: &Path, scratch: &Path) {
         for path in [temp, scratch] {
             if let Err(error) = stepmaniaonline::remove_temp_path(path) {
-                log::warn!("Could not remove a booster song's temporary files: {error}");
+                deadlib_log::warn!("Could not remove a booster song's temporary files: {error}");
             }
         }
     }
@@ -852,7 +848,7 @@ fn commit_booster(
     banner: bool,
 ) -> Result<PathBuf, StepManiaOnlineError> {
     if let Err(error) = fs::write(staging.join("Pack.ini"), pack_ini_text(kept, banner)) {
-        log::warn!("Could not write the booster's Pack.ini: {error}");
+        deadlib_log::warn!("Could not write the booster's Pack.ini: {error}");
     }
     let name = free_name(songs_root, folder)?;
     let group_dir = songs_root.join(name);
@@ -867,7 +863,7 @@ fn commit_booster(
 /// what the site takes -- the pack's number and day, its eras and Expert
 /// range, and for each card that landed its picture's name (`-` for none)
 /// and its meter.
-fn banner_url(number: u32, day: NaiveDate, options: &RipOptions, landed: &[&RipSong]) -> String {
+fn banner_url(number: u32, day: Date, options: &RipOptions, landed: &[&RipSong]) -> String {
     let eras: Vec<&str> = options.limiting_eras().into_iter().map(era_key).collect();
     let art: Vec<&str> = landed
         .iter()
@@ -876,7 +872,7 @@ fn banner_url(number: u32, day: NaiveDate, options: &RipOptions, landed: &[&RipS
     let meters: Vec<String> = landed.iter().map(|song| song.meter.to_string()).collect();
     format!(
         "{BANNER_URL}?n={number}&d={}&e={}&lo={}&hi={}&a={}&m={}",
-        day.format("%Y-%m-%d"),
+        day,
         eras.join(","),
         options.lo,
         options.hi,
@@ -905,7 +901,7 @@ fn write_banner(staging: &Path, url: &str) -> bool {
         fs::write(staging.join(BANNER_FILE), jpeg).map_err(|error| error.to_string())
     });
     if let Err(error) = &written {
-        log::warn!("Could not get the booster's banner: {error}");
+        deadlib_log::warn!("Could not get the booster's banner: {error}");
     }
     written.is_ok()
 }
@@ -959,8 +955,8 @@ mod tests {
         }
     }
 
-    fn day(year: i32, month: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(year, month, day).expect("a real day")
+    fn day(year: i32, month: u32, day: u32) -> Date {
+        Date::new(year, month, day).expect("a real day")
     }
 
     /// A fetched song in the scratch folder: one simfile.

@@ -126,6 +126,57 @@ fn initial_hash_lines_and_text_translation_keep_source_lines() {
 }
 
 #[test]
+fn headers_cross_prelude_and_stream_buffer_boundaries() {
+    let mut vm = Vm::new();
+    let dump = compile(b"return string.dump(function() return 42 end)").unwrap();
+    let Value::String(dumped) = vm.execute(&dump).unwrap()[0] else {
+        panic!("binary chunk");
+    };
+    let binary = [b"\r\n".as_slice(), vm.string_bytes(dumped).unwrap()].concat();
+    let run = compile(b"return dofile(...)").unwrap();
+    let cases: &[(&[u8], &[Value])] = &[
+        (b"", &[]),
+        (
+            b"\r\nreturn 17, debug.getinfo(1,'l').currentline",
+            &[Value::Number(17.0), Value::Number(2.0)],
+        ),
+        (&binary, &[Value::Number(42.0)]),
+    ];
+    for len in [
+        30, 31, 32, 510, 511, 512, 4094, 4095, 4096, 8190, 8191, 8192,
+    ] {
+        let body = vec![b'x'; len];
+        for &(suffix, expected) in cases {
+            let file = Fixture::new(&[b"#".as_slice(), &body, suffix].concat());
+            let path = vm.intern(file.0.to_str().unwrap().as_bytes());
+            assert_eq!(vm.execute_with_args(&run, &[path]).unwrap(), expected);
+        }
+    }
+}
+
+#[test]
+fn large_file_reservation_keeps_text_after_the_size_probe() {
+    let run = compile(b"return dofile(...)").unwrap();
+    let mut vm = Vm::new();
+    for len in [65_531, 65_532, 65_533, 65_534] {
+        let body = vec![b'x'; len];
+        let file = Fixture::new(
+            &[
+                b"#!lua\r\n--".as_slice(),
+                &body,
+                b"\r\nreturn 42, debug.getinfo(1,'l').currentline",
+            ]
+            .concat(),
+        );
+        let path = vm.intern(file.0.to_str().unwrap().as_bytes());
+        assert_eq!(
+            vm.execute_with_args(&run, &[path]).unwrap(),
+            &[Value::Number(42.0), Value::Number(3.0)]
+        );
+    }
+}
+
+#[test]
 fn missing_files_and_bad_arguments_keep_errors_and_handler_order() {
     let file = Fixture::new(b"return 17");
     file.compare(r#"
@@ -202,6 +253,36 @@ fn files_can_be_reloaded_rewritten_and_outlive_their_source_data() {
         local g=dofile(path);o=assert(io.open(path,'wb'));o:write('return 23');o:close()
         collectgarbage();return f(),g(),g(),dofile(path)
     "#);
+}
+
+#[test]
+fn owned_file_batches_preserve_nested_scopes_and_captured_locals() {
+    let mut source = String::from(
+        "do end\nlocal result\ndo\nlocal x = 9\ndo\nlocal y = 6\n\
+         result = function() x = x + 1; return x + y end\nend\n",
+    );
+    source.push_str(&"do local y = 16; assert(x + y == 25) end\n".repeat(80));
+    source.push_str("end\ndo local x = 100; assert(x == 100) end\nreturn result\n");
+    let file = Fixture::new(source.as_bytes());
+    let script = file.script(
+        r#"
+        local path = @FILE@
+        local handle = assert(io.open(path, 'rb'))
+        local text = assert(handle:read('*a'))
+        handle:close()
+        local file = assert(loadfile(path))
+        local reference = assert(loadstring(text, '@' .. path))
+        assert(string.dump(file) == string.dump(reference))
+        local fn = file()
+        collectgarbage()
+        return fn(), fn(), reference()()
+    "#,
+    );
+    let mut vm = Vm::new();
+    assert_eq!(
+        vm.execute(&compile(&script).unwrap()).unwrap(),
+        [Value::Number(16.0), Value::Number(17.0), Value::Number(16.0)]
+    );
 }
 
 #[test]

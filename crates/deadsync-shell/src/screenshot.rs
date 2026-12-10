@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use deadlib_assets::AssetManager;
+use crate::graphics::RenderAssets;
 use deadlib_assets::register_texture_dims;
 use deadlib_present::actors::Actor;
 use deadlib_render::Backend;
@@ -14,7 +14,7 @@ use deadsync_assets::screenshot::{
 };
 use deadsync_profile::PlayerSide;
 use deadsync_score::Grade;
-use deadsync_theme_simply_love::screens::SimplyLoveScreen as Screen;
+use deadsync_theme::Screen as Screen;
 
 const SCREENSHOT_PREVIEW_TEXTURE_KEY: &str = "__screenshot_preview";
 const SCREENSHOT_PREVIEW_BORDER_PX: f32 = 4.0;
@@ -37,7 +37,7 @@ impl fmt::Display for ScreenshotFlowError {
 }
 
 pub struct SavedScreenshot {
-    pub image: image::RgbaImage,
+    pub image: deadlib_image::RgbaImage,
     pub path: PathBuf,
 }
 
@@ -149,9 +149,9 @@ pub fn capture_screenshot(
 
 /// Replace the dynamic texture used by the evaluation screenshot preview.
 pub fn replace_screenshot_preview_texture(
-    asset_manager: &mut AssetManager,
+    asset_manager: &mut RenderAssets,
     backend: &mut Backend,
-    image: &image::RgbaImage,
+    image: &deadlib_image::RgbaImage,
 ) -> Result<(), ScreenshotFlowError> {
     if let Some((_handle, old)) = asset_manager.remove_texture(SCREENSHOT_PREVIEW_TEXTURE_KEY) {
         backend.retire_texture(old);
@@ -178,7 +178,7 @@ pub fn capture_pending_screenshot<F>(
     screenshots_dir: &std::path::Path,
     state: &mut ScreenshotRuntimeState<PlayerSide>,
     backend: Option<&mut Backend>,
-    asset_manager: &mut AssetManager,
+    asset_manager: &mut RenderAssets,
     song_info: Option<(&str, Option<u32>)>,
     now: Instant,
     show_preview: bool,
@@ -531,7 +531,7 @@ mod tests {
             std::path::Path::new("unused-screenshots"),
             &mut state,
             None,
-            &mut AssetManager::new(),
+            &mut RenderAssets::new(),
             None,
             Instant::now(),
             false,
@@ -544,7 +544,7 @@ mod tests {
             std::path::Path::new("unused-screenshots"),
             &mut state,
             None,
-            &mut AssetManager::new(),
+            &mut RenderAssets::new(),
             None,
             Instant::now(),
             false,

@@ -1,9 +1,10 @@
 //! Bounded generated scenes: native submissions versus compiled actor playback.
+use deadsync_assets::song_lua::MEDIA_PROBES;
 use super::{
     Parity, compare_compile_info, compiled_local_states_at, compiled_overlay_states_at,
     native_gameplay,
 };
-use deadlib_present::render::{DrawOp, RenderFrame, SamplerFilter, SamplerWrap};
+use deadlib_present::render::{DrawOp, MeshSampler, RenderFrame, SamplerFilter, SamplerWrap};
 use deadsync_song_lua::playback::actor_conformance::WholeSongComposer;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
@@ -78,7 +79,7 @@ pub(super) fn compare(trace: &Value, trace_path: &Path, simfile: &Path) -> Resul
     }
     let mut composers: Vec<_> = compiled
         .iter()
-        .map(|l| WholeSongComposer::new(&l.overlays))
+        .map(|l| WholeSongComposer::new(&l.overlays, MEDIA_PROBES.movie_dimensions))
         .collect();
     let mut mismatches = Vec::new();
     let mut failures = 0;
@@ -354,8 +355,10 @@ fn compare_pass(
         return Err("unexpected external texture in generated scene".into());
     }
     if let DrawOp::TexturedMesh(r) = frame.ops[0] {
-        let filter = r.sampler.map_or(SamplerFilter::Linear, |s| s.filter);
-        let wrap = r.sampler.map_or(SamplerWrap::Clamp, |s| s.wrap);
+        let (filter, wrap) = match r.sampler {
+            Some(MeshSampler::Override { filter, wrap }) => (filter, wrap),
+            Some(MeshSampler::Texture) | None => (SamplerFilter::Linear, SamplerWrap::Clamp),
+        };
         if !expected_texture.is_empty()
             && ((filter == SamplerFilter::Linear) != (state["texture_filtering"] == true)
                 || (wrap == SamplerWrap::Repeat) != (state["texture_wrapping"] == true))

@@ -165,11 +165,11 @@ mod tests {
         set_arrowcloud(&mut state, true);
         state.view = OptionsView::Submenu(SubmenuKind::ArrowCloud);
         state.sub_selected = row_index(SubRowId::RequestlineEnabled);
-        let effect = apply_submenu_choice_delta(&mut state, &AssetManager::new(), 1, NavWrap::Wrap);
+        let effect = apply_submenu_choice_delta(&mut state, &AssetManager::<()>::new(), 1, NavWrap::Wrap);
         assert!(effect.is_some());
         assert!(state.requestline.enabled);
         state.sub_selected = row_index(SubRowId::RequestlineProfile);
-        apply_submenu_choice_delta(&mut state, &AssetManager::new(), 1, NavWrap::Wrap);
+        apply_submenu_choice_delta(&mut state, &AssetManager::<()>::new(), 1, NavWrap::Wrap);
         assert_eq!(state.requestline.side, RequestlineSide::P2);
     }
 
@@ -244,7 +244,7 @@ mod tests {
             .position(|id| *id == SubRowId::RequestlineNotifySound)
             .unwrap();
         state.pending_sfx.clear();
-        let effect = apply_submenu_choice_delta(&mut state, &AssetManager::new(), 1, NavWrap::Wrap);
+        let effect = apply_submenu_choice_delta(&mut state, &AssetManager::<()>::new(), 1, NavWrap::Wrap);
         assert!(effect.is_some(), "persisted like the other requestline rows");
         assert_eq!(state.requestline.sound, RequestlineSound::Coin);
         assert!(
@@ -258,7 +258,7 @@ mod tests {
             .iter()
             .position(|id| *id == SubRowId::RequestlineNotifyVisual)
             .unwrap();
-        apply_submenu_choice_delta(&mut state, &AssetManager::new(), 1, NavWrap::Wrap);
+        apply_submenu_choice_delta(&mut state, &AssetManager::<()>::new(), 1, NavWrap::Wrap);
         assert_eq!(state.requestline.visual, RequestlineVisual::Notes);
         assert!(visible(&state).contains(&SubRowId::RequestlineToastCorner));
     }

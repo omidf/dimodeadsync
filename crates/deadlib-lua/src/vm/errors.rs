@@ -7,10 +7,10 @@ fn definition(proto: &Prototype, end: usize, register: u8) -> Option<(usize, Ins
     let mut last = None;
     let mut pc = 0;
     while pc < end {
-        let instruction = proto.code[pc];
+        let instruction = proto.code()[pc];
         let a = instruction.a;
         let test_only = matches!(instruction.op, Op::JumpFalse | Op::JumpTrue)
-            && (proto.debug.hook_lines[pc] == 0
+            && (proto.instructions.hook_at(pc) == 0
                 || last.is_some_and(|(_, previous): (usize, Instruction)| {
                     previous.c as usize == pc
                         && matches!(
@@ -51,11 +51,11 @@ fn definition(proto: &Prototype, end: usize, register: u8) -> Option<(usize, Ins
 }
 
 fn local_name(proto: &Prototype, pc: usize, register: u8) -> Option<&[u8]> {
-    proto.debug.locals.iter().rev().find_map(|local| {
+    proto.debug.locals().iter().rev().find_map(|local| {
         (local.register == u16::from(register)
             && local.start as usize <= pc
             && pc < local.end as usize)
-            .then_some(local.name.as_ref())
+            .then(|| proto.debug.name(&local.name))
     })
 }
 
@@ -67,33 +67,31 @@ fn object_name(proto: &Prototype, pc: usize, mut register: u8) -> Option<(&[u8],
         let (producer, instruction) = definition(proto, pc, register)?;
         match instruction.op {
             Op::GetGlobal => {
-                let Constant::String(name) = &proto.constants[instruction.c as usize] else {
-                    return None;
-                };
+                let name =
+                    proto.constants()[instruction.c as usize].string(proto.constant_strings())?;
                 return Some((name, NameKind::Global));
             }
             Op::GetUpvalue => {
                 return Some((
-                    &proto.debug.upvalues[instruction.c as usize],
+                    proto
+                        .debug
+                        .name(&proto.debug.upvalues()[instruction.c as usize]),
                     NameKind::Upvalue,
                 ));
             }
             Op::GetTable => {
                 let key = instruction.c as u8;
                 let name = if instruction.c >= crate::bytecode::RK {
-                    if let Constant::String(name) =
-                        &proto.constants[(instruction.c - crate::bytecode::RK) as usize]
-                    {
-                        name.as_ref()
-                    } else {
-                        b"?"
-                    }
+                    proto.constants()[(instruction.c - crate::bytecode::RK) as usize]
+                        .string(proto.constant_strings())
+                        .unwrap_or(b"?")
                 } else if local_name(proto, producer, key).is_none()
                     && let Some((_, load)) = definition(proto, producer, key)
                     && load.op == Op::Load
-                    && let Constant::String(name) = &proto.constants[load.c as usize]
+                    && let Some(name) =
+                        proto.constants()[load.c as usize].string(proto.constant_strings())
                 {
-                    name.as_ref()
+                    name
                 } else {
                     b"?"
                 };
@@ -217,12 +215,12 @@ impl Vm {
     #[cold]
     pub(super) fn error_register(&self, right: bool) -> Option<usize> {
         let frame = self.frames.last()?;
-        let FrameKind::Lua(id) = frame.function else {
+        let FrameKind::Lua(id) = frame.function() else {
             return None;
         };
         let closure = &self.functions[slot_index(id.0)];
         let proto = &self.programs[closure.program].data.prototypes[closure.prototype];
-        let instruction = proto.code[frame.pc().checked_sub(1)?];
+        let instruction = proto.code()[frame.pc().checked_sub(1)?];
         let register = match instruction.op {
             Op::Call | Op::CallIter | Op::TailCall | Op::SetTable => usize::from(instruction.a),
             Op::GetTable | Op::Neg | Op::Len => usize::from(instruction.b),
@@ -254,7 +252,7 @@ impl Vm {
     ) -> Error {
         let name = register.and_then(|register| {
             let frame = self.frames.last()?;
-            let FrameKind::Lua(id) = frame.function else {
+            let FrameKind::Lua(id) = frame.function() else {
                 return None;
             };
             let closure = &self.functions[slot_index(id.0)];
@@ -264,17 +262,17 @@ impl Vm {
                 return None;
             }
             let pc = frame.pc().checked_sub(1)?;
-            let instruction = proto.code[pc];
+            let instruction = proto.code()[pc];
             if matches!(instruction.op, Op::Call | Op::CallIter | Op::TailCall)
                 && register == usize::from(instruction.a)
                 && let Ok(index) = proto
                     .debug
-                    .calls
+                    .calls()
                     .binary_search_by_key(&(pc as u32), |c| c.pc)
             {
-                let call = &proto.debug.calls[index];
+                let call = &proto.debug.calls()[index];
                 if matches!(call.kind, NameKind::Method) {
-                    return Some((call.name.as_ref(), call.kind));
+                    return Some((proto.call_name(call), call.kind));
                 }
             }
             object_name(proto, pc, register as u8)
@@ -311,7 +309,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.is_call())
-            .is_some_and(|f| matches!(f.function, FrameKind::Native(_)))
+            .is_some_and(|f| matches!(f.function(), FrameKind::Native(_)))
         {
             self.attach_error_value(error, 0)
         } else {

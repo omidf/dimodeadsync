@@ -3,6 +3,7 @@ use deadsync_profile as profile_data;
 use deadsync_score as score_data;
 use deadsync_score::stage_stats;
 mod arrowcloud_result_dialog;
+mod attract_demo;
 mod audio_requests;
 mod browser_skin;
 mod commands;
@@ -10,41 +11,62 @@ mod config_requests;
 mod requestline_alerts;
 #[cfg(test)]
 mod course_transition_tests;
+#[cfg(all(test, target_os = "windows"))]
+mod play_route_tests;
 mod evaluation_views;
+mod gameplay_actions;
 mod graphics;
 mod input_routing;
 mod live_case;
 mod lobby_views;
 mod lua_loading;
 mod option_previews;
+mod profile_requests;
 mod reflex_runtime;
 mod screen_nav;
 mod screenshot;
 mod select_music_views;
 mod smx_runtime;
+mod stage_start;
 mod updater;
 
-use self::lua_loading::SongLuaLoading;
-use self::screenshot::auto_screenshot_eval_results;
+
+use self::evaluation_views::CourseEvaluationPage;
+use self::lua_loading::{SongLuaLoading, StageCardVisit};
+use self::screenshot::EvaluationCapture;
+use self::stage_start::{StageSelection, StageStart};
+use crate::content_reload::StartupLoad;
+use crate::{ActiveTheme, ThemeScreen as CurrentScreen, TransitionState};
+use crate::mounted_theme::{
+    GameplayPresentationMount, MountedGameplay, PlayerOptionsLayoutFactory, ScreenTransitionMount, StartupScreen,
+    SupplementalResources, ThemeMount,
+};
 use crate::command::Command;
 use crate::course::{
-    CourseRunState, append_endless_cycle, build_course_graph_stages,
-    build_course_run_from_selection, build_course_summary_score_info, build_course_summary_stage,
-    course_display_timing_for_run, course_life_config_for_stage, course_summary_records,
+    CourseRunState, build_course_graph_stages, build_course_run_from_selection,
+    build_course_summary_score_info, build_course_summary_stage, course_summary_profiles, renew_endless_cycle,
     routine_shared_course_player,
 };
 #[cfg(test)]
-use crate::course::{CourseStageRuntime, score_info_from_stage};
-use crate::diagnostics::timing_health;
-use crate::dynamic_media::{BgVideoTiming, DynamicMedia};
+use crate::course::score_info_from_stage;
+use deadsync_gameplay::course_run::CourseEntry;
+use deadsync_gameplay::music_wheel::MusicWheelEntry;
+use deadsync_profile_gameplay::results::{EvaluationStage, course_summary_records};
+#[cfg(test)]
+use deadsync_gameplay::course_run::{CourseRun, CourseStageRuntime};
+use crate::diagnostics::{TimingHealth, timing_health};
+use crate::dynamic_media::{BgVideoTiming, DynamicMedia, banner_cache_options};
 use crate::frame_pacing_trace::{GameplayPacingPhases, GameplayStorageSample};
 use crate::frame_stats::{
     FrameStatsSummaryContext, frame_stats_summary, frame_stats_target_us, frame_stats_two_player,
 };
 use crate::frame_stutter::{ComposeBreakdown, trace_frame_stutter};
-use crate::gameplay_entry::{gameplay_chart_entry_plan, gameplay_last_played_commands};
-use crate::gameplay_prewarm::{GameplaySfx, prewarm_gameplay_assets, prewarm_gameplay_sfx};
+use crate::gameplay_entry::{SONG_LUA_MEDIA_PROBES, gameplay_last_played_commands};
+use crate::gameplay_prewarm::{
+    GameplayLiveTextures, GameplaySfx, prewarm_gameplay_assets, prewarm_gameplay_sfx,
+};
 pub use crate::input::UserEvent;
+use crate::graphics::RenderAssets;
 use crate::input::{
     AppRawKeyShortcut, EvaluationRawKeyShortcut, QueuedInputBatchState, RawKeyScreenRoute,
     RawKeyTextRoute, RawPadScreenRoute, app_raw_key_shortcut, evaluation_raw_key_shortcut,
@@ -53,39 +75,34 @@ use crate::input::{
     raw_key_screen_route, raw_key_text_route, raw_pad_screen_route, smx_panel_press_feedback_plan,
 };
 use crate::input_backend::{InputBackendConfig, launch_input_backends};
+use crate::input_delivery::{InputBoundary, PendingInputs};
 use crate::interaction::ProcessExitRequest;
 use crate::lighting::{
     GameplayLightSyncTarget, LightInputRoute, OperatorMenuButtonRoute, SmxAnimationSyncKey,
-    SmxPanelDriver, hide_flags_for_profiles, light_input_route, lighting_frame_active,
-    lighting_frame_plan, lights_test_view, load_cabinet_light_chart, operator_menu_button_route,
+    SmxPanelDriver, gameplay_pad_light_column, hide_flags_for_profiles, light_input_route,
+    lighting_frame_active, lighting_frame_plan, lights_test_view, load_cabinet_light_chart,
+    operator_menu_button_route,
     smx_pad_blackout, smx_pad_gif_frame_plan,
 };
-use crate::navigation::{
-    TransitionCompletion, TransitionMusicPaths, TransitionState, is_actor_fade_screen,
-};
+use crate::navigation::tick_gameplay_during_transition;
 use crate::offset_prompt::{
     GameplayOffsetSavePrompt, GameplayOffsetSnapshot, OffsetPromptInput,
     gameplay_offset_prompt_needed, gameplay_offset_prompt_text, gameplay_offset_save_targets,
     gameplay_offset_saveable_changed, route_offset_prompt_input,
 };
 use crate::profile_session::{
-    persist_gameplay_combo_carry, profile_selection_session_plan, record_last_played_course,
-    reset_operator_profile_session,
+    persist_gameplay_combo_carry, record_last_played_course, reset_operator_profile_session,
 };
 use crate::restart::{
     GameplayReloadSource, GameplayRestartRoute, RestartPrepareSource, fast_gameplay_restart_plan,
     gameplay_reload_source, gameplay_restart_prepare_source, gameplay_restart_route,
     practice_from_eval_allowed, practice_reload_allowed, practice_restart_prepare_source,
-    restart_chart_steps, restart_payload_from_eval,
+    restart_chart_steps,
 };
 use crate::runtime::ShellState;
-use crate::screen_flow::{
-    LateJoinContext, ProfileSelectionContext, SelectMusicJoinContext, ThemeEffectRouteContext,
-    evaluation_summary_return_to, late_join_side, profile_selection_plan, select_music_join_plan,
-    theme_effect_route_plan,
-};
-use crate::screenshot::{AutoScreenshotFrameContext, auto_screenshot_frame_plan};
-use crate::session::SessionState as ShellSessionState;
+use crate::screen_flow::evaluation_summary_return_to;
+use crate::song_loading;
+pub use crate::session::SessionState;
 use crate::session_results::{
     fill_stage_indices, post_select_display_stage_count, post_select_display_stages,
 };
@@ -101,7 +118,6 @@ use crate::window_state::{WindowMinimizePlan, exclusive_fullscreen_focus_plan};
 use crate::window_state::{
     apply_shell_surface_active, apply_shell_window_focus, apply_shell_window_occlusion,
 };
-use deadlib_assets::AssetManager;
 use deadlib_assets::upload::TextureUploadBudget;
 use deadlib_platform::frame_pacing::{
     FrameIntervalState, FrameLoopMode, FrameWaitControl, elapsed_us_between, elapsed_us_since,
@@ -115,6 +131,7 @@ use deadlib_render as renderer_backend;
 use deadlib_render_core as renderer;
 use deadlib_render_core::{BackendType, PresentModePolicy};
 use deadsync_assets::media_cache;
+use deadsync_assets::noteskin::Noteskin;
 use deadsync_config as config;
 use deadsync_config::dirs::AppDirs;
 use deadsync_config::frame_pacing::stutter_severity;
@@ -125,30 +142,29 @@ use deadsync_profile_gameplay::{
     gameplay_config_from_config, gameplay_play_style_from_profile,
     gameplay_player_side_from_profile, gameplay_tick_mode_from_profile,
 };
-use deadsync_simfile::{app_runtime as song_loading, sync_offset};
+use deadsync_simfile::sync_offset;
 use deadsync_theme_simply_love::color;
 use deadsync_theme_simply_love::views::{
-    BookkeepingView, OptionsInitView, OptionsPackSyncView, OptionsSongPackView,
-    SelectMusicInitView, TimingHealth,
+    BookkeepingView, OptionsInitView,
+    OptionsPackSyncView, OptionsSongPackView, SelectMusicInitView,
 };
 use deadsync_theme_simply_love::{
     screens::{
-        self, content_browser, credits, evaluation, evaluation_summary, gameover, gameplay, init,
-        initials, input as input_screen, manage_local_profiles, mappings, menu, options,
-        overscan_adjustment, player_options, practice, profile_load, sandbox, select_color,
-        select_course, select_mode, select_music, select_profile, select_style, test_lights,
+        self, content_browser, credits, evaluation_summary, gameover,
+        initials, input as input_screen, manage_local_profiles, mappings, options,
+        overscan_adjustment, practice, profile_load, sandbox, select_color,
+        select_course, select_mode, select_music, select_style, test_lights,
     },
-    visual_styles,
 };
-use winit::{
+use deadlib_window::{
     application::ApplicationHandler,
-    event::{StartCause, WindowEvent},
+    event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::Window,
 };
 
-use log::{debug, error, info, trace, warn};
-use smallvec::SmallVec;
+use deadlib_log::{debug, error, info, trace, warn};
+use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::{
     error::Error,
@@ -164,26 +180,36 @@ use std::{
     not(target_os = "macos")
 ))]
 compile_error!(
-    "deadsync control input requires a raw keyboard backend; only Windows, Linux, FreeBSD, and macOS are wired for full app input"
+    "deadsync control input is only wired for Windows, Linux, FreeBSD, and macOS"
 );
 
 use deadlib_platform::input::PadEvent;
 use deadlib_platform::input::RawKeyboardEvent;
 use deadlib_present::actors::Actor;
+use deadsync_assets::gameplay_stage::{
+    ActiveGameplayStage, GameplayHost, GameplayStageInput, PracticeLivePresentation,
+    prepare_gameplay_stage,
+};
 use deadsync_chart::{GameplayChartData, STANDARD_DIFFICULTY_COUNT, SongData};
 use deadsync_core::input::MAX_PLAYERS;
+use deadsync_core::session_flow::EvaluationOrigin;
+use deadsync_gameplay::stage_charts::take_player_charts;
+use deadsync_gameplay::practice::PracticeHost;
 #[cfg(test)]
-use deadsync_gameplay::CourseDisplayTotals;
-use deadsync_gameplay::{
-    GameplaySession, GameplayViewport, LeadInTiming, ReplayInputEdge, ReplayOffsetSnapshot,
-};
+use deadsync_gameplay::{CourseDisplayTotals, course_progress::CourseProgress};
+use deadsync_gameplay::{GameplaySession, GameplayViewport, LeadInTiming};
 use deadsync_input as logical_input;
 use deadsync_input::{InputEvent, VirtualAction};
 use deadsync_input_fsr as fsr_input;
-use deadsync_lights::cabinet_chart::{
+use crate::lighting::cabinet_chart::{
     cabinet_light_chart_from_loaded, cabinet_light_key, cabinet_light_plan,
 };
 use deadsync_lights::{self as lights, HideFlags};
+use deadsync_online::gameplay_lobby::GameplayLobbySession;
+use deadsync_gameplay::stage_launch::{StageLaunch, StageLaunchPrompt, StageLaunchTarget};
+use deadsync_assets::song_lua::apply_song_lua_reload;
+use deadsync_profile_gameplay::stage_charts::gameplay_chart_entry_plan;
+use deadsync_profile_gameplay::stage_options::StageOptions;
 #[cfg(test)]
 use deadsync_rules::judgment as judgment_rules;
 use deadsync_rules::scroll::ScrollSpeedSetting;
@@ -191,37 +217,63 @@ use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::timing as timing_rules;
 use deadsync_theme::views::{
     AppPathView, AppPathsView, AudioOptionsView, DensityGraphView as DensityGraphSource,
-    NoteskinCatalogView, SmxAssignmentView,
+    EvaluationStageView, GameplayReplayView, GameplayStageIntro, GameplayStageView, NoteskinCatalogView,
+    ScoreboxLocalView, ScoreboxMachineView, ScoreboxSideView, SmxAssignmentView,
 };
-use deadsync_theme::{AudioRequest, PlatformRequest, RevealPathKind};
-use deadsync_theme_simply_love::screens::SimplyLoveScreen as CurrentScreen;
+use deadsync_theme::color::ThemeJudgmentPalette;
+use deadsync_assets::gameplay_presentation::{
+    GameplayPresentationInit, GameplayRenderView, GameplayTextPrewarm,
+};
+use deadsync_theme::evaluation::ThemeEvaluation;
+use deadsync_theme::main_menu::{MainMenuFrame, MainMenuPhase, MenuBackgroundMovie};
+use deadsync_theme::player_options::PlayerOptionsEntry;
+use deadsync_theme::profile_picker::{ProfilePickerContext, ThemeProfilePicker};
+use deadsync_theme::select_music::DensityGraphSlot;
+use deadsync_theme::{
+    AudioRequest, PlatformRequest, RevealPathKind, ThemeResources,
+    TransitionCompletion, UiCue,
+};
 use deadsync_theme_simply_love::views::{
-    EvaluationContextView, EvaluationInitView, EvaluationPlayerView, EvaluationPolicyView,
+    EvaluationContextView, EvaluationPlayerView, EvaluationPolicyView,
     EvaluationRuntimeView, EvaluationSubmissionView, MUSIC_WHEEL_SLOT_COUNT, MusicWheelRankSource,
     MusicWheelRuntimeRequest, MusicWheelRuntimeView, MusicWheelSlotRuntimeRequest,
-    MusicWheelSlotRuntimeView, PostSelectStageView, ScoreboxLocalView, ScoreboxMachineView,
-    ScoreboxSideView, ScreenBarBackgroundView, SelectCourseContextView, SelectCoursePolicyView,
+    MusicWheelSlotRuntimeView, PostSelectStageView, SelectCourseContextView,
+    SelectCoursePolicyView,
     SelectCourseRuntimeView, SelectCourseScoreRequest, SelectCourseScoreView, SelectFlowPlayerView,
-    SimplyLoveDensityGraphSlot as DensityGraphSlot, SimplyLoveGrooveStatsService,
-    SimplyLoveVisualPolicyView, VisualBackgroundView,
+    SelectMusicSessionView,
+    SimplyLoveGrooveStatsService, SimplyLoveVisualPolicyView,
 };
-use deadsync_theme_simply_love::{
-    SimplyLoveConfigRequest, SimplyLoveContentRequest, SimplyLoveDebugRequest,
-    SimplyLoveEffect as ThemeEffect, SimplyLoveHardwareRequest,
-    SimplyLoveInputResult as ThemeInputResult, SimplyLoveLobbyRequest, SimplyLoveMediaRequest,
-    SimplyLoveOnlineRequest, SimplyLoveProfileImportEvent, SimplyLoveProfileRequest,
-    SimplyLoveQrLoginService, SimplyLoveRuntimeRequest, SimplyLoveSyncEvent, SimplyLoveSyncOwner,
-    SimplyLoveSyncRequest,
+use deadsync_theme::app_requests::{
+    ConfigRequest,
+    ContentRequest,
+    DebugRequest,
+    AppEffect as ThemeEffect,
+    HardwareRequest,
+    AppInputResult as ThemeInputResult,
+    LobbyRequest,
+    MediaRequest,
+    OnlineRequest,
+    ProfileImportEvent,
+    QrLoginService,
+    RuntimeRequest,
+    SyncEvent,
+    SyncOwner,
+    SyncRequest,
+    gameplay_action_for_effect,
 };
 
 /// The main Options rows that launch standalone child screens should regain
 /// focus when those children return. Other entries either start at the first
 /// row or reopen a specific nested submenu below.
-const fn options_entry_restores_main_selection(from: CurrentScreen) -> bool {
+const fn options_entry_restores_main_selection(
+    from: CurrentScreen,
+    input_started_from_main: bool,
+) -> bool {
     matches!(
         from,
         CurrentScreen::Credits | CurrentScreen::ManageLocalProfiles
-    )
+    ) || (input_started_from_main
+        && matches!(from, CurrentScreen::Mappings | CurrentScreen::Input))
 }
 
 /// Returning from a played song refreshes wheel data in place so Guest
@@ -235,9 +287,6 @@ const fn resumes_music_wheel(from: CurrentScreen) -> bool {
 
 /// Imperative effects to be executed by the shell.
 /* -------------------- transition timing constants -------------------- */
-const MENU_ACTORS_FADE_DURATION: f32 = 0.65;
-const COURSE_MIN_SECONDS_TO_STEP_NEXT_SONG: f32 = 4.0;
-const COURSE_MIN_SECONDS_TO_MUSIC_NEXT_SONG: f32 = 0.0;
 const GAMEPLAY_PRELOAD_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const GAMEPLAY_OFFSET_PROMPT_Z_BACKDROP: i16 = 31990;
 const GAMEPLAY_OFFSET_PROMPT_Z_CURSOR: i16 = 31991;
@@ -282,15 +331,12 @@ struct FramePolicy {
 
 impl FramePolicy {
     fn from_config(config: &config::app_config::Config) -> Self {
-        let visual = simply_love_visual_policy(config);
+        let visual = SimplyLoveVisualPolicyView::from_config(config);
         Self {
             visual,
             smx: SmxFramePolicy::from_config(config),
             lights: LightingFramePolicy::from_config(config),
-            theme_background_video: (config.visual_style.is_srpg()
-                && config.show_video_backgrounds)
-                .then_some(visual.assets.shared_background_video)
-                .flatten(),
+            theme_background_video: visual.background_video(config.show_video_backgrounds),
             game_flag: config.game_flag,
             gameplay_banner_mode: config.gameplay_banner_mode,
             version_overlay_side: config.version_overlay_side,
@@ -308,7 +354,7 @@ impl FramePolicy {
 
 #[derive(Clone, Copy)]
 struct SmxFramePolicy {
-    default_pad_config: deadsync_smx::SmxPadPreset,
+    default_pad_config: logical_input::devices::SmxPadPreset,
     default_light_brightness: u8,
     input: bool,
     manages_pad_config: bool,
@@ -347,7 +393,7 @@ impl LightingFramePolicy {
         Self {
             driver: config.lights_driver,
             gameplay_pad_lights: config.lights_gameplay_pad_lights,
-            theme_index: config.simply_love_color,
+            theme_index: config.theme_color,
             simplify_bass: config.lights_simplify_bass,
             smx_input: config.smx_input,
             smx_panel_lights: config.smx_panel_lights,
@@ -518,21 +564,6 @@ const fn screen_entry_runtime_views(screen: CurrentScreen) -> u8 {
     }
 }
 
-const MAX_TRANSITION_LOBBY_EFFECTS: usize = 3;
-
-fn retain_lobby_effects(effects: &mut Vec<ThemeEffect>) {
-    debug_assert!(effects.len() <= crate::gameplay_runtime::MAX_UPDATE_EFFECTS);
-    effects.retain(|effect| {
-        matches!(
-            effect,
-            ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                SimplyLoveOnlineRequest::Lobby(_)
-            ))
-        )
-    });
-    debug_assert!(effects.len() <= MAX_TRANSITION_LOBBY_EFFECTS);
-}
-
 fn song_lua_seed() -> u32 {
     // Match native ITGmania's wall-time seed, resolved once per load so all
     // compilation probes and retries use the same random stream.
@@ -559,7 +590,27 @@ fn gameplay_session() -> GameplaySession {
     }
 }
 
-fn gameplay_offset_snapshot(gs: &gameplay::State) -> GameplayOffsetSnapshot {
+type GameplayState = GameplayHost<GameplayLobbySession, MountedGameplay>;
+type PracticeState = PracticeHost<GameplayState, practice::PracticePresentation>;
+pub(crate) type EvaluationState = <ActiveTheme as ThemeEvaluation>::EvaluationState;
+type PracticeEditSnapshot = crate::gameplay_runtime::PracticeEditSnapshot<
+    <practice::PracticePresentation as PracticeLivePresentation<MountedGameplay>>::EditSnapshot,
+>;
+
+fn gameplay_presentation_init(
+    profiles: &[profile_data::Profile; MAX_PLAYERS],
+) -> GameplayPresentationInit {
+    let hud = profile::gameplay_hud_snapshot();
+    let catalog = config::judgment_palettes::runtime_catalog(ActiveTheme::JUDGMENT_PRESET);
+    let judgment_palettes =
+        std::array::from_fn(|player| catalog.resolve(profiles[player].judgment_palette_id.as_deref()));
+    GameplayPresentationInit {
+        hud,
+        judgment_palettes,
+    }
+}
+
+fn gameplay_offset_snapshot(gs: &GameplayState) -> GameplayOffsetSnapshot {
     GameplayOffsetSnapshot {
         initial_global_seconds: gs.initial_global_offset_seconds(),
         global_seconds: gs.global_offset_seconds(),
@@ -571,7 +622,7 @@ fn gameplay_offset_snapshot(gs: &gameplay::State) -> GameplayOffsetSnapshot {
 
 #[inline(always)]
 fn stutter_diag_enabled() -> bool {
-    log::log_enabled!(log::Level::Trace)
+    deadlib_log::log_enabled!(deadlib_log::Level::Trace)
 }
 
 #[inline(always)]
@@ -586,11 +637,19 @@ const fn saturating_u32(value: usize) -> u32 {
 /// Active screen data bundle.
 pub struct ScreensState {
     current_screen: CurrentScreen,
-    menu_state: menu::State,
-    gameplay_state: Option<gameplay::State>,
-    practice_state: Option<practice::State>,
+    session_screen_support: deadsync_core::session_flow::SessionNavigationPolicy,
+    menu_state: crate::title_menu::InstalledMenu,
+    gameplay_state: Option<GameplayState>,
+    gameplay_outro: Option<Box<dyn deadsync_theme::stage::StageOutroPresentation<Actor>>>,
+    evaluation_departure: Option<deadsync_theme::stage::EvaluationDeparture<Actor>>,
+    stage_presentation: Box<dyn deadsync_theme::stage::StagePresentation<Actor>>,
+    stage_card: Option<Box<dyn deadsync_theme::stage::StageCardPresentation<Actor>>>,
+    session_end: Option<crate::post_game::SessionEndRuntime>,
+    practice_state: Option<PracticeState>,
     gameplay_score_cursor: crate::gameplay_runtime::ScoreRuntimeCursor,
+    gameplay_telemetry: crate::gameplay_runtime::GameplayTelemetryCursor,
     options_state: options::State,
+    system_options_presentation: Option<Box<dyn deadsync_theme::system_options::SystemOptionsPresentation<Actor>>>,
     content_browser_state: content_browser::State,
     credits_state: credits::State,
     manage_local_profiles_state: manage_local_profiles::State,
@@ -606,25 +665,35 @@ pub struct ScreensState {
     smx_autoprompt_latched: bool,
     smx_options_light_preview: deadsync_smx::OptionsLightPreview,
     smx_po_light_preview: deadsync_smx::PlayerOptionsLightPreview,
-    player_options_state: Option<player_options::State>,
-    init_state: init::State,
-    select_profile_state: select_profile::State,
-    select_color_state: select_color::State,
+    player_options_state: Option<crate::player_options::PlayerOptionsState>,
+    player_options_layout: Option<PlayerOptionsLayoutFactory>,
+    startup_load: StartupLoad,
+    startup_screen: Box<StartupScreen>,
+    transitions: ScreenTransitionMount,
+    attract: Option<attract_demo::AttractRuntime>,
+    select_profile_state: <ActiveTheme as ThemeProfilePicker>::ProfilePickerState,
+    select_color_state: Option<select_color::State>,
     arrowcloud_login_state: screens::arrowcloud_login::State,
     groovestats_login_state: screens::groovestats_login::State,
     select_style_state: select_style::State,
     select_play_mode_state: select_mode::State,
+    selection_presentation: Option<Box<dyn deadsync_theme::selection::SelectionPresentation<Actor>>>,
+    music_wheel: Option<Box<dyn deadsync_theme::selection::MusicWheelPresentation<Actor>>>,
     profile_load_state: profile_load::State,
     select_music_state: select_music::State,
+    stage_launch: StageLaunch<StageSelection>,
     select_course_state: select_course::State,
     sandbox_state: sandbox::State,
-    evaluation_state: evaluation::State,
+    evaluation_state: EvaluationState,
+    evaluation_overview: Option<evaluation_views::ResultOverview>,
+    evaluation_origin: EvaluationOrigin,
+    evaluation_stage: Option<EvaluationStage>,
+    evaluation_capture: EvaluationCapture,
+    course_evaluation: evaluation_views::CourseEvaluationPages,
     evaluation_summary_state: evaluation_summary::State,
     initials_state: initials::State,
     gameover_state: gameover::State,
 }
-
-pub type SessionState = ShellSessionState<evaluation::State>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct InputRoutePolicy {
@@ -661,15 +730,49 @@ pub struct AppState {
     shell: ShellState,
     screens: ScreensState,
     session: SessionState,
+    pending_stage: Option<StageStart>,
     coin: crate::coin::State,
     gameplay_offset_save_prompt: Option<GameplayOffsetSavePrompt>,
     play_input_policy: InputRoutePolicy,
 }
 
+// Gameplay preparation loads Lua and builds the stage on the worker stack.
+// Debug builds need room for the stage's large temporaries as well as Lua calls.
+const GAMEPLAY_PREPARE_STACK_BYTES: usize = 32 * 1024 * 1024;
+
 struct PendingGameplayInit {
-    receiver: std::sync::mpsc::Receiver<Result<gameplay::State, String>>,
+    receiver: std::sync::mpsc::Receiver<Result<GameplayState, String>>,
     finish: PendingGameplayFinish,
     loading: Option<SongLuaLoading>,
+    stage_card: Option<StageCardVisit>,
+    ready: Option<Box<GameplayState>>,
+}
+
+impl PendingGameplayInit {
+    fn poll(&mut self, now: Instant) -> Result<Option<GameplayState>, String> {
+        if self.ready.is_some() {
+            return if self.stage_card.as_ref().is_some_and(|card| !card.finished(now)) {
+                Ok(None)
+            } else {
+                Ok(self.ready.take().map(|state| *state))
+            };
+        }
+        let stage = match self.receiver.try_recv() {
+            Ok(result) => result?,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err("Gameplay preparation worker stopped without returning a state".into());
+            }
+        };
+        if let Some(card) = &mut self.stage_card {
+            card.mark_ready(now);
+            if !card.finished(now) {
+                self.ready = Some(Box::new(stage));
+                return Ok(None);
+            }
+        }
+        Ok(Some(stage))
+    }
 }
 
 enum PendingGameplayFinish {
@@ -681,8 +784,8 @@ struct PracticeInitFinish {
     started: Instant,
     payload_ms: f64,
     config: config::app_config::Config,
-    runtime: deadsync_theme_simply_love::views::PracticeRuntimeView,
-    edit_snapshot: Option<practice::EditSnapshot>,
+    init: crate::gameplay_runtime::PracticeInit,
+    edit_snapshot: Option<PracticeEditSnapshot>,
 }
 
 struct GameplayPreload {
@@ -721,25 +824,13 @@ struct GameplayInitFinish {
     config: config::app_config::Config,
 }
 
-fn apply_course_noteskins(course_page: &mut evaluation::State, song_pages: &[evaluation::State]) {
-    for summary in course_page.score_info.iter_mut().flatten() {
-        if summary.noteskin.is_none() {
-            summary.noteskin = song_pages
-                .iter()
-                .flat_map(|page| page.score_info.iter().flatten())
-                .filter(|song| song.side == summary.side)
-                .find_map(|song| song.noteskin.clone());
-        }
-    }
-}
-
 fn evaluation_context_view(
     policy: EvaluationPolicyView,
     profile: &profile_data::MusicProfileSnapshot,
 ) -> EvaluationContextView {
     let profiles = &profile.scorebox;
     let judgment_palettes = deadsync_config::judgment_palettes::runtime_catalog(
-        deadsync_theme_simply_love::color::JUDGMENT_PRESET,
+        ActiveTheme::JUDGMENT_PRESET,
     );
     EvaluationContextView {
         policy,
@@ -769,97 +860,55 @@ fn evaluation_context_view(
     }
 }
 
-pub(crate) const fn scorebox_pane_filter(
-    config: &config::app_config::Config,
-) -> deadsync_score::SelectMusicScoreboxFilter {
-    deadsync_score::SelectMusicScoreboxFilter {
-        groovestats_itg: config.groovestats_scorebox_itg,
-        groovestats_ex: config.groovestats_scorebox_ex,
-        groovestats_events: config.groovestats_scorebox_events,
-        arrowcloud_regular: config::options::arrowcloud_regular_boards_shown(
-            config.arrowcloud_regular_boards,
-            config.enable_groovestats,
-        ),
-        arrowcloud_events: config.arrowcloud_event_boards,
-        golf: config.enable_golf,
-        events_first: config.select_music_scorebox_events_first,
-    }
-}
-
-fn simply_love_visual_policy(config: &config::app_config::Config) -> SimplyLoveVisualPolicyView {
-    let srpg10 = config.visual_style.is_srpg()
-        && matches!(config.srpg_variant, config::theme::SrpgVariant::Srpg10);
-    let ecs15 = visual_styles::ecs15_active(config.visual_style, config.srpg_variant);
-    let background = match config.visual_style {
-        _ if ecs15 => VisualBackgroundView::Ecs15,
-        config::theme::VisualStyle::Technique => VisualBackgroundView::Technique,
-        config::theme::VisualStyle::Srpg9 => VisualBackgroundView::Srpg,
-        _ => VisualBackgroundView::Tiled,
-    };
-    let screen_bar = match config
-        .machine_bar_color
-        .resolve(config.visual_style.presentation_style(config.srpg_variant))
-    {
-        config::theme::MachineBarColor::Default => ScreenBarBackgroundView::Default,
-        config::theme::MachineBarColor::Colored => ScreenBarBackgroundView::Colored(if srpg10 {
-            color::srpg10_rgba(config.simply_love_color)
-        } else if ecs15 {
-            color::decorative_rgba(config.simply_love_color)
-        } else {
-            color::srpg9_rgba(config.simply_love_color)
-        }),
-        config::theme::MachineBarColor::Transparent => ScreenBarBackgroundView::Transparent,
-    };
-
-    SimplyLoveVisualPolicyView {
-        background,
-        assets: visual_styles::for_style_and_variant(config.visual_style, config.srpg_variant),
-        machine_font: config.machine_font,
-        title_logo_texture_key: if ecs15 {
-            Some(visual_styles::ECS15_TITLE_LOGO)
-        } else {
-            srpg10.then_some(visual_styles::SRPG10_TITLE_LOGO)
-        },
-        srpg10_tint: srpg10,
-        screen_bar,
-    }
-}
-
 fn build_course_summary_eval_state(
     stage: &stage_stats::StageSummary,
     routine_shared: Option<&stage_stats::PlayerStageSummary>,
-    course_graph_stages: &[Vec<deadsync_theme_simply_love::views::CourseGraphStage>; MAX_PLAYERS],
+    course_graph_stages: &[Vec<deadsync_theme::views::CourseGraphStageView>; MAX_PLAYERS],
     active_color_index: i32,
-    session_elapsed: f32,
-    gameplay_elapsed: f32,
     config: &config::app_config::Config,
-) -> evaluation::State {
+    mounted_overview: bool,
+) -> CourseEvaluationPage {
     let profile = profile_data::runtime_music_profile_snapshot(
         config.enable_groovestats,
         config.enable_arrowcloud,
         config.auto_populate_gs_scores,
     );
-    let score_info = build_course_summary_score_info(
+    let profiles = course_summary_profiles(stage, profile.scorebox.play_style, profile.scorebox.player_side);
+    let evaluation_stage = EvaluationStage::from_stage_result(
+        stage,
+        profiles.each_ref().map(|profile| {
+            profile.as_ref().map(|(side, profile)| (*side, profile.scroll_speed))
+        }),
+    );
+    let scores = build_course_summary_score_info(
         stage,
         routine_shared,
         course_graph_stages,
         profile.scorebox.play_style,
+        &profiles,
+    ).into();
+    let routine_percent = routine_shared.map(|shared| shared.score_percent);
+    let overview = evaluation_views::prepare_overview(
+        mounted_overview, &scores, routine_percent, None, profile.scorebox.play_style,
         profile.scorebox.player_side,
     );
-    let mut state = evaluation::init_from_score_info(
-        score_info,
-        routine_shared.map(|shared| shared.score_percent),
+    let capture = EvaluationCapture::from_scores(&scores);
+    let state = ActiveTheme::init_course_evaluation(
+        scores,
+        routine_percent,
         stage.duration_seconds,
         evaluation_context_view(
             evaluation_views::EvaluationFramePolicy::from_config(config).context(),
             &profile,
         ),
+        active_color_index,
     );
-    state.active_color_index = active_color_index;
-    evaluation::sync_elapsed(&mut state, session_elapsed, gameplay_elapsed);
-    state.return_to_course = true;
-    state.allow_online_panes = false;
-    state
+    CourseEvaluationPage {
+        view: state,
+        overview,
+        stage: evaluation_stage,
+        capture,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -879,12 +928,12 @@ struct PostSelectStageKey {
 
 fn sync_gameplay_banners(
     media: &mut DynamicMedia,
-    assets: &mut AssetManager,
+    assets: &mut RenderAssets,
     backend: &mut renderer_backend::Backend,
-    state: &gameplay::State,
+    state: &GameplayState,
     mode: config::theme::GameplayBannerMode,
 ) {
-    let visible_paths: SmallVec<[&Path; 2]> = gameplay::visible_banner_paths(state)
+    let visible_paths: SmallVec<[&Path; 2]> = state.presentation.visible_banner_paths(&state.stage)
         .into_iter()
         .flatten()
         .collect();
@@ -903,12 +952,12 @@ fn sync_gameplay_banners(
 
 fn prewarm_gameplay_banners(
     media: &mut DynamicMedia,
-    assets: &mut AssetManager,
+    assets: &mut RenderAssets,
     backend: &mut renderer_backend::Backend,
-    state: &gameplay::State,
+    state: &GameplayState,
     mode: config::theme::GameplayBannerMode,
 ) {
-    let visible_paths: SmallVec<[&Path; 2]> = gameplay::visible_banner_paths(state)
+    let visible_paths: SmallVec<[&Path; 2]> = state.presentation.visible_banner_paths(&state.stage)
         .into_iter()
         .flatten()
         .collect();
@@ -919,7 +968,9 @@ fn prewarm_gameplay_banners(
     for path in &visible_paths {
         if deadlib_assets::dynamic::is_dynamic_video_path(path) {
             if let Err(e) =
-                deadsync_assets::dynamic_media::set_banner_texture_for_path(assets, backend, path)
+                deadsync_assets::dynamic_media::set_banner_texture_for_path(
+                    assets, backend, path, banner_cache_options(),
+                )
             {
                 warn!(
                     "Failed to reset gameplay banner poster '{}': {e:?}",
@@ -927,7 +978,7 @@ fn prewarm_gameplay_banners(
                 );
             }
         } else {
-            media_cache::ensure_banner_texture(assets, backend, path);
+            media_cache::ensure_banner_texture(assets, backend, path, banner_cache_options);
         }
     }
     if let Some(looped) = mode.looped() {
@@ -937,10 +988,10 @@ fn prewarm_gameplay_banners(
     }
 }
 
-fn gameplay_background_video_path(state: &gameplay::State) -> Option<&Path> {
-    state
-        .background_allow_video
-        .then_some(state.current_background_path.as_deref())
+fn gameplay_background_video_path(state: &GameplayState) -> Option<&Path> {
+    let background = state.presentation.background();
+    background.background_allow_video
+        .then_some(background.current_background_path.as_deref())
         .flatten()
         .filter(|path| deadlib_assets::dynamic::is_dynamic_video_path(path))
 }
@@ -957,12 +1008,12 @@ fn independent_banner_video_paths<'a>(
 }
 
 fn prewarm_gameplay_text_layout_cache(
-    assets: &AssetManager,
+    assets: &RenderAssets,
     metrics: &Metrics,
     cache: &mut compose::TextLayoutCache,
     compose_scratch: &mut compose::ComposeScratch,
     actor_scratch: &mut Vec<Actor>,
-    state: &mut gameplay::State,
+    state: &mut GameplayState,
     config: &config::app_config::Config,
     edit_measure_text: bool,
 ) {
@@ -974,11 +1025,10 @@ fn prewarm_gameplay_text_layout_cache(
     cache.begin_frame_stats(true);
     compose_scratch.clear_retained_frames();
 
-    if let Some(scratch) = state.song_scratch.as_mut() {
-        deadsync_song_lua::playback::prewarm_texture_bindings(&state.gameplay, scratch, assets);
-    }
+    state.stage.prewarm_song_texture_bindings(assets);
+    state.presentation.refresh_frame(&mut state.stage, config);
+    state.presentation.prewarm_assets();
     let fonts = assets.fonts();
-    screens::components::gameplay::gameplay_stats::refresh_density_graph_meshes(state);
     // Build the representative opening frame in the App-owned actor buffer.
     // Any song-specific capacity growth is therefore paid at this transition
     // boundary and retained for the first live frame instead of being repeated
@@ -988,9 +1038,9 @@ fn prewarm_gameplay_text_layout_cache(
         actor_scratch,
         state,
         assets,
-        gameplay::ActorViewOverride::default(),
+        GameplayRenderView::default(),
         arrow_effect_time_seconds(started),
-        simply_love_visual_policy(config),
+        (),
     );
     let actor_segments = segments.segments(state.song_frame(), actor_scratch);
     let mut render = compose::build_passes(
@@ -1007,23 +1057,10 @@ fn prewarm_gameplay_text_layout_cache(
     );
     compose_scratch.recycle_frame(&mut render);
     actor_scratch.clear();
-    gameplay::prewarm_text_layout(cache, compose_scratch, fonts, state);
-    screens::components::gameplay::gameplay_stats::prewarm_text_layout(cache, fonts, assets, state);
-    screens::components::gameplay::notefield::prewarm_text_layout(cache, fonts, state);
-    screens::components::gameplay::gameplay_stats::prewarm_frame_text_scratch(
-        cache,
-        compose_scratch,
-        fonts,
-        state,
+    state.presentation.prewarm_text(
+        &state.stage, &state.lobby_session,
+        GameplayTextPrewarm { cache, scratch: compose_scratch, assets, edit_measure_text },
     );
-    screens::components::gameplay::notefield::prewarm_frame_text_scratch(
-        cache,
-        compose_scratch,
-        fonts,
-        state,
-        edit_measure_text,
-    );
-    gameplay::prewarm_compose_storage(compose_scratch, state);
     // Keep a bounded song-local allowance for genuinely dynamic values. Reserving
     // it here avoids layout-arena growth and all pruning during live gameplay.
     cache.lock_growth_with_reserve(GAMEPLAY_TEXT_LAYOUT_LIVE_RESERVE);
@@ -1048,23 +1085,23 @@ fn prewarm_gameplay_text_layout_cache(
 
 #[inline(always)]
 fn arrow_effect_time_seconds(at: Instant) -> f64 {
-    deadlib_platform::host_time::instant_nanos(at) as f64 / 1_000_000_000.0
+    deadlib_platform::uptime::since_start(at).as_secs_f64()
 }
 
 fn app_path_view(path: PathBuf) -> AppPathView {
     AppPathView {
-        display: deadlib_platform::dirs::path_shorthand(&path),
+        display: Arc::from(deadlib_platform::dirs::path_shorthand(&path)),
         path,
     }
 }
 
-fn wheel_banner_path(entry: Option<&select_music::MusicWheelEntry>) -> Option<PathBuf> {
+fn wheel_banner_path(entry: Option<&MusicWheelEntry>) -> Option<PathBuf> {
     match entry {
-        Some(select_music::MusicWheelEntry::Song(song)) => song.banner_path.clone(),
-        Some(select_music::MusicWheelEntry::PackHeader { banner_path, .. }) => {
+        Some(MusicWheelEntry::Song(song)) => song.banner_path.clone(),
+        Some(MusicWheelEntry::PackHeader { banner_path, .. }) => {
             banner_path.as_deref().map(Path::to_path_buf)
         }
-        None => None,
+        Some(MusicWheelEntry::Random(_)) | None => None,
     }
 }
 
@@ -1147,11 +1184,15 @@ fn options_init_view(
     dirs: &AppDirs,
     audio: AudioOptionsView,
     bookkeeping: crate::coin::Bookkeeping,
+    layout: deadsync_theme::system_options::SystemOptionsLayout,
 ) -> OptionsInitView {
     OptionsInitView {
         config: config::runtime::get(),
+        split_graphics: layout.split_graphics,
+        service_order: layout.service_order,
+        page_timing: layout.timing,
         judgment_palettes: (*deadsync_config::judgment_palettes::runtime_catalog(
-            deadsync_theme_simply_love::color::JUDGMENT_PRESET,
+            ActiveTheme::JUDGMENT_PRESET,
         ))
         .clone(),
         updater_capabilities: updater::capabilities(),
@@ -1170,6 +1211,53 @@ fn options_init_view(
 }
 
 impl ScreensState {
+    fn select_color(&self) -> &select_color::State {
+        self.select_color_state.as_ref().expect("Select Color is mounted")
+    }
+
+    fn select_color_mut(&mut self) -> &mut select_color::State {
+        self.select_color_state.as_mut().expect("Select Color is mounted")
+    }
+
+    fn advance_session_end_entry(&mut self, delta: f32) {
+        if matches!(
+            self.current_screen,
+            CurrentScreen::EvaluationSummary | CurrentScreen::Initials | CurrentScreen::GameOver
+        )
+            && let Some(ending) = self.session_end.as_mut()
+        {
+            ending.advance_entry(self.current_screen, delta);
+        }
+    }
+
+    fn wheel(
+        &self,
+        screen: CurrentScreen,
+    ) -> Option<&dyn deadsync_theme::selection::MusicWheelPresentation<Actor>> {
+        if screen == CurrentScreen::SelectMusic
+            && let Some(wheel) = self.music_wheel.as_deref()
+        {
+            return Some(wheel);
+        }
+        self.selection_presentation.as_deref().map(|selection| {
+            selection as &dyn deadsync_theme::selection::MusicWheelPresentation<Actor>
+        })
+    }
+
+    fn wheel_mut(
+        &mut self,
+        screen: CurrentScreen,
+    ) -> Option<&mut dyn deadsync_theme::selection::MusicWheelPresentation<Actor>> {
+        if screen == CurrentScreen::SelectMusic
+            && let Some(wheel) = self.music_wheel.as_deref_mut()
+        {
+            return Some(wheel);
+        }
+        self.selection_presentation.as_deref_mut().map(|selection| {
+            selection as &mut dyn deadsync_theme::selection::MusicWheelPresentation<Actor>
+        })
+    }
+
     fn new(
         dirs: &AppDirs,
         color_index: i32,
@@ -1177,19 +1265,25 @@ impl ScreensState {
         dedicated_three_key_nav: bool,
         audio_options: AudioOptionsView,
         bookkeeping: crate::coin::Bookkeeping,
+        mount: ThemeMount,
     ) -> Self {
-        let mut menu_state = menu::init();
-        menu_state.active_color_index = color_index;
+        let menu_state = (mount.title)(color_index);
 
-        let mut select_profile_state = select_profile::init(crate::local_profiles::picker_view());
-        select_profile_state.active_color_index = color_index;
+        let select_profile_state = ActiveTheme::init_profile_picker(
+            crate::local_profiles::picker_view(),
+            ProfilePickerContext {
+                color_index,
+                joined: None,
+                fast_switch: false,
+            },
+        );
 
         let select_flow_view = crate::select_flow::runtime_view();
-        let mut select_color_state = select_color::init(select_flow_view.clone());
-        select_color_state.active_color_index = color_index;
-        select_color::snap_scroll_to_active(&mut select_color_state);
-        select_color_state.bg_from_index = color_index;
-        select_color_state.bg_to_index = color_index;
+        let select_color_state = mount.session_screen_support.show_select_color.then(|| {
+            let mut view = select_flow_view.clone();
+            view.color_index = color_index;
+            select_color::init(view)
+        });
 
         let arrowcloud_login_state =
             screens::arrowcloud_login::init(color_index, dedicated_three_key_nav);
@@ -1203,7 +1297,7 @@ impl ScreensState {
         select_music_state.selected_steps_index = preferred_difficulty_index;
 
         let mut select_course_state =
-            select_course::init(crate::profile_load::select_course_init_view());
+            crate::profile_load::prepare_course_screen();
         select_course_state.active_color_index = color_index;
 
         let mut select_style_state = select_style::init(select_flow_view.clone());
@@ -1215,10 +1309,12 @@ impl ScreensState {
         let mut profile_load_state = profile_load::init();
         profile_load_state.active_color_index = color_index;
 
-        let app_paths = app_paths_view(dirs);
-        let init_songs_root = app_paths.songs.path.clone();
-        let init_courses_root = app_paths.courses.path;
-        let mut options_state = options::init(options_init_view(dirs, audio_options, bookkeeping));
+        let system_options_presentation = mount.system_options;
+        let options_layout = system_options_presentation
+            .as_ref()
+            .map_or_else(Default::default, |presentation| presentation.layout());
+        let mut options_state =
+            options::init(options_init_view(dirs, audio_options, bookkeeping, options_layout));
         options_state.active_color_index = color_index;
 
         let mut content_browser_state = content_browser::init();
@@ -1245,11 +1341,8 @@ impl ScreensState {
         let mut smx_assign_state = screens::smx_assign::init();
         smx_assign_state.active_color_index = color_index;
 
-        let mut init_state = init::init(init_songs_root, init_courses_root);
-        init_state.active_color_index = color_index;
-
-        let mut evaluation_state = evaluation::init(EvaluationInitView::default());
-        evaluation_state.active_color_index = color_index;
+        let evaluation_state =
+            ActiveTheme::init_evaluation(Default::default(), Default::default(), color_index);
 
         let mut evaluation_summary_state = evaluation_summary::init(
             deadsync_theme_simply_love::views::PostSongRuntimeView::default(),
@@ -1270,7 +1363,9 @@ impl ScreensState {
             gameplay_state: None,
             practice_state: None,
             gameplay_score_cursor: crate::gameplay_runtime::ScoreRuntimeCursor::default(),
+            gameplay_telemetry: crate::gameplay_runtime::GameplayTelemetryCursor::default(),
             options_state,
+            system_options_presentation,
             content_browser_state,
             credits_state,
             manage_local_profiles_state,
@@ -1288,18 +1383,36 @@ impl ScreensState {
             smx_options_light_preview: deadsync_smx::OptionsLightPreview::default(),
             smx_po_light_preview: deadsync_smx::PlayerOptionsLightPreview::default(),
             player_options_state: None,
-            init_state,
+            player_options_layout: mount.player_options,
+            startup_load: StartupLoad::default(),
+            startup_screen: (mount.startup)(color_index),
+            transitions: mount.transitions,
+            attract: mount.attract.map(attract_demo::AttractRuntime::new),
+            gameplay_outro: None,
+            evaluation_departure: None,
+            stage_presentation: mount.stage,
+            stage_card: mount.stage_card,
+            session_end: mount.session_end.map(crate::post_game::SessionEndRuntime::new),
+            session_screen_support: mount.session_screen_support,
             select_profile_state,
             select_color_state,
             arrowcloud_login_state,
             groovestats_login_state,
             select_style_state,
             select_play_mode_state,
+            selection_presentation: mount.selection,
+            music_wheel: mount.music_wheel,
             profile_load_state,
             select_music_state,
+            stage_launch: StageLaunch::default(),
             select_course_state,
             sandbox_state: sandbox::init(),
             evaluation_state,
+            evaluation_overview: None,
+            evaluation_origin: EvaluationOrigin::Song,
+            evaluation_stage: None,
+            evaluation_capture: EvaluationCapture::default(),
+            course_evaluation: Default::default(),
             evaluation_summary_state,
             initials_state,
             gameover_state,
@@ -1312,30 +1425,26 @@ impl ScreensState {
         now: Instant,
         session: &SessionState,
         premium_seconds_left: Option<u32>,
-        asset_manager: &AssetManager,
+        asset_manager: &RenderAssets,
         audio: &mut deadsync_audio_stream::AudioControl,
         gameplay_sfx: &GameplaySfx,
         music_clock: &mut deadsync_audio_stream::MusicClock,
         smx_assignment: Option<&SmxAssignmentView>,
-        gameplay_smx_input: bool,
         effects: &mut Vec<ThemeEffect>,
     ) {
-        let (effect, _) = match self.current_screen {
-            CurrentScreen::Gameplay => {
-                if let Some(gs) = self.gameplay_state.as_mut() {
-                    crate::gameplay_runtime::update(
-                        gs,
-                        delta_time,
-                        gameplay_smx_input,
-                        audio,
-                        gameplay_sfx,
-                        music_clock,
-                        &mut self.gameplay_score_cursor,
-                        effects,
-                    );
-                }
-                (None, false)
+        if matches!(
+            self.current_screen,
+            CurrentScreen::EvaluationSummary | CurrentScreen::Initials | CurrentScreen::GameOver
+        )
+            && let Some(ending) = self.session_end.as_mut()
+        {
+            if let Some(effect) = ending.advance(self.current_screen, delta_time) {
+                effects.push(effect);
             }
+            return;
+        }
+        let (effect, _) = match self.current_screen {
+            CurrentScreen::Gameplay => unreachable!("gameplay has its own frame handoff"),
             CurrentScreen::Practice => {
                 if let Some(ps) = self.practice_state.as_mut() {
                     crate::gameplay_runtime::update_practice(
@@ -1350,7 +1459,21 @@ impl ScreensState {
                 }
                 (None, false)
             }
-            CurrentScreen::Init => (Some(init::update(&mut self.init_state, delta_time)), false),
+            CurrentScreen::Init => {
+                let effect = if self.startup_load.is_loading() {
+                    self.startup_load.complete_if_finished();
+                    ThemeEffect::None
+                } else if let Some(intro) = self.attract.as_mut() {
+                    if intro.timeline.demonstration().is_none() && intro.timeline.advance(delta_time) {
+                        ThemeEffect::NavigateNoFade(CurrentScreen::Menu)
+                    } else {
+                        ThemeEffect::None
+                    }
+                } else {
+                    self.startup_screen.advance_intro(delta_time)
+                };
+                (Some(effect), false)
+            }
             CurrentScreen::Options => {
                 options::update(
                     &mut self.options_state,
@@ -1408,7 +1531,7 @@ impl ScreensState {
             }
             CurrentScreen::PlayerOptions => {
                 if let Some(state) = self.player_options_state.as_mut() {
-                    player_options::update(state, delta_time, asset_manager, effects);
+                    state.update(delta_time, asset_manager, effects);
                 }
                 (None, false)
             }
@@ -1417,11 +1540,11 @@ impl ScreensState {
                 (None, false)
             }
             CurrentScreen::SelectProfile => {
-                select_profile::update(&mut self.select_profile_state, delta_time);
+                ActiveTheme::update_profile_picker(&mut self.select_profile_state, delta_time);
                 (None, false)
             }
             CurrentScreen::SelectColor => {
-                select_color::update(&mut self.select_color_state, delta_time);
+                select_color::update(self.select_color_mut(), delta_time);
                 (None, false)
             }
             CurrentScreen::ArrowCloudLogin => {
@@ -1453,28 +1576,20 @@ impl ScreensState {
                 false,
             ),
             CurrentScreen::Evaluation => {
-                let (session_elapsed, _) = evaluation::elapsed_times(&self.evaluation_state);
+                let (session_elapsed, _) =
+                    ActiveTheme::evaluation_elapsed_times(&self.evaluation_state);
                 let session_elapsed = session.session_start_time.map_or(session_elapsed, |start| {
                     now.duration_since(start).as_secs_f32()
                 });
                 let gameplay_elapsed =
                     stage_stats::total_stage_duration_seconds(&session.played_stages);
-                evaluation::sync_elapsed(
+                ActiveTheme::sync_evaluation_elapsed(
                     &mut self.evaluation_state,
                     session_elapsed,
                     gameplay_elapsed,
                 );
-                let update_effect = evaluation::update(&mut self.evaluation_state, delta_time);
-                let navigation = if let Some(delay) = self.evaluation_state.auto_advance_seconds
-                    && self.evaluation_state.screen_elapsed >= delay
-                    && self.player_options_state.is_some()
-                {
-                    ThemeEffect::Navigate(CurrentScreen::Gameplay)
-                } else {
-                    ThemeEffect::None
-                };
                 (
-                    Some(ThemeEffect::sequence(update_effect, navigation)),
+                    Some(ActiveTheme::update_evaluation(&mut self.evaluation_state, delta_time)),
                     false,
                 )
             }
@@ -1530,7 +1645,10 @@ impl ScreensState {
                 select_course::update(&mut self.select_course_state, delta_time, effects);
                 (None, false)
             }
-            CurrentScreen::Menu => (Some(menu::update(&mut self.menu_state, delta_time)), false),
+            CurrentScreen::Menu => (
+                Some(self.menu_state.update(delta_time, MainMenuPhase::Active)),
+                false,
+            ),
         };
         if let Some(effect) = effect {
             effect.append_to(effects);
@@ -1539,6 +1657,11 @@ impl ScreensState {
 }
 
 impl AppState {
+    fn clear_course_runtime(&mut self) {
+        self.session.clear_course_runtime();
+        self.screens.course_evaluation.reset();
+    }
+
     fn new(
         dirs: &AppDirs,
         cfg: config::app_config::Config,
@@ -1546,6 +1669,7 @@ impl AppState {
         overlay_mode: u8,
         color_index: i32,
         audio_options: AudioOptionsView,
+        theme: ThemeMount,
     ) -> Self {
         let play_style = profile::get_session_play_style();
         let preferred = deadsync_profile::preferred_difficulty_index(&profile_data, play_style);
@@ -1561,12 +1685,14 @@ impl AppState {
             cfg.three_key_navigation && cfg.only_dedicated_menu_buttons,
             audio_options,
             coin.bookkeeping(),
+            theme,
         );
 
         Self {
             shell,
             screens,
             session,
+            pending_stage: None,
             coin,
             gameplay_offset_save_prompt: None,
             play_input_policy: InputRoutePolicy::from_config(&cfg),
@@ -1576,8 +1702,13 @@ impl AppState {
 
 pub struct App {
     dirs: AppDirs,
+    theme_resources: SupplementalResources,
+    gameplay_presentation: GameplayPresentationMount,
+    practice_gameplay_presentation: GameplayPresentationMount,
     screenshots_dir: PathBuf,
     input: logical_input::keymap::InputState,
+    pending_inputs: PendingInputs,
+    settled_input: InputBoundary,
     window: Option<Arc<Window>>,
     backend: Option<renderer_backend::Backend>,
     backend_type: BackendType,
@@ -1635,7 +1766,7 @@ pub struct App {
             std::sync::Arc<deadsync_smx::gifs::FullPadAnim>,
         ),
     >,
-    asset_manager: AssetManager,
+    asset_manager: RenderAssets,
     option_previews: option_previews::Service,
     /// The reader's noteskin for the Content Browser's chart preview.
     browser_skin: browser_skin::Service,
@@ -1650,6 +1781,7 @@ pub struct App {
     /// Resolved song-lifetime gameplay sounds; replaced at Gameplay/Practice
     /// prewarm and borrowed by hot command submission.
     gameplay_sfx: GameplaySfx,
+    gameplay_live_textures: GameplayLiveTextures,
     ui_sfx: audio_requests::UiSfx,
     /// Requestline's new-request sound and popup.
     requestline_alerts: requestline_alerts::RequestAlerts,
@@ -1662,7 +1794,7 @@ pub struct App {
     pending_gameplay_init: Option<PendingGameplayInit>,
     /// Sole-owner handoff at a queued Lua screen boundary. The existing CPU
     /// load worker consumes it; replacement actors retain the same Lua VM.
-    pending_song_lua_reload: Option<(deadsync_song_lua::SongLuaLiveScene, gameplay::SongLuaHeldInputs)>,
+    pending_song_lua_reload: Option<(deadsync_song_lua::SongLuaLiveScene, deadsync_input::HeldCallbackInputs)>,
     pending_gameplay_lua_inputs: Vec<(InputEvent, Option<deadsync_input::PhysicalInput>)>,
     /// One speculative, CPU-only load owned by the Select Music confirmation
     /// transition. It preloads the selected gameplay chart payload and compiled
@@ -1819,6 +1951,8 @@ pub struct App {
     apply_replaygain: crate::apply_replaygain::Service,
     heart_rate: crate::heart_rate::Runtime,
     twitch: crate::twitch::Runtime,
+    twitch_chat: Box<crate::mounted_theme::ChatPresentation>,
+    twitch_chat_sides: Option<(CurrentScreen, [bool; MAX_PLAYERS])>,
     qr_login: crate::qr_login::Service,
     score_import: crate::score_import::Service,
     sync_analysis: crate::sync_analysis::Service,
@@ -1859,12 +1993,105 @@ fn execute_platform_request(dirs: &AppDirs, request: PlatformRequest) {
 }
 
 fn apply_music_preferences(state: &mut select_music::State, p1: usize, p2: usize) {
-    state.selected_steps_index = p1;
-    state.preferred_difficulty_index = p1;
-    state.p2_selected_steps_index = p2;
-    state.p2_preferred_difficulty_index = p2;
-    select_music::select_preferred_steps(state);
-    select_music::trigger_immediate_refresh(state);
+    select_music::apply_profile_preferences(state, [Some(p1), Some(p2)]);
+}
+
+fn music_session_view(
+    session: profile_data::SessionSnapshot,
+    guest: [bool; MAX_PLAYERS],
+) -> SelectMusicSessionView {
+    SelectMusicSessionView {
+        play_style: session.play_style,
+        player_side: session.player_side,
+        joined: std::array::from_fn(|idx| {
+            session.side_joined(profile_data::player_side_for_index(idx))
+        }),
+        guest,
+        music_rate: session.music_rate,
+    }
+}
+
+fn prepare_music_profile_selection(
+    state: &mut select_music::State,
+    previous: SelectMusicSessionView,
+    selected: SelectMusicSessionView,
+    changed_profiles: [bool; MAX_PLAYERS],
+    preferred_difficulties: [usize; MAX_PLAYERS],
+) -> [Option<usize>; MAX_PLAYERS] {
+    let previous_versus = previous.play_style.is_versus();
+    let selected_versus = selected.play_style.is_versus();
+    let previous_side = profile_data::player_side_index(previous.player_side);
+    let selected_side = profile_data::player_side_index(selected.player_side);
+    let slots = [
+        (state.selected_steps_index, state.preferred_difficulty_index),
+        (
+            state.p2_selected_steps_index,
+            state.p2_preferred_difficulty_index,
+        ),
+    ];
+    let retained: [Option<(usize, usize)>; MAX_PLAYERS] = std::array::from_fn(|side| {
+        (previous.joined[side] && (previous_versus || side == previous_side))
+            .then_some(slots[if previous_versus { side } else { 0 }])
+    });
+    let same_chart_type = previous.play_style.chart_type() == selected.play_style.chart_type();
+    if same_chart_type && !previous_versus && selected_versus && retained[previous_side].is_some() {
+        select_music::apply_player_join(
+            state,
+            SelectMusicSessionView {
+                player_side: previous.player_side,
+                ..selected
+            },
+            profile_data::player_side_for_index(1 - previous_side),
+            preferred_difficulties,
+        );
+    } else if same_chart_type {
+        for slot in 0..if selected_versus { MAX_PLAYERS } else { 1 } {
+            let side = if selected_versus { slot } else { selected_side };
+            let selection = retained[side].or_else(|| {
+                selected.guest[side].then(|| {
+                    let first = select_music::focused_song(state)
+                        .and_then(|song| song.best_steps_index(selected.play_style.chart_type(), 0))
+                        .unwrap_or(preferred_difficulties[side]);
+                    (first, preferred_difficulties[side])
+                })
+            });
+            if let Some((steps, preferred)) = selection {
+                if slot == 0 {
+                    state.selected_steps_index = steps;
+                    state.preferred_difficulty_index = preferred;
+                } else {
+                    state.p2_selected_steps_index = steps;
+                    state.p2_preferred_difficulty_index = preferred;
+                }
+            }
+        }
+    }
+
+    std::array::from_fn(|slot| {
+        if slot == 1 && !selected_versus {
+            return None;
+        }
+        let side = if selected_versus { slot } else { selected_side };
+        // Simply Love's LoadGuest preserves current steps. Local profiles import
+        // their preference only when loaded or when this player has no selection.
+        let preserve = selected.guest[side] || !changed_profiles[side];
+        if same_chart_type && (selected.guest[side] || (preserve && retained[side].is_some())) {
+            return None;
+        }
+        let preferred = retained[side]
+            .filter(|_| preserve)
+            .map_or(preferred_difficulties[side], |(_, preferred)| preferred);
+        if !same_chart_type {
+            // The normal runtime sync rebuilds the catalog for a new chart type.
+            // Transfer preferences before that rebuild, never old-type chart indices.
+            if slot == 0 {
+                state.preferred_difficulty_index = preferred;
+            } else {
+                state.p2_preferred_difficulty_index = preferred;
+            }
+        }
+        Some(preferred)
+    })
 }
 
 fn written_song_offset_changes(
@@ -1947,7 +2174,7 @@ impl App {
         }
         match screen {
             CurrentScreen::Init => {
-                init::sync_loading_events(&mut self.state.screens.init_state, events);
+                self.state.screens.startup_load.apply(events);
             }
             CurrentScreen::Options => {
                 options::sync_reload_events(&mut self.state.screens.options_state, events);
@@ -2009,7 +2236,7 @@ impl App {
             };
             spent += fetched.bytes.len();
             decoded += 1;
-            match image::load_from_memory(&fetched.bytes) {
+            match deadlib_image_io::load(&fetched.bytes) {
                 Ok(image) => {
                     let key = pack_banner_texture_key(fetched.pack_id);
                     // queue_texture_upload registers the dimensions
@@ -2017,18 +2244,15 @@ impl App {
                     // frame it is queued -- one or more frames before the GPU
                     // texture exists. A sprite whose texture is not there yet
                     // is skipped at draw rather than failing.
-                    // `into_rgba8` rather than `to_rgba8`: the decoded image is
-                    // owned here and about to be dropped, so there is no
-                    // reason to copy several megabytes of it first.
                     self.asset_manager
-                        .queue_texture_upload(key, image.into_rgba8());
+                        .queue_texture_upload(key, image);
                 }
                 Err(error) => {
                     // Not an image, or a format the decoder does not have.
                     // Remember it so the row stops asking.
                     // Bytes that are not a picture will not become one, so
                     // this answer is settled and must not be retried.
-                    log::debug!(
+                    deadlib_log::debug!(
                         "Banner for pack {} did not decode: {error}",
                         fetched.pack_id
                     );
@@ -2307,7 +2531,7 @@ impl App {
         }
         for request in content_browser::take_audio_requests(state) {
             self.theme_effect_scratch
-                .push(ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Audio(
+                .push(ThemeEffect::Runtime(RuntimeRequest::Audio(
                     request,
                 )));
         }
@@ -2336,7 +2560,7 @@ impl App {
         };
         if !dirs.is_empty() {
             self.theme_effect_scratch.push(ThemeEffect::Runtime(
-                SimplyLoveRuntimeRequest::Content(SimplyLoveContentRequest::ReloadSongDirs {
+                RuntimeRequest::Content(ContentRequest::ReloadSongDirs {
                     songs_root: self.dirs.songs_dir(),
                     pack_dirs: dirs,
                 }),
@@ -2392,7 +2616,7 @@ impl App {
         let Some(prepared) = self.profile_load.poll() else {
             return;
         };
-        match prepared {
+        let target = match prepared {
             crate::profile_load::PreparedState::Music(mut state) => {
                 state.active_color_index = self.state.screens.profile_load_state.active_color_index;
                 let preferred = self.state.session.preferred_difficulty_index;
@@ -2406,14 +2630,16 @@ impl App {
                     &self.state.screens.select_music_state,
                 );
                 self.state.screens.select_music_state = *state;
+                CurrentScreen::SelectMusic
             }
             crate::profile_load::PreparedState::Course(mut state) => {
                 state.active_color_index = self.state.screens.profile_load_state.active_color_index;
                 select_course::trigger_immediate_refresh(&mut state);
                 self.state.screens.select_course_state = *state;
+                CurrentScreen::SelectCourse
             }
-        }
-        profile_load::sync_ready(&mut self.state.screens.profile_load_state, true);
+        };
+        profile_load::sync_ready(&mut self.state.screens.profile_load_state, target);
     }
 
     fn poll_profile_import(&mut self) {
@@ -2425,7 +2651,7 @@ impl App {
         }
         if events
             .iter()
-            .any(|event| matches!(event, SimplyLoveProfileImportEvent::Finished(_)))
+            .any(|event| matches!(event, ProfileImportEvent::Finished(_)))
         {
             manage_local_profiles::sync_runtime_view(
                 &mut self.state.screens.manage_local_profiles_state,
@@ -2465,11 +2691,11 @@ impl App {
             return;
         }
         match service {
-            SimplyLoveQrLoginService::ArrowCloud => screens::arrowcloud_login::apply_events(
+            QrLoginService::ArrowCloud => screens::arrowcloud_login::apply_events(
                 &mut self.state.screens.arrowcloud_login_state,
                 events,
             ),
-            SimplyLoveQrLoginService::GrooveStats => screens::groovestats_login::apply_events(
+            QrLoginService::GrooveStats => screens::groovestats_login::apply_events(
                 &mut self.state.screens.groovestats_login_state,
                 events,
             ),
@@ -2499,14 +2725,14 @@ impl App {
         if !song_events.is_empty() {
             select_music::apply_sync_analysis_events(
                 &mut self.state.screens.select_music_state,
-                SimplyLoveSyncOwner::SelectMusicSong,
+                SyncOwner::SelectMusicSong,
                 song_events,
             );
         }
         if !select_pack_events.is_empty() {
             select_music::apply_sync_analysis_events(
                 &mut self.state.screens.select_music_state,
-                SimplyLoveSyncOwner::SelectMusicPack,
+                SyncOwner::SelectMusicPack,
                 select_pack_events,
             );
         }
@@ -2531,7 +2757,7 @@ impl App {
         let Some(group_name) = content_browser::wanted_pack_check(state) else {
             return;
         };
-        let roots = deadsync_simfile::app_runtime::collect_song_scan_roots(&self.dirs.songs_dir());
+        let roots = song_loading::collect_song_scan_roots(&self.dirs.songs_dir());
         let result = crate::content_reload::writable_pack(
             &group_name,
             &roots,
@@ -2561,7 +2787,7 @@ impl App {
                 Err(error),
             );
         };
-        let roots = deadsync_simfile::app_runtime::collect_song_scan_roots(&self.dirs.songs_dir());
+        let roots = song_loading::collect_song_scan_roots(&self.dirs.songs_dir());
         let pack = match crate::content_reload::writable_pack(
             &group_name,
             &roots,
@@ -2669,7 +2895,7 @@ impl App {
             );
         };
 
-        let roots = deadsync_simfile::app_runtime::collect_song_scan_roots(&self.dirs.songs_dir());
+        let roots = song_loading::collect_song_scan_roots(&self.dirs.songs_dir());
         let recorded = crate::content_reload::writable_pack(
             &group_name,
             &roots,
@@ -2777,73 +3003,34 @@ impl App {
         })
     }
 
-    fn selected_music_gameplay_choice(
-        &self,
-    ) -> Option<(Arc<SongData>, [usize; MAX_PLAYERS], [usize; MAX_PLAYERS])> {
-        let state = &self.state.screens.select_music_state;
-        let select_music::MusicWheelEntry::Song(song) = state.entries.get(state.selected_index)?
-        else {
-            return None;
-        };
-        let (steps, preferred) = match profile::get_session_play_style() {
-            profile_data::PlayStyle::Versus | profile_data::PlayStyle::PumpVersus
-            | profile_data::PlayStyle::Couple
-            | profile_data::PlayStyle::PumpCouple
-            | profile_data::PlayStyle::Routine
-            | profile_data::PlayStyle::PumpRoutine => (
-                [state.selected_steps_index, state.p2_selected_steps_index],
-                [
-                    state.preferred_difficulty_index,
-                    state.p2_preferred_difficulty_index,
-                ],
-            ),
-            _ => (
-                [state.selected_steps_index; MAX_PLAYERS],
-                [state.preferred_difficulty_index; MAX_PLAYERS],
-            ),
-        };
-        Some((Arc::clone(song), steps, preferred))
-    }
-
     fn preload_gameplay(&mut self) {
         if self.state.screens.current_screen != CurrentScreen::SelectMusic
             || self.gameplay_preload.is_some()
-            || !select_music::gameplay_preload_due(&self.state.screens.select_music_state)
         {
             return;
         }
-        let Some((song, steps, preferred)) = self.selected_music_gameplay_choice() else {
+        let Some(StageSelection::Song(selection)) = self.state.screens.stage_launch.preload_selection()
+        else {
             return;
         };
         let session = profile::get_session_snapshot();
         let play_style = session.play_style;
+        let (steps, preferred) =
+            selection.resolved_chart_slots(gameplay_play_style_from_profile(play_style));
+        let song = Arc::clone(&selection.song);
         let player_side = session.player_side;
         let plan = gameplay_chart_entry_plan(&song, steps, preferred, play_style, player_side);
         let cfg = config::runtime::get();
-        let mut options = player_options::init_for_gameplay(
-            Arc::clone(&song),
-            steps,
-            preferred,
-            self.state.screens.select_music_state.active_color_index,
-            CurrentScreen::SelectMusic,
-            None,
-            noteskin_catalog_view(&self.dirs),
-            crate::smx_config::smx_gif_catalog_view(),
-            crate::heart_rate::devices_view(),
-            crate::player_options::init_view(),
-        );
-        let mut scroll_speeds = player_options::apply_no_cmod_alternative(
-            &mut options,
-            cfg.tournament.enabled && cfg.tournament.enforce_no_cmod,
-        );
-        let player_profiles = crate::player_options::gameplay_profiles(
-            &options.player_options,
-            &options.judgment_palette_ids,
-            &options.heart_rate_device_ids,
+        let profiles = crate::player_options::active_profiles();
+        let options = StageOptions::from_profiles(play_style, steps, session.music_rate, &profiles);
+        let (player_profiles, scroll_speeds) = deadsync_profile_gameplay::stage_options::gameplay_profiles(
+            profiles,
+            &song,
+            options,
             cfg.tournament,
             play_style,
-            &mut scroll_speeds,
-            true,
+            false,
+            cfg.enable_golf,
         );
         let mut requested_chart_ixs = plan.chart_indices.to_vec();
         if let Some(light_plan) = cabinet_light_plan(song.as_ref(), plan.chart_indices[0]) {
@@ -2857,15 +3044,17 @@ impl App {
         let display_size = space::current_window_px();
         let display_aspect_ratio = cfg.display_aspect_ratio;
         let gameplay_config = gameplay_config_from_config(&cfg);
-        let music_rate = options.music_rate;
+        let music_rate = session.music_rate;
         let video_renderer = cfg.video_renderer;
         let global_offset_seconds = cfg.global_offset_seconds;
         let song_lua_mode = cfg.song_lua_mode;
-        let loading = SongLuaLoading::for_song(&song, song_lua_mode, options.active_color_index);
+        let color_index = self.state.screens.select_music_state.active_color_index;
+        let loading = SongLuaLoading::for_song(&song, song_lua_mode, color_index);
         let bake_progress = loading.as_ref().map(|loading| loading.progress.clone());
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let spawn = std::thread::Builder::new()
             .name("select-music-gameplay-preload".to_string())
+            .stack_size(GAMEPLAY_PREPARE_STACK_BYTES)
             .spawn(move || {
                 space::set_current_metrics(metrics);
                 let started = Instant::now();
@@ -2878,6 +3067,7 @@ impl App {
                 .map(|gameplay_song| {
                     let payload_ms = payload_started.elapsed().as_secs_f64() * 1000.0;
                     let song_lua = crate::gameplay_entry::prepare_song_lua(
+                        SONG_LUA_MEDIA_PROBES,
                         song.as_ref(),
                         &charts,
                         std::array::from_fn(|player| &gameplay_song[player].timing),
@@ -2936,7 +3126,7 @@ impl App {
             return;
         };
         if self.state.screens.current_screen == CurrentScreen::SelectMusic
-            && select_music::gameplay_preload_cancelled(&self.state.screens.select_music_state)
+            && self.state.screens.stage_launch.prompt() == StageLaunchPrompt::EnteringOptions
         {
             // A Start press selected Player Options before the normal prompt
             // deadline. Do not let a completed speculative preload redirect it.
@@ -2994,15 +3184,19 @@ impl App {
 
     fn finish_gameplay_init(
         &mut self,
-        mut gs: gameplay::State,
+        mut gs: GameplayState,
         finish: &GameplayInitFinish,
     ) -> Vec<Command> {
+        if let Some(hud) = self.state.screens.stage_presentation.gameplay_hud() {
+            gs.presentation.install_hud(hud);
+        }
+        self.gameplay_live_textures.reset();
         // ITGmania destroys the previous Player sounds before a restart or
         // the next course stage. Gameplay-to-gameplay skips screen exit.
         self.audio.stop_mine_sfx();
         // Releases can arrive while the replacement Lua screen is prepared.
-        gs.reconcile_song_lua_held_inputs(|event| self.input.is_down(event));
-        gs.queue_song_lua_inputs(self.pending_gameplay_lua_inputs.drain(..));
+        gs.stage.song_lua.reconcile_held_inputs(|event| self.input.is_down(event));
+        gs.stage.song_lua.queue_inputs(self.pending_gameplay_lua_inputs.drain(..));
         if let Some(case) = &self.live_case {
             gs.gameplay.set_live_autoplay_enabled(case.autoplay());
         }
@@ -3013,7 +3207,7 @@ impl App {
         self.gameplay_sfx = prewarm_gameplay_sfx(
             &mut self.audio,
             gs.song_lua_visuals(),
-            &gs.song_media.sound_paths,
+            &gs.stage.song_media.sound_paths,
         );
         let sfx_prewarm_ms = sfx_prewarm_started.elapsed().as_secs_f64() * 1000.0;
         let background_path =
@@ -3030,19 +3224,19 @@ impl App {
                     &gs.noteskin_assets.tap_explosion_noteskin,
                 ],
                 gs.song(),
-                &gs.background_changes,
+                gs.song_backgrounds().changes(),
                 gs.song_lua_visuals(),
             );
             self.dynamic_media.set_gameplay_background_paths(
                 &mut self.asset_manager,
                 backend,
                 gs.song(),
-                &gs.background_changes,
+                gs.song_backgrounds().changes(),
             );
             self.dynamic_media.sync_active_song_lua_videos(
                 &mut self.asset_manager,
                 backend,
-                gs.song_media.video_paths(),
+                gs.stage.song_media.video_paths(),
             );
             prewarm_gameplay_banners(
                 &mut self.dynamic_media,
@@ -3090,24 +3284,37 @@ impl App {
             );
         }
         let commands = vec![
-            Command::SetPackBanner(gs.pack_banner_path.clone()),
+            Command::SetPackBanner(gs.presentation.pack_banner_path().map(Path::to_path_buf)),
             Command::SetDynamicBackground(background_path),
         ];
         // Reconcile chart timing and any video fallback once after the deferred
         // command installs the initial media.
-        gs.background_path_dirty = true;
-        let song_start_sfx = if finish.lua_reload { None } else {
-            gameplay::start_sfx(self.state.session.gameplay_restart_count)
+        gs.presentation.background_mut().background_path_dirty = true;
+        let song_start_sfx = if finish.lua_reload || !config::runtime::get().custom_sounds_enabled {
+            None
+        } else {
+            deadsync_assets::gameplay_presentation::start_sfx(self.state.session.gameplay_restart_count)
         }
             .and_then(|path| {
                 self.audio.prepare_sfx(&deadsync_assets::resolve_asset_path(
                     path.to_string_lossy().as_ref(),
                 ))
             });
+        // Song Lua can change the player count during stage preparation.
+        let player_count = gs.num_players();
+        if self.state.screens.current_screen == CurrentScreen::Gameplay
+            && player_count != profile::get_session_play_style().player_count()
+        {
+            crate::navigation::write_current_screen_file(
+                crate::navigation::current_screen_file_name(CurrentScreen::Gameplay, player_count),
+                &self.dirs.current_screen_path(),
+            );
+        }
         self.state.screens.gameplay_state = Some(gs);
         if let Some(gs) = self.state.screens.gameplay_state.as_mut() {
             crate::gameplay_runtime::enter(
                 gs,
+                &mut self.state.screens.gameplay_telemetry,
                 self.state.play_input_policy.smx_input,
                 &mut self.audio,
                 &self.gameplay_sfx,
@@ -3117,8 +3324,8 @@ impl App {
         if let Some(sound) = song_start_sfx {
             self.audio.play_sfx(&sound);
         }
-        if !finish.lua_reload && let Some(course) = self.state.session.course_run.as_mut() {
-            course.next_stage_index = course.next_stage_index.saturating_add(1);
+        if let Some(course) = self.state.session.course_run.as_mut() {
+            course.run.progress.finish_entry(finish.lua_reload);
         }
         commands
     }
@@ -3126,13 +3333,13 @@ impl App {
     fn poll_pending_gameplay_init(&mut self, event_loop: &ActiveEventLoop) {
         let Some(result) = self
             .pending_gameplay_init
-            .as_ref()
-            .map(|pending| pending.receiver.try_recv())
+            .as_mut()
+            .map(|pending| pending.poll(Instant::now()))
         else {
             return;
         };
         match result {
-            Ok(Ok(gs)) => {
+            Ok(Some(gs)) => {
                 let pending = self
                     .pending_gameplay_init
                     .take()
@@ -3159,11 +3366,8 @@ impl App {
                 // frame from becoming the next frame's simulation delta.
                 self.state.shell.last_frame_time = Instant::now();
             }
-            Ok(Err(error)) => self.fail_gameplay_init(error),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.fail_gameplay_init("Gameplay preparation worker stopped without returning a state".into());
-            }
+            Ok(None) => {}
+            Err(error) => self.fail_gameplay_init(error),
         }
     }
 
@@ -3186,21 +3390,21 @@ impl App {
         let Some(course) = self.state.session.course_run.as_mut() else {
             return false;
         };
-        if course.stage_summaries.is_empty() {
+        if !course.run.progress.interrupt_loading(course.stage_summaries.len()) {
             return false;
         }
-        course.interrupted = true;
         error!("Unable to prepare next course stage: {error}");
         self.state.shell.interaction.show_message(
             "Unable to prepare next course stage".to_string(),
             Instant::now(),
         );
         self.state.screens.player_options_state = None;
+        self.state.pending_stage = None;
         self.pending_gameplay_init = None;
         // A failed Lua screen replacement can still have an unfinished stage.
         // Only completed, already recorded songs belong in this result.
         if let Some(mut gameplay) = self.state.screens.gameplay_state.take() {
-            crate::gameplay_runtime::exit(&mut gameplay);
+            crate::gameplay_runtime::exit(&mut gameplay, &mut self.state.screens.gameplay_telemetry);
         }
         true
     }
@@ -3290,7 +3494,11 @@ impl App {
         // lock, no clones; skipped entirely while the feature is off.
         let (bg_packs, judge_packs) = if plan.smx_panels_enabled {
             let defaults = self.smx_gif_defaults;
-            profile::smx_gif_packs(defaults.pad, defaults.judge)
+            profile::smx_gif_packs(
+                defaults.pad,
+                defaults.judge,
+                config::options::SmxPackName::parse,
+            )
         } else {
             let none = [config::options::SmxPackName::default(); 2];
             (none, none)
@@ -3356,54 +3564,64 @@ impl App {
         changed
     }
 
-    fn gameplay_stage_result(gameplay: &gameplay::State) -> stage_stats::StageSummary {
+    fn gameplay_stage_result(gameplay: &ActiveGameplayStage) -> stage_stats::StageSummary {
         let online = std::array::from_fn(|player| {
             if player >= gameplay.num_players().min(MAX_PLAYERS) {
                 return Default::default();
             }
             (
                 scores::groovestats_eval_state_from_gameplay(gameplay, player),
-                scores::itl_eval_state_from_gameplay(gameplay, player),
+                deadsync_profile_gameplay::itl_eval_state_from_app_runtime(gameplay, player),
             )
         });
         deadsync_profile_gameplay::results::stage_result(&gameplay.gameplay, online)
     }
 
-    fn evaluation_init_view(
-        gameplay: &gameplay::State,
+    fn evaluation_entry(
+        gameplay: &ActiveGameplayStage,
         stage: &stage_stats::StageSummary,
+        stage_number: usize,
         config: &config::app_config::Config,
-    ) -> EvaluationInitView {
+    ) -> (
+        EvaluationStageView<Arc<Noteskin>, profile_data::PlayerSide>,
+        EvaluationContextView,
+    ) {
+        let result = crate::session_results::evaluation_view(
+            gameplay,
+            stage,
+            stage_number,
+            config,
+            |player| deadsync_assets::gameplay_presentation::field::preferred_mods_text(gameplay, player),
+        );
         let profile = profile_data::runtime_music_profile_snapshot(
             config.enable_groovestats,
             config.enable_arrowcloud,
             config.auto_populate_gs_scores,
         );
-        crate::session_results::evaluation_view(
-            gameplay,
-            stage,
-            evaluation_context_view(
-                evaluation_views::EvaluationFramePolicy::from_config(config).context(),
-                &profile,
-            ),
-        )
+        let context = evaluation_context_view(
+            evaluation_views::EvaluationFramePolicy::from_config(config).context(),
+            &profile,
+        );
+        (result, context)
     }
 
-    fn execute_evaluation_score_runtime(gameplay: &gameplay::State) {
+    fn execute_evaluation_score_runtime(gameplay: &ActiveGameplayStage, pack_group: &str) {
         // Persist one score file per play, including fails and replay lane input,
         // unless the gameplay runtime marked the run as disqualified.
-        scores::save_local_scores_from_gameplay(gameplay);
-        let _ = scores::save_itl_data_from_gameplay(gameplay);
-        scores::submit_groovestats_payloads_from_gameplay(gameplay);
-        scores::submit_arrowcloud_payloads_from_gameplay(gameplay, gameplay.pack_group.as_ref());
+        deadsync_profile_gameplay::save_local_scores_from_app_runtime(gameplay);
+        let _ = deadsync_profile_gameplay::save_itl_data_from_app_runtime(gameplay);
+        scores::submit_groovestats_payloads_from_gameplay(gameplay, |player| {
+            deadsync_profile_gameplay::itl_current_score_hundredths_from_runtime(gameplay, player)
+        });
+        scores::submit_arrowcloud_payloads_from_gameplay(gameplay, pack_group);
     }
 
-    fn retry_evaluation_submissions(state: &evaluation::State) -> bool {
+    fn retry_evaluation_submissions(&self) -> bool {
         let mut retried = false;
-        for score_info in state.score_info.iter().flatten() {
-            let chart_hash = score_info.chart.short_hash.as_str();
-            retried |= scores::retry_groovestats_submit(chart_hash, score_info.side);
-            retried |= scores::retry_arrowcloud_submit(chart_hash, score_info.side);
+        let queries = evaluation_views::chart_queries(self.state.screens.evaluation_stage.as_ref());
+        for (side, chart_hash) in queries.into_iter().flatten() {
+            retried |= scores::retry_groovestats_submit(chart_hash, side);
+            retried |= scores::retry_arrowcloud_submit(chart_hash, side);
         }
         retried
     }
@@ -3411,47 +3629,42 @@ impl App {
     fn sync_arrowcloud_result_dialogs(&mut self) {
         let evaluation_active = self.state.screens.current_screen == CurrentScreen::Evaluation;
         let enabled = self.frame_config.show_arrowcloud_result_dialogs;
-        for download in deadsync_online::arrowcloud::take_result_dialog_downloads() {
-            if !evaluation_active || !enabled {
-                continue;
-            }
-            self.arrowcloud_result_dialog
-                .get_or_insert_with(arrowcloud_result_dialog::Service::new)
-                .submit(download);
-        }
-
+        let requests = deadsync_online::arrowcloud::take_result_dialog_requests();
         self.arrowcloud_result_ready_scratch.clear();
         if let Some(service) = self.arrowcloud_result_dialog.as_ref() {
             service.drain_ready(&mut self.arrowcloud_result_ready_scratch);
-        }
-        if self.arrowcloud_result_ready_scratch.is_empty() {
-            return;
         }
         if !evaluation_active || !enabled {
             self.arrowcloud_result_ready_scratch.clear();
             return;
         }
+        if requests.is_empty() && self.arrowcloud_result_ready_scratch.is_empty() {
+            return;
+        }
 
+        let queries = evaluation_views::chart_queries(self.state.screens.evaluation_stage.as_ref());
+        let is_current = |side, chart_hash: &str, token| {
+            queries.iter().flatten().any(|(current_side, current_hash)| {
+                *current_side == side && current_hash.eq_ignore_ascii_case(chart_hash)
+            }) && deadsync_score::arrowcloud_submit_ui_token_matches(
+                profile_data::player_side_index(side),
+                chart_hash,
+                token,
+            )
+        };
+        for request in requests {
+            if is_current(request.side, &request.chart_hash, request.token) {
+                self.arrowcloud_result_dialog
+                    .get_or_insert_with(arrowcloud_result_dialog::Service::new)
+                    .submit(request);
+            }
+        }
         let state = &mut self.state.screens.evaluation_state;
         for ready in self.arrowcloud_result_ready_scratch.drain(..) {
-            let current_chart_matches = state.score_info.iter().flatten().any(|score| {
-                score.side == ready.side
-                    && score
-                        .chart
-                        .short_hash
-                        .eq_ignore_ascii_case(ready.chart_hash.as_ref())
-            });
-            if !current_chart_matches
-                || !deadsync_score::arrowcloud_submit_ui_token_matches(
-                    profile_data::player_side_index(ready.side),
-                    ready.chart_hash.as_ref(),
-                    ready.token,
-                )
-            {
-                continue;
+            if is_current(ready.side, &ready.chart_hash, ready.token) {
+                let side = ready.side;
+                ActiveTheme::sync_evaluation_result_dialog(state, side, ready.register_textures());
             }
-            let _ =
-                evaluation::sync_arrowcloud_result_dialog(state, ready.side, ready.texture_keys);
         }
     }
 
@@ -3467,14 +3680,14 @@ impl App {
                     .screens
                     .gameplay_state
                     .as_ref()
-                    .is_some_and(gameplay::uses_live_lobby_runtime);
+                    .is_some_and(|state| state.lobby_session.uses_live_runtime());
                 if !uses_live_lobby {
                     return;
                 }
                 if let Some(lobby) = self.gameplay_lobby.refresh_if_dirty(now)
                     && let Some(state) = self.state.screens.gameplay_state.as_mut()
                 {
-                    gameplay::sync_lobby_runtime_view(state, lobby);
+                    state.lobby_session.sync_runtime_view(lobby);
                 }
             }
             CurrentScreen::Evaluation => {
@@ -3954,12 +4167,16 @@ impl App {
     }
 
     fn sync_main_menu_runtime_view(&mut self) {
-        let coin = config::runtime::get().coin;
-        let view = crate::main_menu::runtime_view(self.state.coin.credits(coin));
-        menu::sync_runtime_view(&mut self.state.screens.menu_state, view);
+        let view = crate::main_menu::runtime_view(self.state.coin.coin_balance());
+        self.state.screens.menu_state.sync_runtime(view);
     }
 
     fn coin_select_music_init_view(&self, mut view: SelectMusicInitView) -> SelectMusicInitView {
+        view.policy.interaction.show_random_entries = self
+            .state
+            .screens
+            .wheel(CurrentScreen::SelectMusic)
+            .is_some_and(|selection| selection.show_random_entries());
         let options = config::runtime::get().coin;
         let session = profile::get_session_snapshot();
         let premium_free = matches!(session.play_mode, profile_data::PlayMode::PremiumFree);
@@ -4034,36 +4251,36 @@ impl App {
         play_style: profile_data::PlayStyle,
         player_side: profile_data::PlayerSide,
     ) {
-        match target {
-            GameplayLightSyncTarget::Gameplay => {
-                if let Some(gs) = self.state.screens.gameplay_state.as_ref() {
-                    self.gameplay_lights
-                        .queue_blinks(&mut self.lights, gs, simplify_bass);
-                    if smx_enabled {
-                        self.smx_panels.update(gs, play_style, player_side);
-                    } else {
-                        self.smx_panels.deactivate();
-                    }
-                    return;
-                }
+        let gameplay = match target {
+            GameplayLightSyncTarget::Gameplay => self.state.screens.gameplay_state.as_ref(),
+            GameplayLightSyncTarget::Practice => self
+                .state
+                .screens
+                .practice_state
+                .as_ref()
+                .map(|state| &state.gameplay),
+            GameplayLightSyncTarget::Clear => None,
+        };
+        if let Some(gameplay) = gameplay {
+            let notes = gameplay.notes();
+            self.gameplay_lights.queue_blinks(
+                &mut self.lights,
+                lights::gameplay::GameplayLightFrame {
+                    music_time_ns: gameplay.current_music_time_ns(),
+                    chart_id: notes.as_ptr() as usize,
+                    note_count: notes.len(),
+                    note_times_ns: gameplay.note_time_cache_ns(),
+                    cols_per_player: gameplay.cols_per_player(),
+                },
+                simplify_bass,
+                |index| gameplay_pad_light_column(&notes[index]),
+            );
+            if smx_enabled {
+                self.smx_panels.update(gameplay, play_style, player_side);
+            } else {
+                self.smx_panels.deactivate();
             }
-            GameplayLightSyncTarget::Practice => {
-                if let Some(ps) = self.state.screens.practice_state.as_ref() {
-                    self.gameplay_lights.queue_blinks(
-                        &mut self.lights,
-                        &ps.gameplay,
-                        simplify_bass,
-                    );
-                    if smx_enabled {
-                        self.smx_panels
-                            .update(&ps.gameplay, play_style, player_side);
-                    } else {
-                        self.smx_panels.deactivate();
-                    }
-                    return;
-                }
-            }
-            GameplayLightSyncTarget::Clear => {}
+            return;
         }
         self.gameplay_lights.clear();
         self.smx_panels.deactivate();
@@ -4089,7 +4306,7 @@ impl App {
             enabled,
             smx_input,
             options::is_smx_config_view(&self.state.screens.options_state),
-            &self.state.screens.evaluation_state.score_info,
+            self.state.screens.evaluation_stage.as_ref(),
         );
         let role = frame_plan.role;
 
@@ -4190,7 +4407,8 @@ impl App {
                         eval_grade
                             .map(|grade| {
                                 deadsync_smx::panel_fx::results_role_candidates(
-                                    grade,
+                                    grade.gif_suffix(),
+                                    grade.gif_base().map(|base| base.gif_suffix()),
                                     eval_difficulty,
                                 )
                             })
@@ -4432,6 +4650,95 @@ impl App {
         }
     }
 
+    fn step_idle_screen(&mut self, dt: f32, now: Instant, event_loop: &ActiveEventLoop) {
+        if self.state.screens.current_screen == CurrentScreen::Init {
+            self.state.screens.startup_load.start_if_pending(
+                &mut self.content_reload,
+                &self.dirs,
+                self.audio.is_available(),
+            );
+        }
+        let smx_assignment = matches!(
+            self.state.screens.current_screen,
+            CurrentScreen::Options
+                | CurrentScreen::SmxAssignPads
+                | CurrentScreen::SelectMusic
+        )
+        .then(crate::smx_config::smx_assignment_view);
+        let premium_seconds_left = (self.state.screens.current_screen
+            == CurrentScreen::SelectMusic
+            && matches!(
+                profile::get_session_play_mode(),
+                profile_data::PlayMode::PremiumFree
+            ))
+        .then(|| {
+            let coin_options = config::runtime::get().coin;
+            self.state
+                .coin
+                .premium_seconds_left(coin_options, now)
+                .unwrap_or_else(|| coin_options.premium_free_seconds())
+        });
+        debug_assert!(self.theme_effect_scratch.is_empty());
+        self.state.screens.step_idle(
+            dt,
+            now,
+            &self.state.session,
+            premium_seconds_left,
+            &self.asset_manager,
+            &mut self.audio,
+            &self.gameplay_sfx,
+            &mut self.music_clock,
+            smx_assignment.as_ref(),
+            &mut self.theme_effect_scratch,
+        );
+        let _ = self.drain_theme_effects(event_loop);
+        self.sync_attract_media();
+        self.step_attract_demonstration(dt);
+        if let Some(target) = self.advance_stage_launch(dt) {
+            let _ = self.drain_theme_effects(event_loop);
+            self.handle_immediate_navigation(target, event_loop);
+        }
+    }
+
+    fn sync_attract_media(&mut self) {
+        let screens = &mut self.state.screens;
+        if screens.current_screen != CurrentScreen::Init || screens.startup_load.is_loading() {
+            return;
+        }
+        let Some(backend) = self.backend.as_mut() else {
+            return;
+        };
+        let Some(intro) = screens.attract.as_mut() else {
+            return;
+        };
+        let Some(media) = intro.update_media() else {
+            return;
+        };
+        let movie = media.movie.filter(|_| config::runtime::get().show_video_backgrounds);
+        let key = self.dynamic_media.set_background(
+            &mut self.asset_manager,
+            backend,
+            movie.map(deadsync_assets::resolve_asset_path),
+            0.0,
+            true,
+        );
+        intro.video_key = (key != "__black").then(|| Arc::from(key));
+        debug!(
+            "Attract media movie={:?} music={:?} video_active={}",
+            media.movie, media.music, self.dynamic_media.has_gameplay_video()
+        );
+        if let Some(path) = media.music {
+            self.audio.play_music(
+                deadsync_assets::resolve_asset_path(path),
+                deadlib_audio::stream::Cut::default(),
+                media.loop_music,
+                1.0,
+            );
+        } else {
+            self.audio.stop_music();
+        }
+    }
+
     fn log_frame_loop_mode(&mut self, mode: FrameLoopMode) {
         if !self.state.shell.note_frame_loop_mode(mode) {
             return;
@@ -4502,7 +4809,8 @@ impl App {
         let mut draw_us: u32 = 0;
         let mut draw_stats = renderer::DrawStats::default();
         let input_started = Instant::now();
-        if let Err(e) = self.flush_due_input_events(event_loop) {
+        self.input.begin_input_snapshot();
+        if let Err(e) = self.flush_due_input_events(event_loop, false) {
             error!("Failed to handle debounced input: {e}");
             event_loop.exit();
             return;
@@ -4512,6 +4820,29 @@ impl App {
         self.preload_gameplay();
         self.poll_gameplay_preload(event_loop);
         self.poll_pending_gameplay_init(event_loop);
+
+        let screens = &mut self.state.screens;
+        let mut sampled_ages = None;
+        for state in screens.gameplay_state.iter_mut().chain(
+            screens
+                .practice_state
+                .iter_mut()
+                .map(|state| &mut state.gameplay),
+        ) {
+            if state.progress.replay.mode {
+                continue;
+            }
+            state.set_input_drained_host_nanos(Some(self.settled_input.host_nanos));
+            let pressed_actions = self.input.pressed_action_mask();
+            // A live chart can enable a positive PAD Stick in a frame callback.
+            if state.pad_stick_seconds() > 0.0 || state.song_lua.is_some() {
+                let ages = sampled_ages
+                    .get_or_insert_with(|| self.input.input_age_by_action(Instant::now()));
+                state.set_input_snapshot(*ages, pressed_actions);
+            } else {
+                state.set_pressed_input_snapshot(pressed_actions);
+            }
+        }
 
         // Keep the last selection frame for ordinary loads. Baked Lua draws
         // progress instead while the background worker holds the handoff.
@@ -4615,12 +4946,13 @@ impl App {
                 .select_music_state
                 .test_input_overlay_visible;
         let evaluation_snek_test = self.state.screens.current_screen == CurrentScreen::Evaluation
-            && screens::evaluation::test_input_pane_active(
+            && ActiveTheme::evaluation_test_input_pane_active(
                 &self.state.screens.evaluation_state,
             );
         let snek_test_active =
             (standalone_snek_test || select_music_snek_test || evaluation_snek_test)
-            && frame_policy.game_flag == config::theme::GameFlag::Dance;
+            && frame_policy.game_flag == config::theme::GameFlag::Dance
+            && self.frame_config.snek_sensor_debugging;
         self.fsr_monitor.set_snek_test_active(snek_test_active);
         if snek_test_active {
             let snapshot = self.fsr_monitor.snek_sensor_snapshot();
@@ -4641,7 +4973,7 @@ impl App {
                     snapshot.revision,
                 );
             } else {
-                screens::evaluation::set_snek_sensor_state(
+                ActiveTheme::sync_evaluation_snek_sensors(
                     &mut self.state.screens.evaluation_state,
                     snapshot.connected,
                     snapshot.read_error,
@@ -4692,34 +5024,37 @@ impl App {
         } else {
             logic_dt
         };
-        let transition_plan = self.state.shell.transition.advance_frame(
-            transition_dt,
+        let tick_gameplay = tick_gameplay_during_transition(
             self.state.screens.current_screen,
-            MENU_ACTORS_FADE_DURATION,
+            &self.state.shell.transition,
         );
+        if matches!(
+            self.state.shell.transition,
+            TransitionState::FadingIn { .. } | TransitionState::ActorsFadeIn { .. }
+        ) {
+            self.state.screens.advance_session_end_entry(transition_dt);
+        }
+        let transition_plan = self.state.shell.transition.advance_frame(transition_dt);
         if transition_plan.sync_input_capture {
             self.sync_gameplay_input_capture();
         }
-        if transition_plan.tick_gameplay
-            && let Some(gs) = self.state.screens.gameplay_state.as_mut()
-        {
+        if tick_gameplay {
             // Keep gameplay stepping under evaluation fades so late judgments
             // and HUD animations settle while transition input remains blocked.
-            debug_assert!(self.theme_effect_scratch.is_empty());
-            crate::gameplay_runtime::update(
-                gs,
-                delta_time,
-                self.state.play_input_policy.smx_input,
-                &mut self.audio,
-                &self.gameplay_sfx,
-                &mut self.music_clock,
-                &mut self.state.screens.gameplay_score_cursor,
-                &mut self.theme_effect_scratch,
-            );
-            retain_lobby_effects(&mut self.theme_effect_scratch);
+            self.step_gameplay(delta_time, true, event_loop);
+            if self.state.screens.gameplay_outro.as_ref().is_some_and(|outro| outro.stop_tail_audio_when_frozen())
+                && !tick_gameplay_during_transition(
+                    self.state.screens.current_screen,
+                    &self.state.shell.transition,
+                )
+            {
+                // Stop any tail audio at the same boundary that freezes results.
+                self.audio.stop_music();
+                self.audio.stop_mine_sfx();
+            }
         }
         if tick_menu_attract {
-            menu::update_attract(&mut self.state.screens.menu_state, logic_dt)
+            self.state.screens.menu_state.update(logic_dt, MainMenuPhase::Entering)
                 .append_to(&mut self.theme_effect_scratch);
         }
         if !self.theme_effect_scratch.is_empty() {
@@ -4731,65 +5066,14 @@ impl App {
             gameplay_offset_prompt_active: self.state.gameplay_offset_save_prompt.is_some(),
         });
         if transition_plan.step_screen && !self.gameplay_preload_holds_frame() {
-            if step_plan.step_screen {
-                let smx_assignment = matches!(
-                    self.state.screens.current_screen,
-                    CurrentScreen::Options
-                        | CurrentScreen::SmxAssignPads
-                        | CurrentScreen::SelectMusic
-                )
-                .then(crate::smx_config::smx_assignment_view);
-                let premium_seconds_left = (self.state.screens.current_screen
-                    == CurrentScreen::SelectMusic
-                    && matches!(
-                        profile::get_session_play_mode(),
-                        profile_data::PlayMode::PremiumFree
-                    ))
-                .then(|| {
-                    let coin_options = config::runtime::get().coin;
-                    self.state
-                        .coin
-                        .premium_seconds_left(coin_options, redraw_started)
-                        .unwrap_or_else(|| coin_options.premium_free_seconds())
-                });
-                debug_assert!(self.theme_effect_scratch.is_empty());
-                self.state.screens.step_idle(
-                    logic_dt,
-                    redraw_started,
-                    &self.state.session,
-                    premium_seconds_left,
-                    &self.asset_manager,
-                    &mut self.audio,
-                    &self.gameplay_sfx,
-                    &mut self.music_clock,
-                    smx_assignment.as_ref(),
-                    self.state.play_input_policy.smx_input,
-                    &mut self.theme_effect_scratch,
-                );
-                let _ = self.drain_theme_effects(event_loop);
+            if step_plan.step_screen
+                && self.state.screens.current_screen == CurrentScreen::Gameplay
+            {
+                self.step_gameplay(logic_dt, false, event_loop);
+            } else if step_plan.step_screen {
+                self.step_idle_screen(logic_dt, redraw_started, event_loop);
             }
-            let current_screen = self.state.screens.current_screen;
-            let auto_screenshot_ready = current_screen == CurrentScreen::Evaluation
-                && evaluation::auto_screenshot_ready(&self.state.screens.evaluation_state);
-            let auto_screenshot_plan = auto_screenshot_frame_plan(
-                AutoScreenshotFrameContext {
-                    screen: current_screen,
-                    already_taken: self.state.screens.evaluation_state.auto_screenshot_taken,
-                    ready: auto_screenshot_ready,
-                    mask: if current_screen == CurrentScreen::Evaluation {
-                        frame_policy.auto_screenshot_eval
-                    } else {
-                        0
-                    },
-                },
-                auto_screenshot_eval_results(&self.state.screens.evaluation_state),
-            );
-            if auto_screenshot_plan.mark_taken {
-                self.state.screens.evaluation_state.auto_screenshot_taken = true;
-            }
-            if auto_screenshot_plan.request_capture {
-                self.state.shell.screenshot.request(None);
-            }
+            self.update_evaluation_capture(frame_policy.auto_screenshot_eval);
         }
         if self.gameplay_preload_holds_frame() && self.song_lua_loading().is_none() {
             // Navigation was requested while stepping this frame. Do not draw
@@ -4832,6 +5116,7 @@ impl App {
             frame_policy.show_course_individual_scores,
             frame_policy.show_select_music_video_banners,
         );
+        self.sync_live_gameplay_textures();
         let actor_build_started = Instant::now();
         let arrow_effect_time_s = arrow_effect_time_seconds(actor_build_started);
         let (mut actors, clear_color, gameplay_segments) =
@@ -4854,20 +5139,25 @@ impl App {
             {
                 match current_screen {
                     CurrentScreen::SelectMusic => {
+                        self.dynamic_media.expire_outgoing_banners(
+                            &mut self.asset_manager,
+                            backend,
+                            Some(redraw_started),
+                        );
                         let state = &screens.select_music_state;
                         let desired_path = if show_select_music_video_banners
                             && show_select_music_banners
                             && state.banner_high_quality_requested
                         {
                             match state.entries.get(state.selected_index) {
-                                Some(select_music::MusicWheelEntry::Song(song)) => {
-                                    song.banner_path.as_deref()
-                                }
-                                Some(select_music::MusicWheelEntry::PackHeader {
+                                Some(MusicWheelEntry::Song(song)) => song.banner_path.as_deref(),
+                                Some(MusicWheelEntry::PackHeader {
                                     banner_path,
                                     ..
                                 }) => banner_path.as_deref(),
-                                _ => None,
+                                Some(MusicWheelEntry::Random(_)) => select_music::focused_song(state)
+                                    .and_then(|song| song.banner_path.as_deref()),
+                                None => None,
                             }
                         } else {
                             None
@@ -4880,16 +5170,21 @@ impl App {
                         );
                     }
                     CurrentScreen::SelectCourse => {
+                        self.dynamic_media.expire_outgoing_banners(
+                            &mut self.asset_manager,
+                            backend,
+                            Some(redraw_started),
+                        );
                         let state = &screens.select_course_state;
                         let desired_path = if show_select_music_video_banners
                             && show_select_music_banners
                             && state.banner_high_quality_requested
                         {
                             match state.entries.get(state.selected_index) {
-                                Some(select_music::MusicWheelEntry::Song(song)) => {
+                                Some(MusicWheelEntry::Song(song)) => {
                                     song.banner_path.as_deref()
                                 }
-                                Some(select_music::MusicWheelEntry::PackHeader {
+                                Some(MusicWheelEntry::PackHeader {
                                     banner_path,
                                     ..
                                 }) => banner_path.as_deref(),
@@ -4908,11 +5203,9 @@ impl App {
                     CurrentScreen::Evaluation => {
                         let desired_path = if show_select_music_video_banners {
                             screens
-                                .evaluation_state
-                                .score_info
-                                .iter()
-                                .flatten()
-                                .find_map(|score| score.song.banner_path.as_deref())
+                                .evaluation_stage
+                                .as_ref()
+                                .and_then(|stage| stage.song.banner_path.as_deref())
                         } else {
                             None
                         };
@@ -5006,11 +5299,35 @@ impl App {
                 } else {
                     None
                 };
+                let ui_video_time = self.state.screens.attract.as_ref()
+                    .filter(|_| current_screen == CurrentScreen::Init)
+                    .map_or(total_elapsed, |intro| intro.timeline.playback_time());
                 self.dynamic_media.queue_video_frames(
                     &mut self.asset_manager,
                     gameplay_time,
-                    total_elapsed,
+                    ui_video_time,
                 );
+                let screens = &mut self.state.screens;
+                let song = match current_screen {
+                    CurrentScreen::Gameplay => screens.gameplay_state.as_mut(),
+                    CurrentScreen::Practice => screens
+                        .practice_state
+                        .as_mut()
+                        .map(|state| &mut state.gameplay),
+                    _ => None,
+                };
+                if let Some(state) = song {
+                    state.stage.for_each_song_video_position(
+                        |path, seconds, looped| {
+                            self.dynamic_media.queue_song_lua_video_frame(
+                                &mut self.asset_manager,
+                                path,
+                                seconds,
+                                looped,
+                            );
+                        },
+                    );
+                }
             }
             self.asset_manager.queue_pending_generated_textures();
             self.asset_manager.drain_texture_uploads(
@@ -5031,18 +5348,22 @@ impl App {
         } else {
             self.option_previews.idle();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(backend) = &self.backend {
+            backend.prepare_drawable();
+        }
         let fonts = self.asset_manager.fonts();
         let build_screen_started = Instant::now();
-        let uses_gameplay_present = matches!(
+        let collect_text_layout_stats = stutter_diag_enabled();
+        let uses_gameplay_present = gameplay_segments.is_some() || matches!(
             self.state.screens.current_screen,
             CurrentScreen::Gameplay | CurrentScreen::Practice
         );
-        let collect_text_layout_stats = stutter_diag_enabled();
         let collect_pacing_stats = uses_gameplay_present
             && (self.state.shell.gameplay_pacing_trace.capture_active()
-                || log::log_enabled!(
+                || deadlib_log::log_enabled!(
                     target: "deadsync_shell::frame_pacing_trace",
-                    log::Level::Trace
+                    deadlib_log::Level::Trace
                 ));
         let gameplay_state = match self.state.screens.current_screen {
             CurrentScreen::Gameplay => self.state.screens.gameplay_state.as_ref(),
@@ -5052,10 +5373,17 @@ impl App {
                 .practice_state
                 .as_ref()
                 .map(|state| &state.gameplay),
+            CurrentScreen::Init => self
+                .state
+                .screens
+                .attract
+                .as_ref()
+                .and_then(|intro| intro.demo.as_ref())
+                .map(|demo| &demo.stage),
             _ => None,
         };
-        let actor_resources = gameplay_state.map(gameplay::State::actor_resources);
-        let render_targets = gameplay_state.map_or(&[][..], gameplay::State::render_targets);
+        let actor_resources = gameplay_state.map(|state| state.stage.actor_resources());
+        let render_targets = gameplay_state.map_or(&[][..], |state| state.stage.render_targets());
         let segmented_actors = gameplay_segments.as_ref().map(|segments| {
             segments.segments(
                 gameplay_state
@@ -5177,7 +5505,7 @@ impl App {
                     self.state.shell.current_frame_vpf = stats.vertices;
                     self.state.shell.last_present_stats = stats.present_stats;
                     draw_us = elapsed_us_since(draw_started);
-                    capture_screenshot = true;
+                    capture_screenshot = !stats.present_deferred;
                 }
                 Err(e) => {
                     error!("Failed to draw frame: {e}");
@@ -5194,9 +5522,9 @@ impl App {
         let gameplay_storage = if uses_gameplay_present
             && (self.state.shell.gameplay_pacing_trace.capture_active()
                 || self.live_case.is_some()
-                || log::log_enabled!(
+                || deadlib_log::log_enabled!(
                     target: "deadsync_shell::frame_pacing_trace",
-                    log::Level::Trace
+                    deadlib_log::Level::Trace
                 )) {
             GameplayStorageSample::new(
                 actors.capacity(),
@@ -5323,13 +5651,24 @@ impl App {
     }
 
     fn reset_options_state_for_entry(&mut self, from: CurrentScreen) {
-        let main_selection = options_entry_restores_main_selection(from)
-            .then_some(self.state.screens.options_state.selected);
+        let mut layout = deadsync_theme::system_options::SystemOptionsLayout::default();
+        if let Some(presentation) = &mut self.state.screens.system_options_presentation {
+            presentation.reset();
+            layout = presentation.layout();
+        }
+        if from == CurrentScreen::OverscanAdjustment && layout.return_overscan_to_graphics {
+            options::open_graphics_submenu(&mut self.state.screens.options_state);
+            return;
+        }
+        let old_options = &self.state.screens.options_state;
+        let main_selection = options_entry_restores_main_selection(from, old_options.is_main_view())
+            .then_some(old_options.selected);
         let current_color_index = self.state.screens.options_state.active_color_index;
         self.state.screens.options_state = options::init(options_init_view(
             &self.dirs,
             audio_requests::options_view(&self.audio),
             self.state.coin.bookkeeping(),
+            layout,
         ));
         self.state.screens.options_state.active_color_index = current_color_index;
         if let Some(selected) = main_selection {
@@ -5340,10 +5679,12 @@ impl App {
         }
         self.options_song_pack_generation =
             deadsync_simfile::runtime_cache::song_cache_generation();
-        if matches!(
-            from,
-            CurrentScreen::Mappings | CurrentScreen::Input | CurrentScreen::ConfigurePads
-        ) {
+        if main_selection.is_none()
+            && matches!(
+                from,
+                CurrentScreen::Mappings | CurrentScreen::Input | CurrentScreen::ConfigurePads
+            )
+        {
             options::open_input_submenu(&mut self.state.screens.options_state);
         } else if from == CurrentScreen::TestLights {
             options::open_lights_submenu(&mut self.state.screens.options_state);
@@ -5364,6 +5705,7 @@ impl App {
         mut audio: deadsync_audio_stream::AudioControl,
         music_clock: deadsync_audio_stream::MusicClock,
         live_case: Option<crate::live_case::LiveCase>,
+        mut theme: ThemeMount,
     ) -> Self {
         let backend_type = config.video_renderer;
         let software_renderer_threads = config.software_renderer_threads;
@@ -5376,8 +5718,11 @@ impl App {
         // Share Rips as the machine starts with it; every later change comes
         // with the config snapshot in the frame loop.
         deadsync_online::rip_packs::runtime_set_sharing(config.share_rips);
-        let ui_sfx =
-            audio_requests::UiSfx::prepare(&mut audio, deadsync_theme_simply_love::SFX_PATHS);
+        let theme_resources = std::mem::take(&mut theme.resources);
+        let gameplay_presentation = theme.gameplay;
+        let practice_gameplay_presentation = theme.practice_gameplay;
+        let twitch_chat = (theme.chat)();
+        let ui_sfx = audio_requests::UiSfx::prepare(&mut audio, ActiveTheme::SOUNDS, theme_resources.sounds);
         let audio_options = audio_requests::options_view(&audio);
         let state = AppState::new(
             &dirs,
@@ -5386,11 +5731,19 @@ impl App {
             overlay_mode,
             color_index,
             audio_options,
+            theme,
         );
         Self {
+            theme_resources,
+            gameplay_presentation,
+            practice_gameplay_presentation,
             input: logical_input::with_keymap(|km| {
                 logical_input::keymap::InputState::new(km, config.input_debounce_seconds)
             }),
+            pending_inputs: PendingInputs::default(),
+            // App construction precedes every input publisher. A first redraw
+            // with queued events must retain this boundary, not sample past them.
+            settled_input: InputBoundary::capture(),
             window: None,
             backend: None,
             backend_type,
@@ -5418,7 +5771,7 @@ impl App {
             smx_scoped_bg_cache: std::collections::HashMap::new(),
             smx_scoped_bg_generation: 0,
             smx_difficulty_tint_cache: std::collections::HashMap::new(),
-            asset_manager: AssetManager::new(),
+            asset_manager: RenderAssets::new(),
             option_previews: option_previews::Service::default(),
             browser_skin: browser_skin::Service::default(),
             dynamic_media: DynamicMedia::new(),
@@ -5426,6 +5779,7 @@ impl App {
             arrowcloud_result_ready_scratch: Vec::with_capacity(MAX_PLAYERS),
             audio,
             gameplay_sfx: GameplaySfx::default(),
+            gameplay_live_textures: GameplayLiveTextures::default(),
             ui_sfx,
             requestline_alerts: requestline_alerts::RequestAlerts::default(),
             pending_gameplay_init: None,
@@ -5490,6 +5844,8 @@ impl App {
             apply_replaygain: crate::apply_replaygain::Service::default(),
             heart_rate: crate::heart_rate::Runtime::default(),
             twitch: crate::twitch::Runtime::default(),
+            twitch_chat,
+            twitch_chat_sides: None,
             qr_login: crate::qr_login::Service::default(),
             score_import: crate::score_import::Service::default(),
             sync_analysis: crate::sync_analysis::Service::new(dirs.null_or_die_cache_file()),
@@ -5549,30 +5905,9 @@ impl App {
         action: ThemeEffect,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), Box<dyn Error>> {
-        let (action, clear_restart_pending) = match action {
-            action @ (ThemeEffect::Navigate(_) | ThemeEffect::NavigateNoFade(_)) => {
-                let current_screen = self.state.screens.current_screen;
-                let course = self.state.session.course_run.as_ref();
-                let gameplay_failed =
-                    matches!(action, ThemeEffect::Navigate(CurrentScreen::Evaluation))
-                        && current_screen == CurrentScreen::Gameplay
-                        && self.current_gameplay_stage_failed();
-                let plan = theme_effect_route_plan(
-                    action,
-                    ThemeEffectRouteContext {
-                        current_screen,
-                        restart_pending: self.state.session.restart_pending,
-                        course_active: course.is_some(),
-                        course_has_next_stage: course.is_some_and(CourseRunState::has_next_stage),
-                        gameplay_failed,
-                    },
-                );
-                (plan.action, plan.clear_restart_pending)
-            }
-            action => (action, false),
-        };
-        if clear_restart_pending {
-            self.state.session.restart_pending = false;
+        if let Some(gameplay_action) = gameplay_action_for_effect(&action) {
+            self.handle_gameplay_action(gameplay_action, event_loop);
+            return Ok(());
         }
 
         let commands = match action {
@@ -5583,30 +5918,44 @@ impl App {
                 Vec::new()
             }
             ThemeEffect::NavigateNoFade(screen) => {
-                if screen == CurrentScreen::Gameplay
-                    && self.state.screens.current_screen == CurrentScreen::SelectMusic
-                    && self.defer_gameplay_entry(event_loop)
-                {
-                    return Ok(());
-                }
-                if self.maybe_begin_gameplay_offset_prompt(
-                    self.state.screens.current_screen,
-                    screen,
-                    true,
-                ) {
-                    return Ok(());
-                }
-                // Skip the current screen's out-transition and immediately enter `screen`,
-                // letting the target screen's in-transition handle the visual change.
-                if matches!(self.state.shell.transition, TransitionState::Idle) {
-                    self.on_fade_complete(screen, event_loop);
-                }
+                self.handle_immediate_navigation(screen, event_loop);
                 return Ok(());
+            }
+            ThemeEffect::LeaveEvaluation => {
+                self.leave_evaluation();
+                Vec::new()
             }
             ThemeEffect::Exit => self.handle_process_exit(ProcessExitRequest::Exit),
             ThemeEffect::Shutdown => self.handle_process_exit(ProcessExitRequest::Shutdown),
+            ThemeEffect::UiCue(cue) => {
+                audio_requests::execute(&mut self.audio, &self.ui_sfx, AudioRequest::PlayUiCue(cue));
+                Vec::new()
+            }
             ThemeEffect::Runtime(request) => match request {
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::LinkArrowCloud {
+                RuntimeRequest::GameplayAction(_) => {
+                    unreachable!("gameplay actions must be normalized before runtime execution")
+                }
+                RuntimeRequest::SongLaunch(request) => {
+                    self.request_stage_launch(
+                        CurrentScreen::SelectMusic,
+                        request.map_selection(StageSelection::Song),
+                    );
+                    Vec::new()
+                }
+                RuntimeRequest::CourseLaunch(request) => {
+                    self.request_stage_launch(
+                        CurrentScreen::SelectCourse,
+                        request.map_selection(StageSelection::Course),
+                    );
+                    Vec::new()
+                }
+                RuntimeRequest::StartReplay(replay) => {
+                    if self.queue_replay_stage(replay) {
+                        self.handle_navigation_action(CurrentScreen::Gameplay);
+                    }
+                    Vec::new()
+                }
+                RuntimeRequest::Online(OnlineRequest::LinkArrowCloud {
                     profile_id,
                     display_name,
                 }) => {
@@ -5617,7 +5966,7 @@ impl App {
                     );
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::LinkGrooveStats {
+                RuntimeRequest::Online(OnlineRequest::LinkGrooveStats {
                     profile_id,
                     display_name,
                 }) => {
@@ -5628,40 +5977,40 @@ impl App {
                     );
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Media(SimplyLoveMediaRequest::Screenshot(side)) => {
+                RuntimeRequest::Media(MediaRequest::Screenshot(side)) => {
                     self.state.shell.screenshot.request(side);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Media(SimplyLoveMediaRequest::Banner(path)) => {
+                RuntimeRequest::Media(MediaRequest::Banner(path)) => {
                     self.execute_command(Command::SetBanner(path), event_loop);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Media(SimplyLoveMediaRequest::CdTitle(path)) => {
+                RuntimeRequest::Media(MediaRequest::CdTitle(path)) => {
                     self.execute_command(Command::SetCdTitle(path), event_loop);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Media(SimplyLoveMediaRequest::PackBanner(path)) => {
+                RuntimeRequest::Media(MediaRequest::PackBanner(path)) => {
                     self.execute_command(Command::SetPackBanner(path), event_loop);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Media(SimplyLoveMediaRequest::WheelItemBackgrounds(
+                RuntimeRequest::Media(MediaRequest::WheelItemBackgrounds(
                     paths,
                 )) => {
                     self.execute_command(Command::SetWheelItemBackgrounds(paths), event_loop);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Media(SimplyLoveMediaRequest::DensityGraph {
+                RuntimeRequest::Media(MediaRequest::DensityGraph {
                     slot,
                     chart_opt,
                 }) => {
                     self.execute_command(Command::SetDensityGraph { slot, chart_opt }, event_loop);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::FetchGrade(hash)) => {
+                RuntimeRequest::Online(OnlineRequest::FetchGrade(hash)) => {
                     self.execute_command(Command::FetchOnlineGrade(hash), event_loop);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Debug(SimplyLoveDebugRequest::WriteFsrDump) => {
+                RuntimeRequest::Debug(DebugRequest::WriteFsrDump) => {
                     let path = self.dirs.fsr_dump_path();
                     match self.fsr_monitor.write_debug_dump(&path) {
                         Ok(()) => {
@@ -5681,294 +6030,19 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::RestartGameplay => {
+                RuntimeRequest::RestartGameplay => {
                     self.try_gameplay_restart(event_loop, "missed target");
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::ReloadSongLua => {
-                    if self.state.screens.current_screen != CurrentScreen::Gameplay
-                        || self.pending_gameplay_init.is_some()
-                        || !self.state.screens.gameplay_state.as_ref().is_some_and(|state| state.song_lua.is_some())
-                        || !self.prepare_player_options_for_gameplay_restart()
-                    {
-                        warn!("Cannot reload song Lua without an active gameplay screen");
-                    } else {
-                        self.pending_song_lua_reload = self.state.screens.gameplay_state.as_mut()
-                            .and_then(|state| state.song_lua.take().map(|scene| (scene, state.take_song_lua_held_inputs())));
-                        self.state.shell.transition = TransitionState::Idle;
-                        self.state.session.restart_pending = false;
-                        self.state.gameplay_offset_save_prompt = None;
-                        self.on_fade_complete(CurrentScreen::Gameplay, event_loop);
-                    }
+                RuntimeRequest::ReloadSongLua => {
+                    self.handle_song_lua_reload(event_loop);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Profile(SimplyLoveProfileRequest::Select {
-                    p1,
-                    p2,
-                    p1_joined,
-                    p2_joined,
-                    fast_switch,
-                }) => {
-                    let session = profile_selection_session_plan(
-                        profile::get_session_play_style(),
-                        p1_joined,
-                        p2_joined,
-                    );
-                    profile::set_session_player_side(session.active_side);
-                    profile::set_session_joined(session.p1_joined, session.p2_joined);
-                    profile::set_session_play_style(session.play_style);
-                    let profile_data = profile::set_active_profiles(p1, p2);
-                    let (show_groovestats_login, show_arrowcloud_login) = if fast_switch {
-                        (false, false)
-                    } else {
-                        let cfg = config::runtime::get();
-                        (
-                            crate::qr_login::should_auto_show_groovestats(
-                                cfg.enable_groovestats,
-                                cfg.groovestats_qr_login_when,
-                            ),
-                            crate::qr_login::should_auto_show_arrowcloud(
-                                cfg.enable_arrowcloud,
-                                cfg.arrowcloud_qr_login_when,
-                            ),
-                        )
-                    };
-                    self.state.session.combo_carry =
-                        profile_data::profile_combo_carry(&profile_data);
-                    let plan = profile_selection_plan(ProfileSelectionContext {
-                        preferred_difficulties: profile_data::preferred_difficulty_indices(
-                            &profile_data,
-                            session.play_style,
-                        ),
-                        active_side: session.active_side,
-                        fast_switch,
-                        current_screen: self.state.screens.current_screen,
-                        show_groovestats_login,
-                        show_arrowcloud_login,
-                    });
-                    if let Some(backend) = self.backend.as_mut() {
-                        self.dynamic_media.set_profile_avatar_for_side(
-                            &mut self.asset_manager,
-                            backend,
-                            profile_data::PlayerSide::P1,
-                            profile_data[0].avatar_path.clone(),
-                        );
-                        self.dynamic_media.set_profile_avatar_for_side(
-                            &mut self.asset_manager,
-                            backend,
-                            profile_data::PlayerSide::P2,
-                            profile_data[1].avatar_path.clone(),
-                        );
-                    }
-
-                    self.state.session.preferred_difficulty_index = plan.preferred_active;
-
-                    if plan.refresh_select_music {
-                        let current_color_index =
-                            self.state.screens.select_profile_state.active_color_index;
-                        self.state.screens.select_music_state.active_color_index =
-                            current_color_index;
-                        self.state
-                            .screens
-                            .select_music_state
-                            .preferred_difficulty_index = plan.preferred_active;
-                        self.state.screens.select_music_state.selected_steps_index =
-                            plan.preferred_active;
-                        self.state
-                            .screens
-                            .select_music_state
-                            .p2_preferred_difficulty_index = plan.preferred_p2;
-                        self.state
-                            .screens
-                            .select_music_state
-                            .p2_selected_steps_index = plan.preferred_p2;
-                        select_music::trigger_immediate_refresh(
-                            &mut self.state.screens.select_music_state,
-                        );
-                    }
-                    if let Some(target) = plan.navigation_target {
-                        // ProfileLoad asynchronously prepares SelectMusic/SelectCourse state;
-                        // avoid redundant eager init here.
-                        self.handle_navigation_action(target);
-                    }
+                RuntimeRequest::Profile(request) => {
+                    self.handle_profile_request(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Profile(SimplyLoveProfileRequest::SetPlayStyle(
-                    play_style,
-                )) => {
-                    profile::set_session_play_style(play_style);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(SimplyLoveProfileRequest::SetSession {
-                    play_style,
-                    player_side,
-                    joined,
-                }) => {
-                    profile::set_session_player_side(player_side);
-                    profile::set_session_joined(joined[0], joined[1]);
-                    profile::set_session_play_style(play_style);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(SimplyLoveProfileRequest::SetMusicRate(rate)) => {
-                    profile::set_session_music_rate(rate);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(SimplyLoveProfileRequest::SetPlayMode(
-                    play_mode,
-                )) => {
-                    profile::set_session_play_mode(play_mode);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::SetMachineDefaultScrollSpeed(setting),
-                ) => {
-                    profile::update_machine_default_scroll_speed(setting);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::SetMachineDefaultScroll(setting),
-                ) => {
-                    profile::update_machine_default_scroll(setting);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::SetMachineDefaultBackgroundFilter(setting),
-                ) => {
-                    profile::update_machine_default_background_filter(setting);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::SetMachineDefaultNoteskin(noteskin),
-                ) => {
-                    profile::update_machine_default_noteskin(noteskin);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::UpdatePlayerOptions {
-                        side,
-                        options,
-                        judgment_palette_id,
-                        heart_rate_device_id,
-                        max_heart_rate,
-                    },
-                ) => {
-                    profile::update_player_options_for_side(
-                        side,
-                        *options,
-                        judgment_palette_id,
-                        heart_rate_device_id,
-                        max_heart_rate,
-                    );
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(SimplyLoveProfileRequest::UpdateInitials(
-                    updates,
-                )) => {
-                    for (side, initials) in
-                        [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2]
-                            .into_iter()
-                            .zip(updates)
-                    {
-                        if let Some(initials) = initials {
-                            profile::update_player_initials_for_side(side, &initials);
-                        }
-                    }
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(SimplyLoveProfileRequest::ToggleFavorite {
-                    side,
-                    chart_hash,
-                }) => {
-                    profile::toggle_favorite(side, &chart_hash);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::TogglePackFavorite { side, pack_name },
-                ) => {
-                    profile::toggle_pack_favorite(side, &pack_name);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::ToggleSeriesFavorite { side, series_name },
-                ) => {
-                    profile::toggle_series_favorite(side, &series_name);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(SimplyLoveProfileRequest::MarkPacksKnown {
-                    profile_ids,
-                    pack_names,
-                }) => {
-                    profile::mark_packs_known(&profile_ids, pack_names.iter().map(String::as_str));
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::CreateLocalProfile { display_name },
-                ) => {
-                    let event = crate::local_profiles::create(&display_name);
-                    manage_local_profiles::apply_local_profile_event(
-                        &mut self.state.screens.manage_local_profiles_state,
-                        event,
-                    );
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::RenameLocalProfile {
-                        profile_id,
-                        display_name,
-                    },
-                ) => {
-                    let event = crate::local_profiles::rename(&profile_id, &display_name);
-                    manage_local_profiles::apply_local_profile_event(
-                        &mut self.state.screens.manage_local_profiles_state,
-                        event,
-                    );
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::SetDefaultLocalProfile { side, profile_id },
-                ) => {
-                    let event = crate::local_profiles::set_default(side, profile_id);
-                    manage_local_profiles::apply_local_profile_event(
-                        &mut self.state.screens.manage_local_profiles_state,
-                        event,
-                    );
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::DeleteLocalProfile { profile_id },
-                ) => {
-                    let event = crate::local_profiles::delete(&profile_id);
-                    manage_local_profiles::apply_local_profile_event(
-                        &mut self.state.screens.manage_local_profiles_state,
-                        event,
-                    );
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::DiscoverItgProfiles,
-                ) => {
-                    self.profile_import.discover();
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::BrowseItgProfiles { title },
-                ) => {
-                    self.profile_import.browse(title);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::StartItgProfileImport { dir },
-                ) => {
-                    self.profile_import.start(dir);
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Profile(
-                    SimplyLoveProfileRequest::CancelItgProfileImport,
-                ) => {
-                    self.profile_import.cancel();
-                    Vec::new()
-                }
-                SimplyLoveRuntimeRequest::Sync(SimplyLoveSyncRequest::ApplySongOffset {
+                RuntimeRequest::Sync(SyncRequest::ApplySongOffset {
                     simfile_path,
                     delta_seconds,
                 }) => {
@@ -5989,7 +6063,7 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Sync(SimplyLoveSyncRequest::StartAnalysis {
+                RuntimeRequest::Sync(SyncRequest::StartAnalysis {
                     owner,
                     targets,
                     emit_freq_delta,
@@ -5997,11 +6071,11 @@ impl App {
                     self.sync_analysis.start(owner, targets, emit_freq_delta);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Sync(SimplyLoveSyncRequest::CancelAnalysis(owner)) => {
+                RuntimeRequest::Sync(SyncRequest::CancelAnalysis(owner)) => {
                     self.sync_analysis.cancel(owner);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Sync(SimplyLoveSyncRequest::ApplySongOffsetBatch {
+                RuntimeRequest::Sync(SyncRequest::ApplySongOffsetBatch {
                     owner,
                     changes,
                 }) => {
@@ -6016,27 +6090,27 @@ impl App {
                             Instant::now(),
                         );
                     }
-                    if owner == SimplyLoveSyncOwner::ContentBrowserPack && summary.saved_files > 0 {
+                    if owner == SyncOwner::ContentBrowserPack && summary.saved_files > 0 {
                         self.record_measured_pack(&summary);
                     }
 
-                    let mut events = vec![SimplyLoveSyncEvent::BatchSaveFinished { summary }];
+                    let mut events = vec![SyncEvent::BatchSaveFinished { summary }];
                     match owner {
-                        SimplyLoveSyncOwner::SelectMusicSong
-                        | SimplyLoveSyncOwner::SelectMusicPack => {
+                        SyncOwner::SelectMusicSong
+                        | SyncOwner::SelectMusicPack => {
                             select_music::apply_sync_analysis_events(
                                 &mut self.state.screens.select_music_state,
                                 owner,
                                 &mut events,
                             );
                         }
-                        SimplyLoveSyncOwner::OptionsPack => {
+                        SyncOwner::OptionsPack => {
                             options::apply_sync_analysis_events(
                                 &mut self.state.screens.options_state,
                                 &mut events,
                             );
                         }
-                        SimplyLoveSyncOwner::ContentBrowserPack => {
+                        SyncOwner::ContentBrowserPack => {
                             content_browser::apply_sync_analysis_events(
                                 &mut self.state.screens.content_browser_state,
                                 &mut events,
@@ -6045,25 +6119,17 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Audio(request) => {
+                RuntimeRequest::Audio(request) => {
                     audio_requests::execute(&mut self.audio, &self.ui_sfx, request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::SongSearch(request) => {
+                RuntimeRequest::SongSearch(request) => {
                     self.song_search.submit(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Content(request) => {
+                RuntimeRequest::Content(request) => {
                     match request {
-                        SimplyLoveContentRequest::InitializeLibrary {
-                            songs_root,
-                            courses_root,
-                        } => self.content_reload.start_initialization(
-                            songs_root,
-                            courses_root,
-                            self.audio.is_available(),
-                        ),
-                        SimplyLoveContentRequest::ReloadLibrary {
+                        ContentRequest::ReloadLibrary {
                             songs_root,
                             courses_root,
                         } => self.content_reload.start_library(
@@ -6071,7 +6137,7 @@ impl App {
                             courses_root,
                             self.audio.is_available(),
                         ),
-                        SimplyLoveContentRequest::ReloadSongDirs {
+                        ContentRequest::ReloadSongDirs {
                             songs_root,
                             pack_dirs,
                         } => self.content_reload.start_song_dirs(
@@ -6079,7 +6145,7 @@ impl App {
                             pack_dirs,
                             self.audio.is_available(),
                         ),
-                        SimplyLoveContentRequest::ReloadSong { simfile_path } => {
+                        ContentRequest::ReloadSong { simfile_path } => {
                             match crate::content_reload::reload_song(&simfile_path) {
                                 Ok(song_packs) => {
                                     select_music::refresh_from_song_packs(
@@ -6089,7 +6155,7 @@ impl App {
                                     audio_requests::execute(
                                         &mut self.audio,
                                         &self.ui_sfx,
-                                        AudioRequest::PlaySfx("assets/sounds/change.ogg"),
+                                        AudioRequest::PlayUiCue(UiCue::Change),
                                     );
                                     debug!(
                                         "Force-reloaded song from disk: {}",
@@ -6102,13 +6168,11 @@ impl App {
                                 ),
                             }
                         }
-                        SimplyLoveContentRequest::DeleteSong { simfile_path } => {
+                        ContentRequest::DeleteSong { simfile_path } => {
                             let config = config::runtime::get();
                             let result = if config.allow_song_deletion {
                                 let songs_root = self.dirs.songs_dir();
-                                let roots = deadsync_simfile::app_runtime::collect_song_scan_roots(
-                                    &songs_root,
-                                );
+                                let roots = song_loading::collect_song_scan_roots(&songs_root);
                                 crate::content_reload::delete_song(&simfile_path, &roots)
                             } else {
                                 Err("AllowSongDeletion is disabled".to_owned())
@@ -6133,10 +6197,9 @@ impl App {
                         // the Installed tab's own Start-then-confirm question, the
                         // way the ITGmania browser removes packs, and delete_pack
                         // keeps its own rules about what it may remove.
-                        SimplyLoveContentRequest::DeletePack { group_name } => {
+                        ContentRequest::DeletePack { group_name } => {
                             let songs_root = self.dirs.songs_dir();
-                            let roots =
-                                deadsync_simfile::app_runtime::collect_song_scan_roots(&songs_root);
+                            let roots = song_loading::collect_song_scan_roots(&songs_root);
                             let result = crate::content_reload::delete_pack(
                                 &group_name,
                                 &roots,
@@ -6167,10 +6230,9 @@ impl App {
                                     .map_err(Clone::clone),
                             );
                         }
-                        SimplyLoveContentRequest::SetPackSync { group_name, itg } => {
-                            let roots = deadsync_simfile::app_runtime::collect_song_scan_roots(
-                                &self.dirs.songs_dir(),
-                            );
+                        ContentRequest::SetPackSync { group_name, itg } => {
+                            let roots =
+                                song_loading::collect_song_scan_roots(&self.dirs.songs_dir());
                             let result = crate::content_reload::set_pack_sync(
                                 &group_name,
                                 itg,
@@ -6208,13 +6270,12 @@ impl App {
                                 told,
                             );
                         }
-                        SimplyLoveContentRequest::MeasurePackSync { group_name } => {
+                        ContentRequest::MeasurePackSync { group_name } => {
                             // Proved again before any simfile is measured for
                             // saving: a pack the review could save into but
                             // not record would end up shifted twice.
-                            let roots = deadsync_simfile::app_runtime::collect_song_scan_roots(
-                                &self.dirs.songs_dir(),
-                            );
+                            let roots =
+                                song_loading::collect_song_scan_roots(&self.dirs.songs_dir());
                             if let Err(error) = crate::content_reload::writable_pack(
                                 &group_name,
                                 &roots,
@@ -6244,7 +6305,7 @@ impl App {
                                     &view.target_chart_type,
                                     view.preferred_difficulty_index,
                                 );
-                                if let Some(SimplyLoveSyncRequest::StartAnalysis {
+                                if let Some(SyncRequest::StartAnalysis {
                                     owner,
                                     targets,
                                     emit_freq_delta,
@@ -6254,30 +6315,30 @@ impl App {
                                 }
                             }
                         }
-                        SimplyLoveContentRequest::SkipReplayGain => {
-                            deadsync_audio_replaygain::request_skip_blocking_analysis();
+                        ContentRequest::SkipReplayGain => {
+                            self.apply_replaygain.request_cancel();
                         }
-                        SimplyLoveContentRequest::ApplyReplayGain => {
+                        ContentRequest::ApplyReplayGain => {
                             self.apply_replaygain.start();
                         }
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Graphics(request) => {
+                RuntimeRequest::Graphics(request) => {
                     self.handle_graphics_change(request, event_loop)?;
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Updater(request) => {
+                RuntimeRequest::Updater(request) => {
                     updater::execute(request, &self.dirs);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::ShowOverlay(mode)) => {
+                RuntimeRequest::Config(ConfigRequest::ShowOverlay(mode)) => {
                     self.state.shell.set_overlay_mode(mode);
                     config::runtime_update::update_show_stats_mode(mode);
                     options::sync_show_stats_mode(&mut self.state.screens.options_state, mode);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::MouseCursorHidden(
+                RuntimeRequest::Config(ConfigRequest::MouseCursorHidden(
                     hidden,
                 )) => {
                     if let Some(window) = &self.window {
@@ -6287,11 +6348,11 @@ impl App {
                     options::sync_hide_mouse_cursor(&mut self.state.screens.options_state, hidden);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::PersistColor(index)) => {
+                RuntimeRequest::Config(ConfigRequest::PersistColor(index)) => {
                     crate::smx_config::set_theme_color(index);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Overscan {
+                RuntimeRequest::Config(ConfigRequest::Overscan {
                     translate_x,
                     translate_y,
                     add_width,
@@ -6303,33 +6364,34 @@ impl App {
                         add_width,
                         add_height,
                     );
+                    space::set_overscan(translate_x, translate_y, add_width, add_height);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Advanced(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Advanced(request)) => {
                     config_requests::execute_advanced(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Coin(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Coin(request)) => {
                     config_requests::execute_coin(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Course(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Course(request)) => {
                     config_requests::execute_course(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Gameplay(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Gameplay(request)) => {
                     config_requests::execute_gameplay(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Lights(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Lights(request)) => {
                     config_requests::execute_lights(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Machine(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Machine(request)) => {
                     config_requests::execute_machine(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Mappings(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Mappings(request)) => {
                     crate::mappings::execute(request);
                     logical_input::with_keymap(|km| self.input.set_keymap(km));
                     // Rebinding a held time-control key can remove its system action,
@@ -6339,29 +6401,29 @@ impl App {
                     controls.set_slow_down(false);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::NullOrDie(request)) => {
+                RuntimeRequest::Config(ConfigRequest::NullOrDie(request)) => {
                     config_requests::execute_null_or_die(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Online(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Online(request)) => {
                     config_requests::execute_online(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Options(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Options(request)) => {
                     config_requests::execute_options(request, &mut self.input);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::SelectMusic(request)) => {
+                RuntimeRequest::Config(ConfigRequest::SelectMusic(request)) => {
                     config_requests::execute_select_music(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Config(SimplyLoveConfigRequest::Tournament(request)) => {
+                RuntimeRequest::Config(ConfigRequest::Tournament(request)) => {
                     config_requests::execute_tournament(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::JudgmentPalettes(catalog) => {
+                RuntimeRequest::JudgmentPalettes(catalog) => {
                     if let Err(error) = deadsync_config::judgment_palettes::update_runtime_catalog(
-                        deadsync_theme_simply_love::color::JUDGMENT_PRESET,
+                        ActiveTheme::JUDGMENT_PRESET,
                         |current| {
                             *current = catalog;
                             Ok(())
@@ -6371,48 +6433,48 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(SimplyLoveHardwareRequest::TestLightsAuto) => {
+                RuntimeRequest::Hardware(HardwareRequest::TestLightsAuto) => {
                     test_lights::on_enter(&mut self.state.screens.test_lights_state);
                     self.lights.set_test_auto_cycle();
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(SimplyLoveHardwareRequest::StepTestCabinet(
+                RuntimeRequest::Hardware(HardwareRequest::StepTestCabinet(
                     delta,
                 )) => {
                     self.lights.step_test_cabinet(delta);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(SimplyLoveHardwareRequest::StepTestButton(
+                RuntimeRequest::Hardware(HardwareRequest::StepTestButton(
                     delta,
                 )) => {
                     self.lights.step_test_button(delta);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(SimplyLoveHardwareRequest::AssignSmxPads {
+                RuntimeRequest::Hardware(HardwareRequest::AssignSmxPads {
                     p1_serial,
                     p2_serial,
                 }) => {
                     crate::smx_config::set_smx_assignment(p1_serial, p2_serial);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(SimplyLoveHardwareRequest::SwapSmxPads) => {
+                RuntimeRequest::Hardware(HardwareRequest::SwapSmxPads) => {
                     let _ = crate::smx_config::swap_smx_assignment();
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::SetSmxUnderglowTheme(enabled),
+                RuntimeRequest::Hardware(
+                    HardwareRequest::SetSmxUnderglowTheme(enabled),
                 ) => {
                     crate::smx_config::set_smx_underglow_theme(enabled);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::SetSmxUnderglowGrb(grb),
+                RuntimeRequest::Hardware(
+                    HardwareRequest::SetSmxUnderglowGrb(grb),
                 ) => {
                     crate::smx_config::set_smx_underglow_grb(grb);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::ApplySmxPadPreset { pad, name },
+                RuntimeRequest::Hardware(
+                    HardwareRequest::ApplySmxPadPreset { pad, name },
                 ) => {
                     if crate::smx_config::apply_smx_pad_preset(pad, &name) {
                         self.state
@@ -6427,8 +6489,8 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::ApplySmxPadConfig { pad, name },
+                RuntimeRequest::Hardware(
+                    HardwareRequest::ApplySmxPadConfig { pad, name },
                 ) => {
                     if crate::smx_config::apply_smx_saved_pad_config(pad, &name) {
                         self.state
@@ -6443,8 +6505,8 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::CaptureSmxPadConfig {
+                RuntimeRequest::Hardware(
+                    HardwareRequest::CaptureSmxPadConfig {
                         pad,
                         name,
                         set_default,
@@ -6464,8 +6526,8 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::RenameSmxPadConfig {
+                RuntimeRequest::Hardware(
+                    HardwareRequest::RenameSmxPadConfig {
                         serial,
                         old_name,
                         new_name,
@@ -6478,66 +6540,66 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::SetSmxPadConfigDefault { serial, name },
+                RuntimeRequest::Hardware(
+                    HardwareRequest::SetSmxPadConfigDefault { serial, name },
                 ) => {
                     profile::set_default_pad_config(&serial, &name);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::DeleteSmxPadConfig { name },
+                RuntimeRequest::Hardware(
+                    HardwareRequest::DeleteSmxPadConfig { name },
                 ) => {
                     profile::delete_pad_config(&name);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::SetSmxPlayerLights(colors),
+                RuntimeRequest::Hardware(
+                    HardwareRequest::SetSmxPlayerLights(colors),
                 ) => {
                     deadsync_smx::set_player_lights(colors);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Hardware(
-                    SimplyLoveHardwareRequest::ReenableSmxAutoLights,
+                RuntimeRequest::Hardware(
+                    HardwareRequest::ReenableSmxAutoLights,
                 ) => {
                     deadsync_smx::reenable_auto_lights();
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Platform(request) => {
+                RuntimeRequest::Platform(request) => {
                     execute_platform_request(&self.dirs, request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::Reinitialize) => {
+                RuntimeRequest::Online(OnlineRequest::Reinitialize) => {
                     deadsync_online::runtime::init();
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::Lobby(request)) => {
+                RuntimeRequest::Online(OnlineRequest::Lobby(request)) => {
                     match request {
-                        SimplyLoveLobbyRequest::Search => {
+                        LobbyRequest::Search => {
                             deadsync_online::lobbies::runtime_search_lobbies_default();
                         }
-                        SimplyLoveLobbyRequest::Create { password } => {
+                        LobbyRequest::Create { password } => {
                             deadsync_online::lobbies::runtime_create_lobby_with_password_default(
                                 &password,
                             );
                         }
-                        SimplyLoveLobbyRequest::Join { code, password } => {
+                        LobbyRequest::Join { code, password } => {
                             deadsync_online::lobbies::runtime_join_lobby_with_password_default(
                                 &code, &password,
                             );
                         }
-                        SimplyLoveLobbyRequest::Leave => {
+                        LobbyRequest::Leave => {
                             deadsync_online::lobbies::runtime_leave_lobby_default();
                         }
-                        SimplyLoveLobbyRequest::SelectSong(song) => {
+                        LobbyRequest::SelectSong(song) => {
                             deadsync_online::lobbies::runtime_select_song_default(song);
                         }
-                        SimplyLoveLobbyRequest::UpdateMachineState { screen_name, ready } => {
+                        LobbyRequest::UpdateMachineState { screen_name, ready } => {
                             deadsync_online::lobbies::runtime_update_machine_state_default(
                                 screen_name,
                                 ready,
                             );
                         }
-                        SimplyLoveLobbyRequest::UpdateMachineStats {
+                        LobbyRequest::UpdateMachineStats {
                             screen_name,
                             p1_ready,
                             p2_ready,
@@ -6552,36 +6614,36 @@ impl App {
                                 p2_stats,
                             );
                         }
-                        SimplyLoveLobbyRequest::Disconnect => {
+                        LobbyRequest::Disconnect => {
                             deadsync_online::lobbies::runtime_disconnect();
                         }
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::StartQrLogin(
+                RuntimeRequest::Online(OnlineRequest::StartQrLogin(
                     request,
                 )) => {
                     self.qr_login.start(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::CancelQrLogin(
+                RuntimeRequest::Online(OnlineRequest::CancelQrLogin(
                     service,
                 )) => {
                     self.qr_login.cancel(service);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::StartScoreImport(
+                RuntimeRequest::Online(OnlineRequest::StartScoreImport(
                     request,
                 )) => {
                     self.score_import.start(request);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::CancelScoreImport) => {
+                RuntimeRequest::Online(OnlineRequest::CancelScoreImport) => {
                     self.score_import.cancel();
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::RefreshPlayerLeaderboard {
+                RuntimeRequest::Online(
+                    OnlineRequest::RefreshPlayerLeaderboard {
                         chart_hash,
                         side,
                         max_entries,
@@ -6594,7 +6656,7 @@ impl App {
                     );
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::LoadMachineReplays {
+                RuntimeRequest::Online(OnlineRequest::LoadMachineReplays {
                     chart_hash,
                     max_entries,
                 }) => {
@@ -6607,7 +6669,7 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::RefreshSrpgShop {
+                RuntimeRequest::Online(OnlineRequest::RefreshSrpgShop {
                     side,
                 }) => {
                     let profile = deadsync_profile::runtime_profile_for_side(side);
@@ -6618,8 +6680,8 @@ impl App {
                     );
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::DownloadSrpgShopUnlock { shop_id, name, url },
+                RuntimeRequest::Online(
+                    OnlineRequest::DownloadSrpgShopUnlock { shop_id, name, url },
                 ) => {
                     let folder = deadsync_config::runtime::get().srpg_shop_folder;
                     let pack_name = deadsync_online::srpg_shop::download_folder(shop_id, folder);
@@ -6627,26 +6689,26 @@ impl App {
                     deadsync_online::runtime::queue_event_unlock_download(&url, &name, pack_name);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::RetryUnlockDownloads) => {
+                RuntimeRequest::Online(OnlineRequest::RetryUnlockDownloads) => {
                     let _ = deadsync_online::runtime::retry_failed_unlock_downloads();
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::EnsureStepManiaOnlineCatalog,
+                RuntimeRequest::Online(
+                    OnlineRequest::EnsureStepManiaOnlineCatalog,
                 ) => {
                     deadsync_online::stepmaniaonline::runtime_ensure_catalog();
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::RefreshStepManiaOnlineCatalog,
+                RuntimeRequest::Online(
+                    OnlineRequest::RefreshStepManiaOnlineCatalog,
                 ) => {
                     deadsync_online::stepmaniaonline::runtime_refresh_catalog();
                     deadsync_online::smo_details::runtime_refresh_details();
                     deadsync_online::smo_describe::runtime_refresh();
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::LoadMoreStepManiaOnlinePacks,
+                RuntimeRequest::Online(
+                    OnlineRequest::LoadMoreStepManiaOnlinePacks,
                 ) => {
                     // On the beginner tab the next helping is more pack pages
                     // to read, not more catalogue rows to fetch -- and never a
@@ -6667,8 +6729,8 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::DownloadStepManiaOnlinePack { pack_id },
+                RuntimeRequest::Online(
+                    OnlineRequest::DownloadStepManiaOnlinePack { pack_id },
                 ) => {
                     if let Err(error) = deadsync_online::stepmaniaonline::runtime_queue_download(
                         pack_id,
@@ -6678,8 +6740,8 @@ impl App {
                     }
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::PurchaseSrpgShopItem {
+                RuntimeRequest::Online(
+                    OnlineRequest::PurchaseSrpgShopItem {
                         shop_id,
                         item_id,
                         type_id,
@@ -6688,13 +6750,13 @@ impl App {
                     deadsync_online::srpg_shop::runtime_purchase(shop_id, item_id, type_id);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::SetRequestlineOpen(
+                RuntimeRequest::Online(OnlineRequest::SetRequestlineOpen(
                     open,
                 )) => {
                     deadsync_online::requestline::set_requests_open(open);
                     Vec::new()
                 }
-                SimplyLoveRuntimeRequest::Online(SimplyLoveOnlineRequest::RemoveRequest(id)) => {
+                RuntimeRequest::Online(OnlineRequest::RemoveRequest(id)) => {
                     deadsync_online::requestline::remove_request(id);
                     Vec::new()
                 }
@@ -6713,7 +6775,7 @@ impl App {
         match target {
             CurrentScreen::ArrowCloudLogin => {
                 self.state.screens.arrowcloud_login_state.active_color_index =
-                    self.state.screens.menu_state.active_color_index;
+                    self.state.screens.menu_state.color_index();
                 self.state.screens.arrowcloud_login_state.target_profile =
                     Some(screens::arrowcloud_login::ProfileTarget {
                         id: profile_id,
@@ -6724,7 +6786,7 @@ impl App {
                 self.state
                     .screens
                     .groovestats_login_state
-                    .active_color_index = self.state.screens.menu_state.active_color_index;
+                    .active_color_index = self.state.screens.menu_state.color_index();
                 self.state.screens.groovestats_login_state.target_profile =
                     Some(screens::groovestats_login::ProfileTarget {
                         id: profile_id,
@@ -6745,9 +6807,16 @@ impl App {
             config::runtime::song_path_is_writable,
             |simfile_path| {
                 let updated_song = song_loading::reload_song_in_cache(simfile_path)?;
-                if let Some(po_state) = self.state.screens.player_options_state.as_mut() {
+                let screen_song = self
+                    .state
+                    .screens
+                    .player_options_state
+                    .as_mut()
+                    .map(crate::player_options::PlayerOptionsState::song_mut);
+                let pending_song = self.state.pending_stage.as_mut().map(|stage| &mut stage.song);
+                for song in [screen_song, pending_song].into_iter().flatten() {
                     let _ = deadsync_simfile::runtime_cache::replace_song_arc_if_same_simfile(
-                        &mut po_state.song,
+                        song,
                         &updated_song,
                     );
                 }
@@ -6891,35 +6960,40 @@ impl App {
         match input {
             OffsetPromptInput::Consumed => {}
             OffsetPromptInput::ChoiceChanged => {
-                self.ui_sfx
-                    .play(&mut self.audio, "assets/sounds/change.ogg");
+                self.ui_sfx.play_cue(&mut self.audio, UiCue::Change);
             }
             OffsetPromptInput::Decide(save_changes) => {
-                self.ui_sfx.play(&mut self.audio, "assets/sounds/start.ogg");
+                self.ui_sfx.play_cue(&mut self.audio, UiCue::Confirm);
                 self.finalize_gameplay_offset_prompt(save_changes, event_loop);
             }
         }
         true
     }
 
-    fn update_combo_carry_from_gameplay(&mut self, gs: &gameplay::State) {
+    fn update_combo_carry_from_gameplay(&mut self, gs: &GameplayState) {
         let num_players = gs.num_players().min(MAX_PLAYERS);
         let player_combos =
             std::array::from_fn(|idx| (idx < num_players).then(|| gs.players()[idx].combo));
         persist_gameplay_combo_carry(&mut self.state.session, gs.autoplay_used(), player_combos);
     }
 
-    fn start_course_run_from_selected(&mut self) -> bool {
-        let Some(selection) =
-            select_course::selected_course_plan(&self.state.screens.select_course_state)
-        else {
+    fn start_course_run_from_selected(&mut self, target: StageLaunchTarget) -> bool {
+        let start = match self.state.screens.stage_launch.take_ready(target) {
+            Some(StageSelection::Course(selection)) => selection.start(),
+            _ => {
+                let selection = &self.state.screens.select_course_state;
+                select_course::selected_course_choice(selection)
+                    .and_then(|choice| select_course::course_catalog(selection).start(choice))
+            }
+        };
+        let Some(start) = start else {
             warn!("Unable to start course run: selected course has no playable stages.");
             return false;
         };
-        let course_path = selection.path.clone();
-        let course_difficulty_name = selection.course_difficulty_name.clone();
+        let course_path = start.plan.path.clone();
+        let course_difficulty_name = start.plan.course_difficulty_name.clone();
         let Some(course_run) = build_course_run_from_selection(
-            selection,
+            start,
             profile::get_session_play_style().chart_type(),
         ) else {
             warn!("Unable to start course run: failed to resolve course stages.");
@@ -6929,46 +7003,54 @@ impl App {
         self.state.session.last_course_wheel_difficulty_name = Some(course_difficulty_name.clone());
         record_last_played_course(course_path.as_path(), course_difficulty_name.as_str());
         self.state.session.course_run = Some(course_run);
-        self.state.session.course_stage_eval_pages.clear();
-        self.state.session.course_eval_pages.clear();
-        self.state.session.course_eval_page_index = 0;
+        self.state.screens.course_evaluation.reset();
         true
     }
 
-    fn prepare_player_options_for_course_stage(
-        &mut self,
-        color_index: i32,
-        prewarm_noteskin_catalog: bool,
-    ) -> bool {
+    fn prepare_course_stage(&mut self, color_index: i32, show_player_options: bool) -> bool {
         let Some(course_run) = self.state.session.course_run.as_ref() else {
             return false;
         };
-        let Some(stage) = course_run.next_stage() else {
+        let Some(stage) = course_run.run.next_stage() else {
             return false;
         };
-        let init = if prewarm_noteskin_catalog {
-            player_options::init
+        let label = select_course::course_stepchart_label(
+            &course_run.run.course_difficulty_name,
+            course_run.run.course_meter,
+        );
+        if show_player_options {
+            self.state.screens.player_options_state =
+                Some(crate::player_options::PlayerOptionsState::new(
+                    PlayerOptionsEntry {
+                        song: Arc::clone(&stage.song),
+                        steps: stage.steps_index,
+                        preferred: stage.preferred_difficulty_index,
+                        color_index,
+                        return_screen: CurrentScreen::SelectCourse,
+                        fixed_stepchart_label: Some(label),
+                        noteskin_catalog: noteskin_catalog_view(&self.dirs),
+                        smx_gif_catalog: crate::smx_config::smx_gif_catalog_view(),
+                        heart_rate_devices: crate::heart_rate::devices_view(),
+                        view: crate::player_options::init_view(),
+                        scroll_speeds: None,
+                    },
+                    self.state.screens.player_options_layout.as_ref(),
+                ));
         } else {
-            player_options::init_for_gameplay
-        };
-        self.state.screens.player_options_state = Some(init(
-            stage.song.clone(),
-            stage.steps_index,
-            stage.preferred_difficulty_index,
-            color_index,
-            CurrentScreen::SelectCourse,
-            Some(player_options::FixedStepchart {
-                label: course_run.course_stepchart_label.clone(),
-            }),
-            noteskin_catalog_view(&self.dirs),
-            crate::smx_config::smx_gif_catalog_view(),
-            crate::heart_rate::devices_view(),
-            crate::player_options::init_view(),
-        ));
+            let mut start = StageStart::from_current_profiles(
+                stage.song.clone(),
+                stage.steps_index,
+                stage.preferred_difficulty_index,
+                color_index,
+                CurrentScreen::SelectCourse,
+            );
+            start.fixed_stepchart_label = Some(label);
+            self.state.pending_stage = Some(start);
+        }
         true
     }
 
-    fn prepare_restart_player_options(
+    fn prepare_restart_stage(
         &mut self,
         song: Arc<deadsync_chart::SongData>,
         chart_hashes: [&str; MAX_PLAYERS],
@@ -6991,33 +7073,26 @@ impl App {
             player_side,
         );
 
-        let mut po_state = player_options::init_for_gameplay(
+        let mut start = StageStart::from_profiles(
             song,
             chart_steps_index,
             chart_steps_index,
             active_color_index,
             return_screen,
-            None,
-            noteskin_catalog_view(&self.dirs),
-            crate::smx_config::smx_gif_catalog_view(),
-            crate::heart_rate::devices_view(),
-            crate::player_options::init_view(),
+            session,
+            &crate::player_options::active_profiles(),
         );
-        po_state.music_rate = music_rate;
-        po_state.speed_mod =
-            std::array::from_fn(|i| player_options::SpeedMod::from(scroll_speed[i]));
-        player_options::sync_speed_mod_type_rows(&mut po_state);
-        self.state.screens.player_options_state = Some(po_state);
+        start.options.music_rate = music_rate;
+        start.options.scroll_speeds = scroll_speed;
+        self.state.pending_stage = Some(start);
         true
     }
 
-    fn prepare_player_options_for_gameplay_restart(&mut self) -> bool {
-        let eval_payload =
-            restart_payload_from_eval(&self.state.screens.evaluation_state.score_info);
+    fn prepare_gameplay_restart(&mut self) -> bool {
         match gameplay_restart_prepare_source(
             self.state.screens.current_screen,
             self.state.screens.gameplay_state.is_some(),
-            eval_payload.is_some(),
+            self.state.screens.evaluation_stage.is_some(),
         ) {
             RestartPrepareSource::Gameplay => {
                 let Some(gs) = self.state.screens.gameplay_state.as_ref() else {
@@ -7031,7 +7106,7 @@ impl App {
                 let music_rate = gs.music_rate();
                 let scroll_speed = [gs.scroll_speed_for_player(0), gs.scroll_speed_for_player(1)];
                 let active_color_index = gs.active_color_index();
-                self.prepare_restart_player_options(
+                self.prepare_restart_stage(
                     song,
                     [chart_hashes[0].as_str(), chart_hashes[1].as_str()],
                     music_rate,
@@ -7041,16 +7116,14 @@ impl App {
                 )
             }
             RestartPrepareSource::Evaluation => {
-                let Some(payload) = eval_payload else {
+                let Some(payload) = self.state.screens.evaluation_stage.clone() else {
                     return false;
                 };
-                let active_color_index = self.state.screens.evaluation_state.active_color_index;
-                self.prepare_restart_player_options(
-                    payload.song,
-                    [
-                        payload.chart_hashes[0].as_str(),
-                        payload.chart_hashes[1].as_str(),
-                    ],
+                let active_color_index =
+                    ActiveTheme::evaluation_color_index(&self.state.screens.evaluation_state);
+                self.prepare_restart_stage(
+                    Arc::clone(&payload.song),
+                    payload.chart_hashes(),
                     payload.music_rate,
                     payload.scroll_speed,
                     active_color_index,
@@ -7061,24 +7134,20 @@ impl App {
         }
     }
 
-    fn prepare_player_options_for_practice_from_eval(&mut self) -> bool {
-        let eval_payload =
-            restart_payload_from_eval(&self.state.screens.evaluation_state.score_info);
+    fn prepare_practice_from_eval(&mut self) -> bool {
         match practice_restart_prepare_source(
             self.state.screens.current_screen,
-            eval_payload.is_some(),
+            self.state.screens.evaluation_stage.is_some(),
         ) {
             RestartPrepareSource::Evaluation => {
-                let Some(payload) = eval_payload else {
+                let Some(payload) = self.state.screens.evaluation_stage.clone() else {
                     return false;
                 };
-                let active_color_index = self.state.screens.evaluation_state.active_color_index;
-                self.prepare_restart_player_options(
-                    payload.song,
-                    [
-                        payload.chart_hashes[0].as_str(),
-                        payload.chart_hashes[1].as_str(),
-                    ],
+                let active_color_index =
+                    ActiveTheme::evaluation_color_index(&self.state.screens.evaluation_state);
+                self.prepare_restart_stage(
+                    Arc::clone(&payload.song),
+                    payload.chart_hashes(),
                     payload.music_rate,
                     payload.scroll_speed,
                     active_color_index,
@@ -7090,14 +7159,14 @@ impl App {
     }
 
     fn try_gameplay_restart(&mut self, event_loop: &ActiveEventLoop, label: &str) -> bool {
-        let restartable = self.prepare_player_options_for_gameplay_restart();
+        let restartable = self.prepare_gameplay_restart();
         match gameplay_restart_route(
             self.state.screens.current_screen,
             restartable,
             self.state.screens.gameplay_state.is_some(),
         ) {
             GameplayRestartRoute::MissingState => {
-                log::warn!("Ignored {label} restart: no restartable stage state.");
+                deadlib_log::warn!("Ignored {label} restart: no restartable stage state.");
                 return false;
             }
             GameplayRestartRoute::FastGameplayExit => {
@@ -7127,7 +7196,7 @@ impl App {
             }
             GameplayRestartRoute::Navigate(target) => {
                 if let Err(e) = self.handle_action(ThemeEffect::Navigate(target), event_loop) {
-                    log::error!("Failed to restart Gameplay with {label}: {e}");
+                    deadlib_log::error!("Failed to restart Gameplay with {label}: {e}");
                 } else {
                     self.state.session.gameplay_restart_count =
                         self.state.session.gameplay_restart_count.saturating_add(1);
@@ -7138,8 +7207,7 @@ impl App {
     }
 
     fn try_gameplay_reload(&mut self, event_loop: &ActiveEventLoop, label: &str) -> bool {
-        let eval_payload =
-            restart_payload_from_eval(&self.state.screens.evaluation_state.score_info);
+        let eval_payload = self.state.screens.evaluation_stage.as_ref();
         let simfile_path = match gameplay_reload_source(
             self.state.screens.current_screen,
             self.state.screens.gameplay_state.is_some(),
@@ -7157,14 +7225,14 @@ impl App {
             GameplayReloadSource::Unavailable => None,
         };
         let Some(simfile_path) = simfile_path else {
-            log::warn!("Ignored {label} reload: no restartable stage state.");
+            deadlib_log::warn!("Ignored {label} reload: no restartable stage state.");
             return false;
         };
 
         let updated_song = match song_loading::reload_song_in_cache(simfile_path.as_path()) {
             Ok(song) => song,
             Err(e) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "Ignored {label} reload for '{}': {e}",
                     simfile_path.display()
                 );
@@ -7180,9 +7248,9 @@ impl App {
             return false;
         }
 
-        if let Some(po_state) = self.state.screens.player_options_state.as_mut() {
+        if let Some(stage) = self.state.pending_stage.as_mut() {
             let _ = deadsync_simfile::runtime_cache::replace_song_arc_if_same_simfile(
-                &mut po_state.song,
+                &mut stage.song,
                 &updated_song,
             );
         }
@@ -7195,19 +7263,18 @@ impl App {
     /// `CurrentScreen::Practice` and does not touch
     /// `gameplay_restart_count` / `restart_pending` (those are gameplay-only).
     fn try_practice_from_eval(&mut self, event_loop: &ActiveEventLoop, label: &str) -> bool {
-        let eval_payload_available =
-            restart_payload_from_eval(&self.state.screens.evaluation_state.score_info).is_some();
+        let eval_payload_available = self.state.screens.evaluation_stage.is_some();
         if !practice_from_eval_allowed(self.state.screens.current_screen, eval_payload_available) {
             return false;
         }
-        if !self.prepare_player_options_for_practice_from_eval() {
-            log::warn!("Ignored {label} practice: no replayable evaluation payload.");
+        if !self.prepare_practice_from_eval() {
+            deadlib_log::warn!("Ignored {label} practice: no replayable evaluation payload.");
             return false;
         }
         if let Err(e) =
             self.handle_action(ThemeEffect::Navigate(CurrentScreen::Practice), event_loop)
         {
-            log::error!("Failed to enter Practice with {label}: {e}");
+            deadlib_log::error!("Failed to enter Practice with {label}: {e}");
             return false;
         }
         true
@@ -7247,14 +7314,14 @@ impl App {
             )
         })
         else {
-            log::warn!("Ignored {label} reload: no practice stage state.");
+            deadlib_log::warn!("Ignored {label} reload: no practice stage state.");
             return false;
         };
 
         let updated_song = match song_loading::reload_song_in_cache(simfile_path.as_path()) {
             Ok(song) => song,
             Err(e) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "Ignored {label} reload for '{}': {e}",
                     simfile_path.display()
                 );
@@ -7275,7 +7342,7 @@ impl App {
             [old_difficulties[0].as_str(), old_difficulties[1].as_str()],
         );
 
-        if !self.prepare_restart_player_options(
+        if !self.prepare_restart_stage(
             updated_song,
             [new_hashes[0].as_str(), new_hashes[1].as_str()],
             music_rate,
@@ -7283,13 +7350,13 @@ impl App {
             active_color_index,
             CurrentScreen::Practice,
         ) {
-            log::warn!("Ignored {label} reload: could not rebuild practice options.");
+            deadlib_log::warn!("Ignored {label} reload: could not rebuild practice options.");
             return false;
         }
         if let Err(e) =
             self.handle_action(ThemeEffect::Navigate(CurrentScreen::Practice), event_loop)
         {
-            log::error!("Failed to reload Practice with {label}: {e}");
+            deadlib_log::error!("Failed to reload Practice with {label}: {e}");
             return false;
         }
         true
@@ -7342,6 +7409,7 @@ impl App {
         failed: bool,
     ) -> Option<(CourseRunState, stage_stats::StageSummary)> {
         let course = self.state.session.take_final_course(failed)?;
+        self.state.screens.course_evaluation.clear_pages();
         let summary = build_course_summary_stage(&course)?;
         let routine_shared =
             routine_shared_course_player(&course, &summary, profile::get_session_play_style());
@@ -7349,7 +7417,7 @@ impl App {
         for side in [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2] {
             if let Some(player) = records[profile_data::player_side_index(side)] {
                 scores::save_local_summary_score_for_side(
-                    &course.score_hash,
+                    &course.run.score_hash,
                     side,
                     summary.music_rate,
                     player,
@@ -7371,34 +7439,36 @@ impl App {
                 .clear_gameplay_backgrounds(&mut self.asset_manager, backend);
         }
 
-        let sfx_paths = evaluation::SfxPaths::choose();
-        self.ui_sfx
-            .prepare_screen(&mut self.audio, sfx_paths.iter());
-        self.state.screens.evaluation_state.sfx_paths = sfx_paths.clone();
-        let color_idx = self.state.screens.evaluation_state.active_color_index;
         // The cue follows the completed stage, even when its screen is replaced
         // by the course summary below. Result bookkeeping has already finished.
-        let entry_sfx = evaluation::entry_sfx(failed, config.visual_style, config.srpg_variant)
-            .and_then(|path| {
-                self.audio.prepare_sfx(&deadsync_assets::resolve_asset_path(
+        use deadsync_theme::stage::EvaluationFallbackSounds;
+        let audio = self.state.screens.stage_presentation.evaluation_audio();
+        if audio.fallback_sounds != EvaluationFallbackSounds::None {
+            let (deferred_sfx, entry_sfx) = ActiveTheme::prepare_evaluation_audio(
+                &mut self.state.screens.evaluation_state,
+                failed,
+                SimplyLoveVisualPolicyView::from_config(config),
+                config.custom_sounds_enabled,
+            );
+            self.ui_sfx.prepare_screen(&mut self.audio, deferred_sfx);
+            if audio.fallback_sounds == EvaluationFallbackSounds::All
+                && let Some(path) = entry_sfx
+                && let Some(sound) = self.audio.prepare_sfx(&deadsync_assets::resolve_asset_path(
                     path.to_string_lossy().as_ref(),
                 ))
-            });
-        if let Some(sound) = entry_sfx {
-            self.audio.play_screen_sfx(&sound);
+            {
+                self.audio.play_screen_sfx(&sound);
+            }
         }
 
+        let gameplay_elapsed =
+            stage_stats::total_stage_duration_seconds(&self.state.session.played_stages);
         if let Some((course_run, course_stage)) = completed_course {
-            let per_song_pages = std::mem::take(&mut self.state.session.course_stage_eval_pages);
+            let mut per_song_pages = std::mem::take(&mut self.state.screens.course_evaluation.stages);
             let course_graph_stages = build_course_graph_stages(
                 &course_run,
                 profile::get_session_play_style().chart_type(),
             );
-            let gameplay_elapsed =
-                stage_stats::total_stage_duration_seconds(&self.state.session.played_stages);
-            let (session_elapsed, _) =
-                evaluation::elapsed_times(&self.state.screens.evaluation_state);
-            let screen_elapsed = self.state.screens.evaluation_state.screen_elapsed;
             let routine_shared = routine_shared_course_player(
                 &course_run,
                 &course_stage,
@@ -7408,35 +7478,33 @@ impl App {
                 &course_stage,
                 routine_shared.as_ref(),
                 &course_graph_stages,
-                color_idx,
-                session_elapsed,
-                gameplay_elapsed,
+                ActiveTheme::evaluation_color_index(&self.state.screens.evaluation_state),
                 config,
+                self.state.screens.stage_presentation.evaluation_overview().is_some(),
             );
-            apply_course_noteskins(&mut course_page, &per_song_pages);
-            course_page.screen_elapsed = screen_elapsed;
-            course_page.sfx_paths = sfx_paths.clone();
-            self.state.screens.evaluation_state = course_page.clone();
+            ActiveTheme::prepare_course_evaluation(
+                &self.state.screens.evaluation_state,
+                &mut course_page.view,
+                per_song_pages.iter_mut().map(|page| &mut page.view),
+                gameplay_elapsed,
+            );
+            self.state.screens.evaluation_state = course_page.view.clone();
+            self.state.screens.evaluation_overview = course_page.overview.clone();
+            self.state.screens.evaluation_stage = course_page.stage.clone();
+            self.state.screens.evaluation_capture = course_page.capture;
+            self.prepare_current_evaluation_banner();
 
             let mut pages = Vec::with_capacity(per_song_pages.len().saturating_add(1));
             pages.push(course_page);
-            for mut page in per_song_pages {
-                page.sfx_paths = sfx_paths.clone();
-                page.return_to_course = true;
-                page.auto_advance_seconds = None;
-                page.screen_elapsed = screen_elapsed;
-                evaluation::sync_elapsed(&mut page, session_elapsed, gameplay_elapsed);
-                pages.push(page);
-            }
-            self.state.session.replace_course_eval_pages(pages);
+            pages.extend(per_song_pages);
+            self.state.screens.course_evaluation.replace_pages(pages);
         } else {
-            self.state.session.clear_course_eval_pages();
+            self.state.screens.course_evaluation.clear_pages();
         }
 
-        let (session_elapsed, _) = evaluation::elapsed_times(&self.state.screens.evaluation_state);
-        let gameplay_elapsed =
-            stage_stats::total_stage_duration_seconds(&self.state.session.played_stages);
-        evaluation::sync_elapsed(
+        let (session_elapsed, _) =
+            ActiveTheme::evaluation_elapsed_times(&self.state.screens.evaluation_state);
+        ActiveTheme::sync_evaluation_elapsed(
             &mut self.state.screens.evaluation_state,
             session_elapsed,
             gameplay_elapsed,
@@ -7501,20 +7569,31 @@ impl App {
     }
 
     fn step_course_eval_page(&mut self, delta: i32) {
-        let Some(mut page) = self.state.session.step_course_eval_page(delta) else {
+        let Some(CourseEvaluationPage { view: mut page, overview, stage, capture }) =
+            self.state.screens.course_evaluation.step(delta)
+        else {
             return;
         };
-        page.screen_elapsed = self.state.screens.evaluation_state.screen_elapsed;
-        let (session_elapsed, gameplay_elapsed) =
-            evaluation::elapsed_times(&self.state.screens.evaluation_state);
-        evaluation::sync_elapsed(&mut page, session_elapsed, gameplay_elapsed);
-        page.return_to_course = true;
-        page.auto_advance_seconds = None;
+        ActiveTheme::resume_evaluation_page(&self.state.screens.evaluation_state, &mut page);
         self.state.screens.evaluation_state = page;
+        self.state.screens.evaluation_overview = overview;
+        self.state.screens.evaluation_stage = stage;
+        self.state.screens.evaluation_capture = capture;
+        self.prepare_current_evaluation_banner();
         self.mark_evaluation_runtime_dirty();
         self.sync_evaluation_runtime_view(self.evaluation_policy, Instant::now());
-        self.ui_sfx
-            .play(&mut self.audio, "assets/sounds/change.ogg");
+        self.ui_sfx.play_cue(&mut self.audio, UiCue::Change);
+    }
+
+    fn prepare_current_evaluation_banner(&mut self) {
+        if let Some(backend) = self.backend.as_mut()
+            && let Some(path) = self.state.screens.evaluation_stage.as_ref()
+                .and_then(|stage| stage.song.banner_path.as_deref())
+        {
+            media_cache::ensure_banner_texture(
+                &mut self.asset_manager, backend, path, banner_cache_options,
+            );
+        }
     }
 
     fn apply_select_music_join(&mut self, join_side: profile_data::PlayerSide) {
@@ -7525,25 +7604,16 @@ impl App {
         let p2_pref =
             profile::preferred_difficulty_for_side(profile_data::PlayerSide::P2, play_style);
 
-        let side = session.player_side;
+        let active_profiles = profile_data::runtime_active_profiles();
+        let session_view = music_session_view(
+            session,
+            active_profiles
+                .each_ref()
+                .map(profile_data::active_profile_is_guest),
+        );
         let sm = &mut self.state.screens.select_music_state;
-        let plan = select_music_join_plan(SelectMusicJoinContext {
-            active_side: side,
-            join_side,
-            selected_steps: sm.selected_steps_index,
-            preferred_difficulty: sm.preferred_difficulty_index,
-            p1_profile_preferred: p1_pref,
-            p2_profile_preferred: p2_pref,
-        });
-        sm.selected_steps_index = plan.selected_steps;
-        sm.preferred_difficulty_index = plan.preferred_difficulty;
-        sm.p2_selected_steps_index = plan.p2_selected_steps;
-        sm.p2_preferred_difficulty_index = plan.p2_preferred_difficulty;
-        select_music::select_preferred_steps(sm);
-
+        select_music::apply_player_join(sm, session_view, join_side, [p1_pref, p2_pref]);
         self.state.session.preferred_difficulty_index = sm.preferred_difficulty_index;
-        select_music::trigger_immediate_refresh(sm);
-        select_music::prime_displayed_chart_data(sm);
     }
 
     fn try_handle_late_join(&mut self, ev: &InputEvent) -> bool {
@@ -7560,27 +7630,18 @@ impl App {
             | CurrentScreen::SelectPlayMode => true,
             _ => false,
         };
-        if !screen_allows_join
-            || !ev.pressed
-            || !matches!(ev.action, VirtualAction::p1_start | VirtualAction::p2_start)
-        {
+        if !screen_allows_join || !ev.pressed {
             return false;
         }
+        let join_side = match ev.action {
+            VirtualAction::p1_start => profile_data::PlayerSide::P1,
+            VirtualAction::p2_start => profile_data::PlayerSide::P2,
+            _ => return false,
+        };
         let session = profile::get_session_snapshot();
-        let joined = [
-            session.side_joined(profile_data::PlayerSide::P1),
-            session.side_joined(profile_data::PlayerSide::P2),
-        ];
-        let Some(join_side) = late_join_side(
-            ev.pressed,
-            ev.action,
-            LateJoinContext {
-                screen,
-                screen_allows_join,
-                play_style: session.play_style,
-                joined,
-            },
-        ) else {
+        let Some(joined_style) =
+            profile_data::late_join_play_style(session.play_style, session.joined_mask, join_side)
+        else {
             return false;
         };
 
@@ -7596,17 +7657,15 @@ impl App {
         debug_assert!(self.theme_effect_scratch.is_empty());
 
         profile::set_session_joined(true, true);
-        let joined_style = if session.play_style.is_pump() {
-            profile_data::PlayStyle::PumpVersus
-        } else {
-            profile_data::PlayStyle::Versus
-        };
         profile::set_session_play_style(joined_style);
         let show_select_profile = config::runtime::get().machine_show_select_profile;
         let join_profile = if show_select_profile {
             profile_data::ActiveProfile::Guest
         } else {
-            profile::get_default_profile_for_side(join_side)
+            profile_data::app_runtime::default_profile_for_side(
+                &crate::local_profiles::configured_default_profiles(),
+                join_side,
+            )
         };
         let joined_profile = profile::set_active_profile_for_side(join_side, join_profile);
         self.state.session.combo_carry[profile_data::player_side_index(join_side)] =
@@ -7631,7 +7690,7 @@ impl App {
             );
         } else if screen == CurrentScreen::SelectColor {
             select_color::sync_runtime_view(
-                &mut self.state.screens.select_color_state,
+                self.state.screens.select_color_mut(),
                 crate::select_flow::runtime_view(),
             );
         } else if screen == CurrentScreen::SelectPlayMode {
@@ -7655,8 +7714,8 @@ impl App {
         }
 
         self.theme_effect_scratch
-            .push(ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Audio(
-                AudioRequest::PlaySfx("assets/sounds/start.ogg"),
+            .push(ThemeEffect::Runtime(RuntimeRequest::Audio(
+                AudioRequest::PlayUiCue(UiCue::Confirm),
             )));
         true
     }
@@ -7674,37 +7733,44 @@ impl App {
             .interaction
             .show_message(SERVICE_SWITCH_PRESSED.to_string(), Instant::now());
         self.state.session = reset_operator_profile_session();
+        self.state.screens.course_evaluation = Default::default();
         self.state.gameplay_offset_save_prompt = None;
         self.handle_navigation_action_after_prompt(CurrentScreen::Options);
         true
     }
 
     fn refresh_gameplay_background_path(
-        state: &mut gameplay::State,
+        state: &mut GameplayState,
         show_video_backgrounds: bool,
     ) -> Option<PathBuf> {
         let path = state
-            .song()
-            .gameplay_background_path_for_changes(
-                &state.background_changes,
-                state.next_background_change_ix,
-                show_video_backgrounds,
-            )
+            .song_backgrounds()
+            .active_path(state.song(), show_video_backgrounds)
             .cloned();
-        state.current_background_key = path.as_deref().map(deadlib_assets::media_path_key);
-        state.current_background_path.clone_from(&path);
-        state.background_allow_video = show_video_backgrounds;
-        state.background_path_dirty = false;
+        let background = state.presentation.background_mut();
+        background.current_background_key = path.as_deref().map(deadlib_assets::media_path_key);
+        background.current_background_path.clone_from(&path);
+        background.background_allow_video = show_video_backgrounds;
+        background.background_path_dirty = false;
         path
     }
 
-    fn active_gameplay_background_change(
-        state: &gameplay::State,
-    ) -> Option<&deadsync_chart::SongBackgroundChange> {
-        state
-            .next_background_change_ix
-            .checked_sub(1)
-            .and_then(|ix| state.background_changes.get(ix))
+    fn sync_live_gameplay_textures(&mut self) {
+        let state = match self.state.screens.current_screen {
+            CurrentScreen::Gameplay => self.state.screens.gameplay_state.as_ref(),
+            CurrentScreen::Practice => self.state.screens.practice_state.as_ref()
+                .map(|state| &state.gameplay),
+            _ => {
+                self.gameplay_live_textures.reset();
+                return;
+            }
+        };
+        let Some(state) = state.filter(|state| state.song_lua.is_some()) else { return; };
+        let Some(backend) = self.backend.as_mut() else { return; };
+        let visuals = state.song_lua_visuals();
+        self.gameplay_live_textures.sync(&mut self.asset_manager, backend,
+            visuals.overlays.iter().chain(visuals.background_visual_layers.iter()
+                .chain(&visuals.foreground_visual_layers).flat_map(|layer| &layer.overlays)));
     }
 
     fn sync_gameplay_background(&mut self, show_video_backgrounds: bool) {
@@ -7730,63 +7796,53 @@ impl App {
             let Some(gs) = gs else {
                 return;
             };
-            let foreground_videos_changed = gs.song_media.refresh_foreground(&gs.gameplay);
-            let had_pending_background_change = gs.background_path_dirty;
-            let video_mode_changed = gs.background_allow_video != show_video_backgrounds;
-            let mut background_changed = false;
-            while let Some(change) = gs.background_changes.get(gs.next_background_change_ix) {
-                if gs.current_beat() < change.start_beat {
-                    break;
-                }
-                gs.next_background_change_ix += 1;
-                background_changed = true;
-            }
+            let foreground_videos_changed = gs.stage.refresh_song_foreground();
+            let background_changed = gs.stage.gameplay.advance_song_background();
+            let background = gs.presentation.background_mut();
+            let had_pending_background_change = background.background_path_dirty;
+            let video_mode_changed = background.background_allow_video != show_video_backgrounds;
             if background_changed {
-                gs.background_path_dirty = true;
+                background.background_path_dirty = true;
             }
             let should_track_transition = background_changed || had_pending_background_change;
-            let old_path_key = should_track_transition.then(|| gs.current_background_key.clone());
+            let old_path_key = should_track_transition.then(|| background.current_background_key.clone());
             let old_texture_key =
-                should_track_transition.then(|| gs.background_texture_key.clone());
-            if gs.background_path_dirty || video_mode_changed {
+                should_track_transition.then(|| background.background_texture_key.clone());
+            if background.background_path_dirty || video_mode_changed {
                 Self::refresh_gameplay_background_path(gs, show_video_backgrounds);
             }
             if should_track_transition
                 && old_path_key
                     .as_ref()
-                    .is_some_and(|key| key != &gs.current_background_key)
+                    .is_some_and(|key| key != &gs.presentation.background().current_background_key)
             {
-                let transition = Self::active_gameplay_background_change(gs)
+                let transition = gs
+                    .song_backgrounds()
+                    .active_change()
                     .map(|change| change.transition.clone())
                     .unwrap_or_default();
                 let old_texture_key = old_texture_key.expect("tracked background transition key");
                 let start_time =
                     deadsync_core::song_time::song_time_ns_to_seconds(gs.current_music_time_ns());
-                gameplay::begin_background_transition(gs, old_texture_key, &transition, start_time);
+                gs.presentation.begin_background_transition(old_texture_key, &transition, start_time);
             }
             let background_sync_due = had_pending_background_change
                 || background_changed
                 || video_mode_changed
                 || background_worker_pending;
             if background_sync_due && !background_backend_ready {
-                gs.background_path_dirty = true;
+                gs.presentation.background_mut().background_path_dirty = true;
             }
             (
                 (background_sync_due && background_backend_ready).then(|| {
-                    let active_change = Self::active_gameplay_background_change(gs);
-                    let bg_start_change = active_change.filter(|change| {
-                        matches!(
-                            &change.target,
-                            deadsync_chart::SongBackgroundChangeTarget::File(path)
-                                if gs.current_background_path.as_ref() == Some(path)
-                        )
-                    });
+                    let backgrounds = gs.song_backgrounds();
                     BgVideoTiming {
                         current_sec: deadsync_core::song_time::song_time_ns_to_seconds(
                             gs.current_music_time_ns(),
                         ),
-                        start_sec: bg_start_change.and_then(|_| gs.active_background_start_sec()),
-                        rate: active_change.map_or(1.0, |change| change.rate),
+                        start_sec: backgrounds
+                            .video_start_second(gs.presentation.background().current_background_path.as_deref()),
+                        rate: backgrounds.active_change().map_or(1.0, |change| change.rate),
                     }
                 }),
                 foreground_videos_changed,
@@ -7811,8 +7867,8 @@ impl App {
             (Some(timing), Some(gs), Some(backend)) => self.dynamic_media.sync_gameplay_background(
                 &mut self.asset_manager,
                 backend,
-                gs.current_background_path.as_deref(),
-                gs.current_background_key.as_deref(),
+                gs.presentation.background().current_background_path.as_deref(),
+                gs.presentation.background().current_background_key.as_deref(),
                 show_video_backgrounds,
                 timing,
             ),
@@ -7823,12 +7879,12 @@ impl App {
             match self.state.screens.current_screen {
                 CurrentScreen::Gameplay => {
                     if let Some(gs) = self.state.screens.gameplay_state.as_mut() {
-                        gs.background_texture_key = key;
+                        gs.presentation.background_mut().background_texture_key = key;
                     }
                 }
                 CurrentScreen::Practice => {
                     if let Some(ps) = self.state.screens.practice_state.as_mut() {
-                        ps.gameplay.background_texture_key = key;
+                        ps.gameplay.presentation.background_mut().background_texture_key = key;
                     }
                 }
                 _ => {}
@@ -7854,7 +7910,7 @@ impl App {
             self.dynamic_media.sync_active_song_lua_videos(
                 &mut self.asset_manager,
                 backend,
-                gs.song_media.video_paths(),
+                gs.stage.song_media.video_paths(),
             );
         }
     }
@@ -7868,28 +7924,34 @@ impl App {
         if matches!(
             self.state.screens.current_screen,
             CurrentScreen::Gameplay | CurrentScreen::Practice
-        ) {
+        ) || (self.state.screens.current_screen == CurrentScreen::Init
+            && self.state.screens.attract.is_some())
+        {
             return;
         }
-
-        let path = path.map(deadsync_assets::resolve_asset_path);
 
         let Some(backend) = self.backend.as_mut() else {
             screens::components::shared::visual_style_bg::set_srpg_background_key(None);
             return;
         };
-
-        let key = self.dynamic_media.set_background(
+        let menu_movie = (self.state.screens.current_screen == CurrentScreen::Menu)
+            .then(|| self.state.screens.menu_state.background_movie())
+            .flatten();
+        let movie = if enabled {
+            menu_movie.or_else(|| path.map(|path| MenuBackgroundMovie { path, rate: 1.0 }))
+        } else {
+            None
+        };
+        self.dynamic_media.sync_ui_background(
             &mut self.asset_manager,
             backend,
-            path,
+            movie,
             ui_time_sec,
-            enabled,
         );
-        let srpg_key = if key == "__black" {
-            None
+        let srpg_key = if menu_movie.is_none() {
+            self.dynamic_media.ui_background_key().cloned()
         } else {
-            Some(key.into_owned())
+            None
         };
         screens::components::shared::visual_style_bg::set_srpg_background_key(srpg_key);
     }
@@ -7991,62 +8053,42 @@ impl App {
         Option<deadsync_song_lua::playback::GameplayActorSegments>,
     ) {
         const CLEAR: [f32; 4] = [0.03, 0.03, 0.03, 1.0];
-        let mut screen_alpha_multiplier = 1.0;
-        let mut menu_entry_elapsed = None;
-        let mut menu_exit_elapsed = None;
-        let menu_canceling = self.state.screens.current_screen == CurrentScreen::Menu
-            && matches!(
+        let screen_alpha_multiplier = if self.state.screens.current_screen == CurrentScreen::Menu {
+            1.0
+        } else {
+            (self.state.screens.transitions.screen_alpha)(
+                self.state.screens.current_screen,
                 &self.state.shell.transition,
-                TransitionState::FadingOut { target, .. } if *target == CurrentScreen::Init
-            );
-
-        let is_actor_fade_screen = is_actor_fade_screen(self.state.screens.current_screen);
-
-        if is_actor_fade_screen {
-            match self.state.shell.transition {
-                TransitionState::ActorsFadeIn { elapsed } => {
-                    if self.state.screens.current_screen == CurrentScreen::Menu {
-                        menu_entry_elapsed = Some(elapsed);
-                    } else {
-                        screen_alpha_multiplier =
-                            (elapsed / MENU_ACTORS_FADE_DURATION).clamp(0.0, 1.0);
-                    }
-                }
-                TransitionState::FadingIn { elapsed, .. }
-                    if self.state.screens.current_screen == CurrentScreen::Menu =>
-                {
-                    menu_entry_elapsed = Some(elapsed);
-                }
-                TransitionState::ActorsFadeOut {
-                    elapsed, duration, ..
-                } => {
-                    if self.state.screens.current_screen == CurrentScreen::Menu {
-                        menu_exit_elapsed = Some(elapsed);
-                    } else {
-                        screen_alpha_multiplier = 1.0 - (elapsed / duration).clamp(0.0, 1.0);
-                    }
-                }
-                TransitionState::FadingOut { elapsed, .. }
-                    if self.state.screens.current_screen == CurrentScreen::Menu
-                        && !menu_canceling =>
-                {
-                    menu_exit_elapsed = Some(elapsed);
-                }
-                _ => {}
-            }
-        }
+            )
+        };
 
         let mut actors = std::mem::take(&mut self.actor_scratch);
         actors.clear();
         let mut gameplay_segments = None;
         let visual_policy = policy.visual;
 
+        if let Some((visit, presenter)) = self
+            .pending_gameplay_init
+            .as_ref()
+            .and_then(|pending| pending.stage_card.as_ref())
+            .zip(self.state.screens.stage_card.as_ref())
+        {
+            presenter.push_actors(&mut actors, visit.view(Instant::now()));
+            return (actors, CLEAR, None);
+        }
+
         if let Some(loading) = self.song_lua_loading() {
-            screens::components::shared::song_lua_loading::push(
+            let session = &self.state.session;
+            self.state.screens.stage_presentation.push_loading(
                 &mut actors,
-                loading.title.clone(),
-                loading.progress.fraction(),
-                loading.color_index,
+                deadsync_theme::stage::StageLoadingView {
+                    title: &loading.title,
+                    stage_number: session.active_stage_number(),
+                    course: session.course_run.is_some(),
+                    color_index: loading.color_index,
+                    elapsed: loading.presentation_elapsed(),
+                    progress: loading.progress.fraction(),
+                },
             );
             return (actors, CLEAR, None);
         }
@@ -8055,69 +8097,62 @@ impl App {
             CurrentScreen::Menu => {
                 self.sync_main_menu_runtime_view();
                 let update_tag = deadsync_updater::state::available_tag();
-                menu::push_actors(
+                self.state.screens.menu_state.push_actors(
                     &mut actors,
-                    &self.state.screens.menu_state,
-                    update_tag.as_deref(),
-                    screen_alpha_multiplier,
-                    menu_entry_elapsed,
-                    menu_exit_elapsed,
-                    visual_policy,
+                    MainMenuFrame {
+                        update_banner_tag: update_tag.as_deref(),
+                        background_key: self.dynamic_media.ui_background_key(),
+                        alpha_multiplier: screen_alpha_multiplier,
+                        transition: &self.state.shell.transition,
+                        visual_policy,
+                    },
                 );
             }
             CurrentScreen::Gameplay => {
-                if let Some(gs) = &mut self.state.screens.gameplay_state {
-                    screens::components::gameplay::gameplay_stats::refresh_density_graph_meshes(gs);
-                    let smx_overlay_alpha = match self.state.shell.transition {
-                        TransitionState::FadingIn { .. } if gs.hide_song_intro => 1.0,
-                        TransitionState::FadingIn { elapsed, duration } => {
-                            if duration <= gameplay::TRANSITION_IN_RESTART_DURATION + 0.01 {
-                                // Restart: the in-transition black fades over the whole short
-                                // duration; mirror it so the overlays fade in with the black.
-                                (elapsed / duration).clamp(0.0, 1.0)
-                            } else {
-                                // Normal entry: black holds solid until the last
-                                // TRANSITION_IN_BLACK_FADE_DURATION seconds, then lifts.
-                                let fade_start =
-                                    duration - gameplay::TRANSITION_IN_BLACK_FADE_DURATION;
-                                ((elapsed - fade_start)
-                                    / gameplay::TRANSITION_IN_BLACK_FADE_DURATION)
-                                    .clamp(0.0, 1.0)
-                            }
-                        }
-                        TransitionState::FadingOut { elapsed, .. } => {
-                            // Mirror the out-transition black quad: hold full opacity
-                            // during TRANSITION_OUT_DELAY then fade down as the black fades up.
-                            1.0 - ((elapsed - gameplay::TRANSITION_OUT_DELAY)
-                                / gameplay::TRANSITION_OUT_FADE_DURATION)
-                                .clamp(0.0, 1.0)
-                        }
-                        _ => 1.0,
+                let stage_covered = self.state.screens.gameplay_outro.as_ref().is_some_and(|outro| {
+                    matches!(self.state.shell.transition,
+                        TransitionState::FadingOut { elapsed, .. } if outro.covers_stage(elapsed))
+                });
+                if !stage_covered && let Some(gs) = &mut self.state.screens.gameplay_state {
+                    gs.presentation.refresh_frame(&mut gs.stage, &self.frame_config);
+                    let smx_overlay_alpha = (self.gameplay_presentation.smx_overlay_alpha)(
+                        gs.presentation.hide_song_intro(),
+                        &self.state.shell.transition,
+                    );
+                    let hud_motion = if gs.presentation.has_hud() {
+                        self.state.screens.stage_presentation.gameplay_motion(
+                            screen_nav::stage_motion_view(
+                                gs,
+                                &self.state.shell.transition,
+                                self.state.session.gameplay_restart_count > 0,
+                            ),
+                        )
+                    } else {
+                        Default::default()
                     };
                     gameplay_segments = Some(crate::gameplay_runtime::push_actors(
                         &mut actors,
                         gs,
                         &self.asset_manager,
-                        gameplay::ActorViewOverride {
+                        GameplayRenderView {
+                            hud_motion,
                             smx_overlay_alpha,
                             ..Default::default()
                         },
                         arrow_effect_time_s,
-                        visual_policy,
+                        (),
                     ));
                 }
             }
             CurrentScreen::Practice => {
                 if let Some(ps) = &mut self.state.screens.practice_state {
-                    screens::components::gameplay::gameplay_stats::refresh_density_graph_meshes(
-                        &mut ps.gameplay,
-                    );
+                    ps.gameplay.presentation.refresh_frame(&mut ps.gameplay.stage, &self.frame_config);
                     gameplay_segments = Some(crate::gameplay_runtime::push_practice_actors(
                         &mut actors,
                         ps,
                         &self.asset_manager,
                         arrow_effect_time_s,
-                        visual_policy,
+                        (),
                     ));
                 }
             }
@@ -8130,13 +8165,47 @@ impl App {
                     change.ffmpeg,
                     change.workshop,
                 );
-                options::push_actors(
-                    &mut actors,
-                    &self.state.screens.options_state,
-                    &self.asset_manager,
-                    screen_alpha_multiplier,
-                    visual_policy,
-                );
+                let options_state = &self.state.screens.options_state;
+                if let Some(presentation) = &mut self.state.screens.system_options_presentation {
+                    use deadsync_theme::views::SystemOptionsPhase;
+
+                    let (phase, overlay_alpha) = match self.state.shell.transition {
+                        TransitionState::Idle => (SystemOptionsPhase::Steady, 1.0),
+                        TransitionState::ActorsFadeIn { elapsed, duration }
+                        | TransitionState::FadingIn { elapsed, duration } => (
+                            SystemOptionsPhase::Entering(elapsed),
+                            (elapsed / duration).clamp(0.0, 1.0),
+                        ),
+                        TransitionState::ActorsFadeOut { elapsed, duration, .. }
+                        | TransitionState::FadingOut { elapsed, duration, .. } => (
+                            SystemOptionsPhase::Leaving(elapsed),
+                            1.0 - (elapsed / duration).clamp(0.0, 1.0),
+                        ),
+                    };
+                    presentation.with_renderer(
+                        phase,
+                        arrow_effect_time_s,
+                        &self.asset_manager,
+                        &mut |renderer| {
+                            options::push_actors_with_layout(
+                                &mut actors,
+                                options_state,
+                                &self.asset_manager,
+                                overlay_alpha,
+                                visual_policy,
+                                Some(renderer),
+                            );
+                        },
+                    );
+                } else {
+                    options::push_actors(
+                        &mut actors,
+                        options_state,
+                        &self.asset_manager,
+                        screen_alpha_multiplier,
+                        visual_policy,
+                    );
+                }
             }
             CurrentScreen::ContentBrowser => content_browser::push_actors(
                 &mut actors,
@@ -8196,25 +8265,35 @@ impl App {
                 visual_policy,
             ),
             CurrentScreen::PlayerOptions => {
-                if let Some(pos) = &self.state.screens.player_options_state {
-                    player_options::push_actors(
+                if let Some(pos) = &mut self.state.screens.player_options_state {
+                    pos.push_actors(
                         &mut actors,
-                        pos,
                         &self.asset_manager,
+                        visual_policy,
+                        arrow_effect_time_s,
+                        &self.state.shell.transition,
+                    );
+                }
+            }
+            CurrentScreen::SelectProfile => {
+                let state = &self.state.screens.select_profile_state;
+                if let Some(selection) = &self.state.screens.selection_presentation {
+                    ActiveTheme::with_profile_picker_view(state, screen_alpha_multiplier, |view| {
+                        selection.profile_picker()(&mut actors, view, false);
+                    });
+                } else {
+                    ActiveTheme::push_profile_picker_actors(
+                        &mut actors,
+                        state,
+                        &self.asset_manager,
+                        screen_alpha_multiplier,
                         visual_policy,
                     );
                 }
             }
-            CurrentScreen::SelectProfile => select_profile::push_actors(
-                &mut actors,
-                &self.state.screens.select_profile_state,
-                &self.asset_manager,
-                screen_alpha_multiplier,
-                visual_policy,
-            ),
             CurrentScreen::SelectColor => select_color::push_actors(
                 &mut actors,
-                &self.state.screens.select_color_state,
+                self.state.screens.select_color(),
                 screen_alpha_multiplier,
                 visual_policy,
             ),
@@ -8231,54 +8310,175 @@ impl App {
                 visual_policy,
             ),
             CurrentScreen::SelectStyle => {
-                select_style::push_actors(
-                    &mut actors,
-                    &self.state.screens.select_style_state,
-                    visual_policy,
-                );
+                let screens = &mut self.state.screens;
+                if let Some(selection) = &mut screens.selection_presentation {
+                    select_style::with_play_selection_view(&screens.select_style_state, |view| {
+                        selection.push_play_selection(&mut actors, view, arrow_effect_time_s);
+                    });
+                } else {
+                    select_style::push_actors(&mut actors, &screens.select_style_state, visual_policy);
+                }
             }
-            CurrentScreen::SelectPlayMode => select_mode::push_actors(
-                &mut actors,
-                &self.state.screens.select_play_mode_state,
-                &self.asset_manager,
-                visual_policy,
-            ),
+            CurrentScreen::SelectPlayMode => {
+                let screens = &mut self.state.screens;
+                if let Some(selection) = &mut screens.selection_presentation {
+                    select_mode::with_play_selection_view(&screens.select_play_mode_state, |view| {
+                        selection.push_play_selection(&mut actors, view, arrow_effect_time_s);
+                    });
+                } else {
+                    select_mode::push_actors(
+                        &mut actors,
+                        &screens.select_play_mode_state,
+                        &self.asset_manager,
+                        visual_policy,
+                    );
+                }
+            }
             CurrentScreen::ProfileLoad => {
-                profile_load::push_actors(
-                    &mut actors,
-                    &self.state.screens.profile_load_state,
-                    visual_policy,
-                );
+                let state = &self.state.screens.profile_load_state;
+                if let Some(selection) = &self.state.screens.selection_presentation {
+                    selection.push_profile_load(
+                        &mut actors,
+                        &deadsync_theme_simply_love::i18n::tr("Common", "Loading"),
+                        profile_load::elapsed_seconds(state),
+                    );
+                } else {
+                    profile_load::push_actors(&mut actors, state, visual_policy);
+                }
             }
             CurrentScreen::SelectMusic => {
-                select_music::push_actors(
-                    &mut actors,
-                    &self.state.screens.select_music_state,
-                    &self.asset_manager,
-                    self.state.session.played_stages.len() + 1,
-                    visual_policy,
-                );
+                let state = &self.state.screens.select_music_state;
+                let stage_number = self.state.session.played_stages.len() + 1;
+                if let Some(selection) = self.state.screens.wheel(CurrentScreen::SelectMusic) {
+                    let loaded_banner = self.dynamic_media.loaded_banner_key()
+                        .filter(|_| policy.show_select_music_banners);
+                    let view = select_music::select_music_view(state, stage_number, loaded_banner);
+                    selection.push_music(
+                        &mut actors,
+                        view,
+                        self.wheel_media_frame(policy.show_select_music_banners),
+                    );
+                    select_music::push_select_music_overlays(
+                        &mut actors,
+                        state,
+                        &self.asset_manager,
+                        visual_policy,
+                        false,
+                        self.state.screens.selection_presentation.as_deref()
+                            .map(|selection| selection.profile_picker()),
+                    );
+                } else {
+                    select_music::push_actors(
+                        &mut actors, state, &self.asset_manager, stage_number, visual_policy,
+                    );
+                }
             }
-            CurrentScreen::SelectCourse => select_course::push_actors(
-                &mut actors,
-                &self.state.screens.select_course_state,
-                &self.asset_manager,
-                visual_policy,
-            ),
+            CurrentScreen::SelectCourse => {
+                let state = &self.state.screens.select_course_state;
+                if let Some(selection) = &self.state.screens.selection_presentation {
+                    let loaded_banner = self.dynamic_media.loaded_banner_key()
+                        .filter(|_| policy.show_select_music_banners);
+                    let view = select_course::select_course_view(state, loaded_banner);
+                    selection.push_course(
+                        &mut actors,
+                        view,
+                        self.wheel_media_frame(policy.show_select_music_banners),
+                    );
+                    select_course::push_exit_prompt(&mut actors, state, visual_policy);
+                } else {
+                    select_course::push_actors(
+                        &mut actors,
+                        state,
+                        &self.asset_manager,
+                        visual_policy,
+                    );
+                }
+            }
             CurrentScreen::Sandbox => sandbox::push_actors(
                 &mut actors,
                 &self.state.screens.sandbox_state,
                 visual_policy,
             ),
             CurrentScreen::Init => {
-                init::push_actors(&mut actors, &self.state.screens.init_state, visual_policy);
+                let screens = &mut self.state.screens;
+                if screens.startup_load.is_loading() {
+                    screens.startup_screen.push_loading(
+                        &mut actors,
+                        screens.startup_load.view(),
+                        &self.frame_config,
+                    );
+                } else if let Some(intro) = &mut screens.attract {
+                    if let Some(demo) = intro.demo.as_mut() {
+                        let music_time = demo.stage.current_music_time_display();
+                        intro.timeline.push_demo_underlay(&mut actors, music_time);
+                        demo.stage.presentation.refresh_frame(&mut demo.stage.stage, &self.frame_config);
+                        gameplay_segments = Some(crate::gameplay_runtime::push_actors(
+                            &mut actors,
+                            &mut demo.stage,
+                            &self.asset_manager,
+                            GameplayRenderView {
+                                hide_gameplay_hud: demo.request.hide_gameplay_hud,
+                                ..Default::default()
+                            },
+                            arrow_effect_time_s,
+                            (),
+                        ));
+                        intro.timeline.push_demo_overlay(&mut actors, music_time);
+                    } else {
+                        intro.timeline.push_actors(&mut actors, intro.video_key.as_ref());
+                    }
+                } else {
+                    screens.startup_screen.push_intro(&mut actors, &self.frame_config);
+                }
             }
             CurrentScreen::Evaluation => {
-                evaluation::push_actors(
+                let screens = &mut self.state.screens;
+                let departure_elapsed = match self.state.shell.transition {
+                    TransitionState::FadingOut { elapsed, .. }
+                        if screens.evaluation_departure.is_some() => Some(elapsed),
+                    _ => None,
+                };
+                let overview = screens.evaluation_overview.as_ref().and_then(|page| {
+                    let frame = ActiveTheme::evaluation_capture_view(&screens.evaluation_state);
+                    (frame.overview || departure_elapsed.is_some()).then_some((page, frame.elapsed))
+                });
+                if let Some((page, elapsed)) = overview
+                    && let Some(presentation) = screens.stage_presentation.evaluation_overview()
+                {
+                    presentation.push_overview(
+                        &mut actors,
+                        &self.asset_manager,
+                        page.view(
+                            &self.asset_manager,
+                            self.evaluation_policy.context().translated_titles,
+                            elapsed,
+                            departure_elapsed,
+                        ),
+                    );
+                    ActiveTheme::push_evaluation_overlays(
+                        &mut actors,
+                        &screens.evaluation_state,
+                        &self.asset_manager,
+                    );
+                } else {
+                    ActiveTheme::push_evaluation_actors(
+                        &mut actors,
+                        &screens.evaluation_state,
+                        &self.asset_manager,
+                        visual_policy,
+                    );
+                }
+            }
+            screen @ (CurrentScreen::EvaluationSummary
+            | CurrentScreen::Initials
+            | CurrentScreen::GameOver)
+                if self.state.screens.session_end.is_some() =>
+            {
+                self.state.screens.session_end.as_ref().unwrap().push(
+                    screen,
                     &mut actors,
-                    &self.state.screens.evaluation_state,
                     &self.asset_manager,
-                    visual_policy,
+                    &self.state.shell.transition,
                 );
             }
             CurrentScreen::EvaluationSummary => {
@@ -8326,16 +8526,32 @@ impl App {
         }
 
         if self.frame_config.twitch.enabled {
-            self.twitch.push(
+            let screen = self.state.screens.current_screen;
+            let sides = match self.twitch_chat_sides {
+                Some((previous, sides)) if previous == screen => sides,
+                _ => {
+                    let session = profile::get_session_snapshot();
+                    let sides = [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2]
+                        .map(|side| session.side_joined(side));
+                    self.twitch_chat_sides = Some((screen, sides));
+                    sides
+                }
+            };
+            let (entries, revision) = self.twitch.snapshot();
+            self.twitch_chat.push_chat(
                 &mut actors,
-                self.state.screens.current_screen,
-                self.state
-                    .screens
-                    .gameplay_state
-                    .as_ref()
-                    .map(gameplay::State::twitch_chat_layout),
-                self.frame_config.tournament.enabled,
                 &self.asset_manager,
+                deadsync_theme::views::TwitchChatView {
+                    screen,
+                    gameplay: self.state.screens.gameplay_state.as_ref().and_then(|state| {
+                        state.presentation.chat_layout(&state.stage, &state.lobby_session)
+                    }),
+                    tournament: self.frame_config.tournament.enabled,
+                    sides,
+                    entries,
+                    revision,
+                    options: self.frame_config.twitch,
+                },
             );
         }
 
@@ -8366,6 +8582,7 @@ impl App {
                 &mut actors,
                 policy.version_overlay_side,
                 policy.log_level,
+                deadsync_version::current_static(),
                 option_env!("DEADSYNC_BUILD_HASH"),
             );
         }
@@ -8379,22 +8596,17 @@ impl App {
         }
         self.append_gameplay_offset_prompt_actors(&mut actors);
 
-        let menu_splash_elapsed =
-            if self.state.screens.current_screen == CurrentScreen::Menu && !menu_canceling {
-                match &self.state.shell.transition {
-                    TransitionState::FadingOut { elapsed, .. }
-                    | TransitionState::ActorsFadeOut { elapsed, .. } => Some(*elapsed),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-
         match &self.state.shell.transition {
-            TransitionState::FadingOut { target, .. } => {
-                let (out_actors, _) =
-                    self.get_out_transition_for_route(self.state.screens.current_screen, *target);
-                actors.extend(out_actors);
+            TransitionState::FadingOut { target, elapsed, .. } => {
+                if let Some(outro) = self.state.screens.gameplay_outro.as_ref() {
+                    outro.push_actors(&mut actors, *elapsed);
+                } else if let Some(exit) = self.state.screens.evaluation_departure.as_ref() {
+                    (exit.push_overlay)(&mut actors, *elapsed);
+                } else {
+                    let (out_actors, _) =
+                        self.get_out_transition_for_route(self.state.screens.current_screen, *target);
+                    actors.extend(out_actors);
+                }
             }
             TransitionState::FadingIn { .. } => {
                 let (in_actors, _) =
@@ -8404,12 +8616,12 @@ impl App {
             _ => {}
         }
 
-        if let Some(elapsed) = menu_splash_elapsed {
-            actors.extend(screens::components::menu::menu_splash::build(
-                self.state.screens.menu_state.active_color_index,
-                &visual_policy.assets.effects,
-                elapsed,
-            ));
+        if self.state.screens.current_screen == CurrentScreen::Menu {
+            self.state.screens.menu_state.push_exit_overlay(
+                &mut actors,
+                &self.state.shell.transition,
+                visual_policy,
+            );
         }
 
         let now = Instant::now();
@@ -8624,7 +8836,7 @@ impl App {
     ) -> bool {
         let has_effect = !matches!(result.effect, ThemeEffect::None);
         if has_effect && let Err(e) = self.handle_action(result.effect, event_loop) {
-            log::error!("Failed to handle {label} raw key action: {e}");
+            deadlib_log::error!("Failed to handle {label} raw key action: {e}");
         }
         result.consumed || has_effect
     }
@@ -8655,7 +8867,7 @@ impl App {
                     &mut self.theme_effect_scratch,
                 );
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Content Browser text input action: {e}");
+                    deadlib_log::error!("Failed to handle Content Browser text input action: {e}");
                 }
                 return;
             }
@@ -8670,7 +8882,7 @@ impl App {
                     &mut self.theme_effect_scratch,
                 );
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Options text input action: {e}");
+                    deadlib_log::error!("Failed to handle Options text input action: {e}");
                 }
                 return;
             }
@@ -8694,7 +8906,7 @@ impl App {
                     &mut self.theme_effect_scratch,
                 );
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Select Music text input action: {e}");
+                    deadlib_log::error!("Failed to handle Select Music text input action: {e}");
                 }
                 return;
             }
@@ -8704,15 +8916,14 @@ impl App {
                     return;
                 };
                 debug_assert!(self.theme_effect_scratch.is_empty());
-                screens::player_options::handle_raw_key_event(
-                    po_state,
+                po_state.handle_raw_key(
                     None,
                     Some(text),
                     ctrl_held,
                     &mut self.theme_effect_scratch,
                 );
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Player Options text input action: {e}");
+                    deadlib_log::error!("Failed to handle Player Options text input action: {e}");
                 }
                 return;
             }
@@ -8722,7 +8933,7 @@ impl App {
             return;
         }
         if let Err(e) = self.handle_action(action, event_loop) {
-            log::error!("Failed to handle text input action: {e}");
+            deadlib_log::error!("Failed to handle text input action: {e}");
         }
     }
 
@@ -8732,7 +8943,7 @@ impl App {
         event_loop: &ActiveEventLoop,
         raw_key: RawKeyboardEvent,
     ) -> bool {
-        use winit::keyboard::KeyCode;
+        use deadlib_platform::input::KeyCode;
 
         self.state
             .shell
@@ -8759,21 +8970,15 @@ impl App {
                 );
                 if !matches!(action, ThemeEffect::None) {
                     if let Err(e) = self.handle_action(action, event_loop) {
-                        log::error!("Failed to handle Sandbox raw key action: {e}");
+                        deadlib_log::error!("Failed to handle Sandbox raw key action: {e}");
                     }
                     return true;
                 }
             }
             RawKeyScreenRoute::Menu => {
                 self.sync_main_menu_runtime_view();
-                let action = screens::menu::handle_raw_key_event(
-                    &mut self.state.screens.menu_state,
-                    &raw_key,
-                );
-                if !matches!(action, ThemeEffect::None) {
-                    if let Err(e) = self.handle_action(action, event_loop) {
-                        log::error!("Failed to handle Menu raw key action: {e}");
-                    }
+                let action = self.state.screens.menu_state.handle_raw_key(&raw_key);
+                if self.handle_theme_input_result(event_loop, action, "Menu") {
                     return true;
                 }
             }
@@ -8785,7 +8990,7 @@ impl App {
                 if !matches!(action, ThemeEffect::None)
                     && let Err(e) = self.handle_action(action, event_loop)
                 {
-                    log::error!("Failed to handle Mappings raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Mappings raw key action: {e}");
                 }
                 // On the Mappings screen, arrows/Enter/Escape are handled entirely
                 // via raw keycodes; do not route through the virtual keymap.
@@ -8818,7 +9023,7 @@ impl App {
                 );
                 if !matches!(action, ThemeEffect::None) {
                     if let Err(e) = self.handle_action(action, event_loop) {
-                        log::error!("Failed to handle Input raw key action: {e}");
+                        deadlib_log::error!("Failed to handle Input raw key action: {e}");
                     }
                     return true;
                 }
@@ -8832,7 +9037,7 @@ impl App {
                 );
                 let has_effect = !self.theme_effect_scratch.is_empty();
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Content Browser raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Content Browser raw key action: {e}");
                 }
                 if consumed || has_effect {
                     return true;
@@ -8859,7 +9064,7 @@ impl App {
                 );
                 let has_effect = !self.theme_effect_scratch.is_empty();
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Options raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Options raw key action: {e}");
                 }
                 if consumed || has_effect {
                     return true;
@@ -8880,7 +9085,7 @@ impl App {
                 );
                 let has_effect = !self.theme_effect_scratch.is_empty();
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Select Music raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Select Music raw key action: {e}");
                 }
                 if consumed || has_effect {
                     return true;
@@ -8891,8 +9096,7 @@ impl App {
                 // open, then Backspace/Enter/Escape/arrows/Tab while open.
                 if let Some(po_state) = self.state.screens.player_options_state.as_mut() {
                     debug_assert!(self.theme_effect_scratch.is_empty());
-                    let consumed = screens::player_options::handle_raw_key_event(
-                        po_state,
+                    let consumed = po_state.handle_raw_key(
                         Some(&raw_key),
                         None,
                         ctrl_held,
@@ -8900,7 +9104,7 @@ impl App {
                     );
                     let has_effect = !self.theme_effect_scratch.is_empty();
                     if let Err(e) = self.drain_theme_effects(event_loop) {
-                        log::error!("Failed to handle Player Options search key: {e}");
+                        deadlib_log::error!("Failed to handle Player Options search key: {e}");
                     }
                     if consumed || has_effect {
                         return true;
@@ -8911,7 +9115,10 @@ impl App {
                     .screens
                     .player_options_state
                     .as_ref()
-                    .is_some_and(|state| state.return_screen == CurrentScreen::SelectMusic);
+                    .is_some_and(|state| {
+                        state.selection().return_screen
+                            == CurrentScreen::SelectMusic
+                    });
                 if returns_to_select_music {
                     debug_assert!(self.theme_effect_scratch.is_empty());
                     let consumed = screens::select_music::handle_player_options_mute_hotkey(
@@ -8921,7 +9128,7 @@ impl App {
                     );
                     let has_effect = !self.theme_effect_scratch.is_empty();
                     if let Err(e) = self.drain_theme_effects(event_loop) {
-                        log::error!("Failed to handle Player Options mute action: {e}");
+                        deadlib_log::error!("Failed to handle Player Options mute action: {e}");
                     }
                     if consumed || has_effect {
                         return true;
@@ -8954,16 +9161,18 @@ impl App {
                 } else {
                     false
                 };
-                let has_effect = !self.theme_effect_scratch.is_empty();
                 if let Err(e) = self.drain_theme_effects(event_loop) {
-                    log::error!("Failed to handle Practice raw key action: {e}");
+                    deadlib_log::error!("Failed to handle Practice raw key action: {e}");
                 }
-                if consumed || has_effect {
+                if consumed {
                     return true;
                 }
             }
             RawKeyScreenRoute::Evaluation => {
-                screens::evaluation::handle_raw_key_event(
+                if self.state.screens.evaluation_departure.is_some() {
+                    return true;
+                }
+                ActiveTheme::handle_evaluation_raw_key(
                     &mut self.state.screens.evaluation_state,
                     &raw_key,
                 );
@@ -8976,10 +9185,8 @@ impl App {
                     self.input_route_policy(CurrentScreen::Evaluation)
                         .keyboard_features,
                     self.state.session.course_run.is_some(),
-                    screens::evaluation::submission_retry_available(
-                        &self.state.screens.evaluation_state,
-                    ),
-                    !self.state.session.course_eval_pages.is_empty(),
+                    self.evaluation_submission_retry_available(),
+                    !self.state.screens.course_evaluation.pages.is_empty(),
                 );
                 match shortcut {
                     Some(EvaluationRawKeyShortcut::GameplayRestart) => {
@@ -8996,7 +9203,7 @@ impl App {
                         }
                     }
                     Some(EvaluationRawKeyShortcut::RetrySubmissions) => {
-                        Self::retry_evaluation_submissions(&self.state.screens.evaluation_state);
+                        self.retry_evaluation_submissions();
                         return true;
                     }
                     Some(EvaluationRawKeyShortcut::StepCourseEvalPage(delta)) => {
@@ -9078,8 +9285,7 @@ impl App {
             let new_value = !config::runtime::get().translated_titles;
             config::runtime_update::update_translated_titles(new_value);
             options::sync_translated_titles(&mut self.state.screens.options_state, new_value);
-            self.ui_sfx
-                .play(&mut self.audio, "assets/sounds/change.ogg");
+            self.ui_sfx.play_cue(&mut self.audio, UiCue::Change);
         }
         // Screen-specific Escape handling resides in per-screen raw handlers now
 
@@ -9118,7 +9324,7 @@ impl App {
                 if let Some(gameplay_ev) = gameplay_raw_key_event(&raw_key)
                     && let Err(e) = self.route_gameplay_event(event_loop, gameplay_ev)
                 {
-                    log::error!("Failed to handle gameplay raw key: {e}");
+                    deadlib_log::error!("Failed to handle gameplay raw key: {e}");
                     event_loop.exit();
                     return;
                 }
@@ -9138,7 +9344,7 @@ impl App {
             let mut batch = QueuedInputBatchState::new();
             let events = self.input.map_key(key, Instant::now);
             if let Err(e) = self.dispatch_input_batch(event_loop, plan, &mut batch, events) {
-                log::error!("Failed to handle input: {e}");
+                deadlib_log::error!("Failed to handle input: {e}");
                 event_loop.exit();
                 return;
             }
@@ -9155,30 +9361,27 @@ impl App {
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[inline(always)]
-    fn handle_unix_window_keyboard_fallback(
+    fn handle_unix_window_keyboard(
         &mut self,
         event_loop: &ActiveEventLoop,
-        key_event: &winit::event::KeyEvent,
+        key_event: &deadlib_window::event::KeyEvent<'_>,
     ) {
-        use winit::event::ElementState;
-        use winit::keyboard::PhysicalKey;
-
-        if deadlib_input_native::unix_raw_keyboard_backend_active() || !self.accepts_live_input() {
+        // Linux always uses window keyboard events. FreeBSD retains its
+        // existing evdev-first fallback.
+        #[cfg(target_os = "freebsd")]
+        if deadlib_input_native::unix_raw_keyboard_backend_active() {
             return;
         }
-        let PhysicalKey::Code(code) = key_event.physical_key else {
+        if !self.accepts_live_input() {
             return;
-        };
-        self.handle_live_key_event(
-            event_loop,
-            RawKeyboardEvent {
-                code,
-                pressed: key_event.state == ElementState::Pressed,
-                repeat: key_event.repeat,
-                timestamp: Instant::now(),
-                host_nanos: host_time::now_nanos(),
-            },
-        );
+        }
+        if let Some(raw_key) = crate::input::window_keyboard_event(
+            key_event,
+            Instant::now(),
+            host_time::now_nanos(),
+        ) {
+            self.handle_live_key_event(event_loop, raw_key);
+        }
     }
 
     /* -------------------- pad event routing -------------------- */
@@ -9231,50 +9434,67 @@ impl App {
         target: CurrentScreen,
     ) -> Vec<Command> {
         let config = config::runtime::get();
-        let player_options = if prev == CurrentScreen::PlayerOptions {
+        let from_player_options = prev == CurrentScreen::PlayerOptions;
+        let player_options = if from_player_options {
             let session = profile::get_session_snapshot();
             self.state
                 .screens
                 .player_options_state
                 .as_ref()
-                .map(|state| PlayerOptionsTransition {
-                    speed_mod: &state.speed_mod,
-                    chart_difficulty_index: state.chart_difficulty_index,
-                    music_rate: state.music_rate,
+                .map(|state| {
+                    let selection = state.selection();
+                    (selection.scroll_speeds, selection.preferred, selection.music_rate)
+                })
+                .or_else(|| {
+                    self.state.pending_stage.as_ref().map(|start| {
+                        (
+                            start.options.scroll_speeds,
+                            start.chart_difficulty_index,
+                            start.options.music_rate,
+                        )
+                    })
+                })
+                .map(|(scroll_speed, chart_difficulty_index, music_rate)| PlayerOptionsTransition {
+                    scroll_speed,
+                    chart_difficulty_index,
+                    music_rate,
                     play_style: session.play_style,
                     player_side: session.player_side,
                 })
         } else {
             None
         };
-        let plan = transition_effect_plan(TransitionEffectContext {
-            previous: prev,
-            target,
-            menu_music_enabled: config.menu_music,
-            gameover_music_enabled: visual_styles::gameover_music_asset_path(
-                config.visual_style,
-                config.srpg_variant,
-            )
-            .is_some(),
-            music_paths: TransitionMusicPaths {
-                menu: screen_nav::menu_music_path(config.visual_style, config.srpg_variant),
-                course: deadsync_assets::resolve_asset_path(
-                    "assets/music/select_course (loop).ogg",
-                ),
-                credits: deadsync_assets::resolve_asset_path("assets/music/credits.ogg"),
-                gameover: screen_nav::gameover_music_path(config.visual_style, config.srpg_variant),
-            },
-            player_options,
-            select_music_preferred_difficulty: (prev == CurrentScreen::SelectMusic).then_some(
-                self.state
-                    .screens
-                    .select_music_state
-                    .preferred_difficulty_index,
-            ),
+        let submitted_music_rate = player_options.as_ref().map(|options| options.music_rate);
+        let entry_music = (target == CurrentScreen::Evaluation).then(|| {
+            use deadsync_theme::TransitionMusic;
+            if prev == target {
+                TransitionMusic::Keep
+            } else {
+                self.state.screens.stage_presentation.evaluation_audio().music_loop.map_or(
+                    TransitionMusic::Stop,
+                    |asset| TransitionMusic::Play {
+                        path: deadsync_assets::resolve_asset_path(asset),
+                        looping: true,
+                    },
+                )
+            }
         });
+        let transitions = self.state.screens.transitions;
+        let plan = transition_effect_plan(
+            TransitionEffectContext {
+                previous: prev,
+                target,
+                entry_music,
+                player_options,
+                select_music_preferred_difficulty: (prev == CurrentScreen::SelectMusic)
+                    .then_some(self.state.screens.select_music_state.preferred_difficulty_index),
+            },
+            |from, to| (transitions.music)(from, to, deadsync_theme::TransitionKind::Global, &config),
+            transitions.stop_screen_sfx_on_exit,
+        );
         // Lua Sound actors and their detached overlapping voices belong to the
         // outgoing gameplay screen, including an authored gameplay reload.
-        if plan.stop_screen_sfx || prev == CurrentScreen::Gameplay {
+        if plan.stop_screen_sfx {
             self.audio.stop_screen_sfx();
             self.ui_sfx.screen.clear();
         }
@@ -9284,19 +9504,19 @@ impl App {
             self.dynamic_media
                 .set_background(&mut self.asset_manager, backend, None, 0.0, false);
         }
-        if prev == CurrentScreen::PlayerOptions {
+        if from_player_options {
             for command in &plan.commands {
                 if let Command::UpdateScrollSpeed { side, setting } = command {
                     debug!("Saved scroll speed ({side:?}): {setting}");
                 }
             }
-            if let Some(state) = &self.state.screens.player_options_state {
-                debug!("Session music rate set to {:.2}x", state.music_rate);
+            if let Some(rate) = submitted_music_rate {
+                debug!("Session music rate set to {rate:.2}x");
             }
         }
         if let Some(preferred) = plan.preferred_difficulty_index {
             self.state.session.preferred_difficulty_index = preferred;
-            if prev == CurrentScreen::PlayerOptions {
+            if from_player_options {
                 debug!("Updated preferred difficulty index to {preferred} from PlayerOptions");
             }
         }
@@ -9358,10 +9578,10 @@ impl App {
             deadsync_online::smo_songs::runtime_preview_stop();
             deadsync_online::rip_packs::runtime_stop_search();
             self.sync_analysis
-                .cancel(SimplyLoveSyncOwner::ContentBrowserPack);
+                .cancel(SyncOwner::ContentBrowserPack);
         }
         if prev == CurrentScreen::SelectColor {
-            let idx = self.state.screens.select_color_state.active_color_index;
+            let idx = self.state.screens.select_color().active_color_index;
             self.sync_screen_color_index(idx);
         } else if prev == CurrentScreen::Options {
             let idx = self.state.screens.options_state.active_color_index;
@@ -9370,11 +9590,19 @@ impl App {
 
         if target == CurrentScreen::Menu {
             self.state.session.reset_for_menu(profile::combo_carry());
-            menu::reset_for_entry(&mut self.state.screens.menu_state);
+            self.state.screens.course_evaluation.reset();
+            self.state.screens.menu_state.reset();
         } else if target == CurrentScreen::Init {
-            let active_color_index = self.state.screens.menu_state.active_color_index;
-            init::replay_intro(&mut self.state.screens.init_state);
-            self.state.screens.init_state.active_color_index = active_color_index;
+            let active_color_index = self.state.screens.menu_state.color_index();
+            self.state.screens.startup_screen.reset_intro(active_color_index);
+            if matches!(prev, CurrentScreen::Menu | CurrentScreen::GameOver)
+                && let Some(intro) = self.state.screens.attract.as_mut()
+            {
+                let (song_limit, course_limit) = intro.timeline.record_limits();
+                intro.timeline.start_idle(
+                    deadsync_profile_gameplay::cabinet_records::recent_records(song_limit, course_limit),
+                );
+            }
         } else if target == CurrentScreen::Options {
             self.reset_options_state_for_entry(prev);
         } else if target == CurrentScreen::ContentBrowser {
@@ -9384,12 +9612,13 @@ impl App {
             self.browser_skin
                 .want(browser_skin::preview_noteskin_name());
             self.state.screens.content_browser_state.active_color_index =
-                self.state.screens.menu_state.active_color_index;
+                self.state.screens.menu_state.color_index();
         } else if target == CurrentScreen::Credits {
             self.state.screens.credits_state = credits::init();
             self.state.screens.credits_state.active_color_index =
                 self.state.screens.options_state.active_color_index;
         } else if target == CurrentScreen::ConfigurePads {
+            deadsync_reflex::refresh();
             screens::pad_config::set_fsr_enabled(
                 &mut self.state.screens.pad_config_state,
                 config::runtime::get().use_fsrs || deadsync_reflex::connected(),
@@ -9439,48 +9668,57 @@ impl App {
                 prev,
             );
         } else if target == CurrentScreen::SelectProfile {
-            let current_color_index = self.state.screens.select_profile_state.active_color_index;
-            self.state.screens.select_profile_state =
-                select_profile::init(crate::local_profiles::picker_view());
-            self.state.screens.select_profile_state.active_color_index = current_color_index;
-            select_profile::set_fast_switch(
-                &mut self.state.screens.select_profile_state,
-                prev == CurrentScreen::SelectMusic,
+            let color_index =
+                ActiveTheme::profile_picker_color_index(&self.state.screens.select_profile_state);
+            let view = crate::local_profiles::picker_view();
+            let context = crate::screen_flow::profile_picker_context(
+                prev,
+                color_index,
+                self.state.session.menu_start_side,
+                || {
+                    let session = profile::get_session_snapshot();
+                    [
+                        session.side_joined(profile_data::PlayerSide::P1),
+                        session.side_joined(profile_data::PlayerSide::P2),
+                    ]
+                },
             );
-            if prev == CurrentScreen::Menu {
-                let p2 = self.state.screens.menu_state.started_by_p2;
-                select_profile::set_joined(&mut self.state.screens.select_profile_state, !p2, p2);
-            } else if prev == CurrentScreen::SelectMusic {
-                let session = profile::get_session_snapshot();
-                select_profile::set_joined(
-                    &mut self.state.screens.select_profile_state,
-                    session.side_joined(profile_data::PlayerSide::P1),
-                    session.side_joined(profile_data::PlayerSide::P2),
-                );
-            }
+            self.state.screens.select_profile_state = ActiveTheme::init_profile_picker(view, context);
         } else if target == CurrentScreen::SelectStyle {
+            if let Some(selection) = self.state.screens.selection_presentation.as_mut() {
+                selection.enter_play_selection();
+            }
             let current_color_index = self.state.screens.select_style_state.active_color_index;
             self.state.screens.select_style_state =
                 select_style::init(crate::select_flow::runtime_view());
             self.state.screens.select_style_state.active_color_index = current_color_index;
         } else if target == CurrentScreen::SelectPlayMode {
+            if let Some(selection) = self.state.screens.selection_presentation.as_mut() {
+                selection.enter_play_selection();
+            }
             let current_color_index = match prev {
                 CurrentScreen::SelectStyle => {
                     self.state.screens.select_style_state.active_color_index
                 }
-                CurrentScreen::SelectColor => {
-                    self.state.screens.select_color_state.active_color_index
-                }
                 CurrentScreen::SelectProfile => {
-                    self.state.screens.select_profile_state.active_color_index
+                    ActiveTheme::profile_picker_color_index(&self.state.screens.select_profile_state)
                 }
-                CurrentScreen::Menu => self.state.screens.menu_state.active_color_index,
+                CurrentScreen::Menu => self.state.screens.menu_state.color_index(),
                 _ => self.state.screens.select_play_mode_state.active_color_index,
             };
             self.state.screens.select_play_mode_state =
                 select_mode::init(crate::select_flow::runtime_view());
             self.state.screens.select_play_mode_state.active_color_index = current_color_index;
             select_mode::on_enter(&mut self.state.screens.select_play_mode_state);
+            if let Some(menu) = self.state.screens.selection_presentation.as_ref()
+                .and_then(|selection| selection.play_mode_menu())
+            {
+                select_mode::set_menu(
+                    &mut self.state.screens.select_play_mode_state,
+                    menu,
+                    self.state.session.preferred_difficulty_index,
+                );
+            }
         } else if target == CurrentScreen::ProfileLoad {
             let current_color_index = match prev {
                 CurrentScreen::SelectPlayMode => {
@@ -9489,69 +9727,56 @@ impl App {
                 CurrentScreen::SelectStyle => {
                     self.state.screens.select_style_state.active_color_index
                 }
-                CurrentScreen::SelectColor => {
-                    self.state.screens.select_color_state.active_color_index
-                }
                 CurrentScreen::SelectProfile => {
-                    self.state.screens.select_profile_state.active_color_index
+                    ActiveTheme::profile_picker_color_index(&self.state.screens.select_profile_state)
                 }
-                CurrentScreen::Menu => self.state.screens.menu_state.active_color_index,
+                CurrentScreen::Menu => self.state.screens.menu_state.color_index(),
                 _ => self.state.screens.profile_load_state.active_color_index,
             };
             self.state.screens.profile_load_state = profile_load::init();
             self.state.screens.profile_load_state.active_color_index = current_color_index;
-            let profiles = profile::load_default_profiles_for_joined_sides();
+            let profiles =
+                profile_data::app_runtime::load_default_profiles_for_joined_sides_with_defaults(
+                    crate::local_profiles::configured_default_profiles(),
+                );
+            let profiles = if let Some(index) = self.state.session.pending_difficulty_index.take() {
+                let session = profile::get_session_snapshot();
+                for side in [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2] {
+                    if session.side_joined(side) {
+                        profile::update_preferred_difficulty_for_side(side, session.play_style, index);
+                    }
+                }
+                std::array::from_fn(|side| profile::get_for_side(profile_data::player_side_for_index(side)))
+            } else {
+                profiles
+            };
             self.sync_profile_load_state(&profiles);
             let play_mode = profile::get_session_play_mode();
-            profile_load::on_enter(&mut self.state.screens.profile_load_state, play_mode);
             let select_music =
                 self.coin_select_music_init_view(crate::select_music::init_view(&self.dirs));
             self.profile_load.start(play_mode, select_music);
         } else if target == CurrentScreen::PlayerOptions {
             if prev == CurrentScreen::SelectCourse {
-                if !self.start_course_run_from_selected() {
+                if !self.start_course_run_from_selected(StageLaunchTarget::PlayerOptions) {
                     self.state.screens.player_options_state = None;
                     return;
                 }
                 let color_index = self.state.screens.select_course_state.active_color_index;
-                if !self.prepare_player_options_for_course_stage(color_index, true) {
+                if !self.prepare_course_stage(color_index, true) {
                     self.state.screens.player_options_state = None;
                     warn!("Unable to prepare PlayerOptions for the selected course.");
                 }
             } else {
-                let (song_arc, chart_steps_index, preferred_difficulty_index) = {
-                    let sm_state = &self.state.screens.select_music_state;
-                    let entry = sm_state.entries.get(sm_state.selected_index).unwrap();
-                    let song = match entry {
-                        select_music::MusicWheelEntry::Song(s) => s,
-                        _ => panic!("Cannot open player options on a pack header"),
-                    };
-                    let play_style = profile::get_session_play_style();
-                    let (steps, pref) = match play_style {
-                        profile_data::PlayStyle::Versus | profile_data::PlayStyle::PumpVersus
-                        | profile_data::PlayStyle::Couple
-                        | profile_data::PlayStyle::PumpCouple
-                        | profile_data::PlayStyle::Routine
-                        | profile_data::PlayStyle::PumpRoutine => (
-                            [
-                                sm_state.selected_steps_index,
-                                sm_state.p2_selected_steps_index,
-                            ],
-                            [
-                                sm_state.preferred_difficulty_index,
-                                sm_state.p2_preferred_difficulty_index,
-                            ],
-                        ),
-                        profile_data::PlayStyle::Single
-                        | profile_data::PlayStyle::Double
-                        | profile_data::PlayStyle::PumpSingle
-                        | profile_data::PlayStyle::PumpDouble => (
-                            [sm_state.selected_steps_index; 2],
-                            [sm_state.preferred_difficulty_index; 2],
-                        ),
-                    };
-                    (song.clone(), steps, pref)
-                };
+                let selection = (prev == CurrentScreen::SelectMusic)
+                    .then(|| self.take_ready_song_selection(StageLaunchTarget::PlayerOptions))
+                    .flatten()
+                    .or_else(|| {
+                        select_music::selected_song_choice(&self.state.screens.select_music_state)
+                    })
+                    .expect("cannot open player options without a selected song");
+                let (chart_steps_index, preferred_difficulty_index) = selection.resolved_chart_slots(
+                    gameplay_play_style_from_profile(profile::get_session_play_style()),
+                );
 
                 let color_index = self.state.screens.select_music_state.active_color_index;
                 let return_screen = if prev == CurrentScreen::Practice {
@@ -9559,18 +9784,23 @@ impl App {
                 } else {
                     CurrentScreen::SelectMusic
                 };
-                self.state.screens.player_options_state = Some(player_options::init(
-                    song_arc,
-                    chart_steps_index,
-                    preferred_difficulty_index,
-                    color_index,
-                    return_screen,
-                    None,
-                    noteskin_catalog_view(&self.dirs),
-                    crate::smx_config::smx_gif_catalog_view(),
-                    crate::heart_rate::devices_view(),
-                    crate::player_options::init_view(),
-                ));
+                self.state.screens.player_options_state =
+                    Some(crate::player_options::PlayerOptionsState::new(
+                        PlayerOptionsEntry {
+                            song: selection.song,
+                            steps: chart_steps_index,
+                            preferred: preferred_difficulty_index,
+                            color_index,
+                            return_screen,
+                            fixed_stepchart_label: None,
+                            noteskin_catalog: noteskin_catalog_view(&self.dirs),
+                            smx_gif_catalog: crate::smx_config::smx_gif_catalog_view(),
+                            heart_rate_devices: crate::heart_rate::devices_view(),
+                            view: crate::player_options::init_view(),
+                            scroll_speeds: None,
+                        },
+                        self.state.screens.player_options_layout.as_ref(),
+                    ));
             }
         } else if target == CurrentScreen::Gameplay && prev == CurrentScreen::Gameplay {
             if self.state.session.course_run.is_some() && self.pending_song_lua_reload.is_none() {
@@ -9578,8 +9808,8 @@ impl App {
                     self.state.screens.select_course_state.active_color_index,
                     |gs| gs.gameplay.active_color_index(),
                 );
-                if !self.prepare_player_options_for_course_stage(color_index, false) {
-                    self.state.screens.player_options_state = None;
+                if !self.prepare_course_stage(color_index, false) {
+                    self.state.pending_stage = None;
                     warn!("Unable to prepare gameplay for the next course stage.");
                 }
             }
@@ -9587,77 +9817,37 @@ impl App {
             && (prev == CurrentScreen::SelectMusic
                 || (target == CurrentScreen::Gameplay && prev == CurrentScreen::SelectCourse))
             && self.state.screens.player_options_state.is_none()
+            && self.state.pending_stage.is_none()
         {
-            // Allow starting Gameplay directly from SelectMusic (Simply Love behavior) by
-            // constructing a PlayerOptions state from persisted profile/session defaults.
             if prev == CurrentScreen::SelectCourse {
-                if !self.start_course_run_from_selected() {
+                if !self.start_course_run_from_selected(StageLaunchTarget::Gameplay) {
                     warn!("Unable to start gameplay: selected course has no playable stages.");
                     return;
                 }
                 let color_index = self.state.screens.select_course_state.active_color_index;
-                if !self.prepare_player_options_for_course_stage(color_index, false) {
+                if !self.prepare_course_stage(color_index, false) {
                     warn!("Unable to prepare gameplay for the selected course stage.");
                 }
             } else {
-                let (song_arc, chart_steps_index, preferred_difficulty_index) = {
-                    let sm_state = &self.state.screens.select_music_state;
-                    let entry = sm_state.entries.get(sm_state.selected_index).unwrap();
-                    let song = match entry {
-                        select_music::MusicWheelEntry::Song(s) => s,
-                        _ => panic!("Cannot start gameplay or practice on a pack header"),
-                    };
-                    let play_style = profile::get_session_play_style();
-                    let (steps, pref) = match play_style {
-                        profile_data::PlayStyle::Versus | profile_data::PlayStyle::PumpVersus
-                        | profile_data::PlayStyle::Couple
-                        | profile_data::PlayStyle::PumpCouple
-                        | profile_data::PlayStyle::Routine
-                        | profile_data::PlayStyle::PumpRoutine => (
-                            [
-                                sm_state.selected_steps_index,
-                                sm_state.p2_selected_steps_index,
-                            ],
-                            [
-                                sm_state.preferred_difficulty_index,
-                                sm_state.p2_preferred_difficulty_index,
-                            ],
-                        ),
-                        profile_data::PlayStyle::Single
-                        | profile_data::PlayStyle::Double
-                        | profile_data::PlayStyle::PumpSingle
-                        | profile_data::PlayStyle::PumpDouble => (
-                            [sm_state.selected_steps_index; 2],
-                            [sm_state.preferred_difficulty_index; 2],
-                        ),
-                    };
-                    (song.clone(), steps, pref)
-                };
-                let color_index = self.state.screens.select_music_state.active_color_index;
-                self.state.screens.player_options_state = Some(player_options::init_for_gameplay(
-                    song_arc,
-                    chart_steps_index,
-                    preferred_difficulty_index,
-                    color_index,
-                    CurrentScreen::SelectMusic,
-                    None,
-                    noteskin_catalog_view(&self.dirs),
-                    crate::smx_config::smx_gif_catalog_view(),
-                    crate::heart_rate::devices_view(),
-                    crate::player_options::init_view(),
-                ));
+                let selection = self
+                    .take_ready_song_selection(StageLaunchTarget::Gameplay)
+                    .or_else(|| {
+                        select_music::selected_song_choice(&self.state.screens.select_music_state)
+                    })
+                    .expect("cannot start Gameplay or Practice without a selected song");
+                self.state.pending_stage = Some(self.stage_start_for_song_selection(selection));
             }
         }
         if target == CurrentScreen::PlayerOptions
             && let Some(state) = self.state.screens.player_options_state.as_mut()
         {
-            player_options::prepare_presentation(state, &self.asset_manager);
+            state.prepare(&self.asset_manager);
         }
     }
 
     fn sync_screen_color_index(&mut self, idx: i32) {
-        self.state.screens.menu_state.active_color_index = idx;
-        self.state.screens.select_profile_state.active_color_index = idx;
+        self.state.screens.menu_state.set_color_index(idx);
+        ActiveTheme::set_profile_picker_color_index(&mut self.state.screens.select_profile_state, idx);
         self.state.screens.select_style_state.active_color_index = idx;
         self.state.screens.select_play_mode_state.active_color_index = idx;
         self.state.screens.profile_load_state.active_color_index = idx;
@@ -9689,6 +9879,11 @@ impl App {
         target: CurrentScreen,
     ) -> Vec<Command> {
         let mut commands = Vec::new();
+        if target == CurrentScreen::PlayerOptions
+            && self.state.screens.player_options_state.is_some()
+        {
+            self.ui_sfx.play_cue(&mut self.audio, UiCue::OpenPlayerOptions);
+        }
         if matches!(target, CurrentScreen::Gameplay | CurrentScreen::Practice) {
             // The shared SRPG background is hidden for the whole stage. Clear
             // its key once on entry instead of taking its global mutex every
@@ -9716,44 +9911,44 @@ impl App {
                 .is_some_and(|gameplay| gameplay.should_finalize_stage_result())
             && let Some(mut gameplay) = self.state.screens.gameplay_state.take()
         {
-            crate::gameplay_runtime::exit(&mut gameplay);
+            crate::gameplay_runtime::exit(&mut gameplay, &mut self.state.screens.gameplay_telemetry);
             self.update_combo_carry_from_gameplay(&gameplay);
-            Self::execute_evaluation_score_runtime(&gameplay);
-            let stage = Self::gameplay_stage_result(&gameplay);
+            Self::execute_evaluation_score_runtime(&gameplay.stage, &gameplay.pack_group);
+            let stage = Self::gameplay_stage_result(&gameplay.stage);
             let failed =
                 stage_stats::all_players_failed(&stage, gameplay.setup.session.joined_sides);
             if self
                 .record_stage_result(stage, failed, &config::runtime::get(), true)
                 .is_some()
             {
-                self.state.session.course_stage_eval_pages.clear();
+                self.state.screens.course_evaluation.stages.clear();
             }
         }
         if target == CurrentScreen::Practice {
             self.audio.stop_music();
-            if let Some(mut po_state) = self.state.screens.player_options_state.take() {
+            if let Some((start, options_screen)) = self.take_stage_start() {
                 // Preserve the editor cursor/selection across a returning
                 // PlayerOptions->Practice trip and across an in-place Practice
                 // chart reload (Ctrl+Shift+R re-enters Practice from Practice).
                 let edit_snapshot = ((prev == CurrentScreen::PlayerOptions
-                    && po_state.return_screen == CurrentScreen::Practice)
+                    && start.return_screen == CurrentScreen::Practice)
                     || prev == CurrentScreen::Practice)
                     .then(|| {
                         self.state
                             .screens
                             .practice_state
                             .as_ref()
-                            .map(practice::edit_snapshot)
+                            .map(crate::gameplay_runtime::practice_edit_snapshot)
                     })
                     .flatten();
-                let song_arc = po_state.song.clone();
+                let song_arc = Arc::clone(&start.song);
                 let session = profile::get_session_snapshot();
                 let play_style = session.play_style;
                 let player_side = session.player_side;
                 let chart_plan = gameplay_chart_entry_plan(
                     &song_arc,
-                    po_state.chart_steps_index,
-                    po_state.chart_difficulty_index,
+                    start.options.chart_steps_index,
+                    start.chart_difficulty_index,
                     play_style,
                     player_side,
                 );
@@ -9766,10 +9961,7 @@ impl App {
                 self.state.play_input_policy = InputRoutePolicy::from_config(&cfg);
                 let global_offset_seconds = cfg.global_offset_seconds;
                 let pack_sync_offset_seconds =
-                    deadsync_simfile::runtime_cache::pack_sync_offset_for_song_config(
-                        song_arc.as_ref(),
-                        &cfg,
-                    );
+                    song_loading::pack_sync_offset_for_song(song_arc.as_ref(), &cfg);
                 let cabinet_light_plan = cabinet_light_plan(song_arc.as_ref(), chart_ixs[0]);
                 let mut requested_chart_ixs = chart_ixs.to_vec();
                 let light_payload_start = requested_chart_ixs.len();
@@ -9789,9 +9981,7 @@ impl App {
                             "Failed to load practice payload for '{}': {}",
                             song_arc.title, e
                         );
-                        player_options::prepare_presentation(&mut po_state, &self.asset_manager);
-                        self.commit_screen_change(CurrentScreen::PlayerOptions);
-                        self.state.screens.player_options_state = Some(po_state);
+                        self.recover_player_options(start, options_screen);
                         return commands;
                     }
                 };
@@ -9805,20 +9995,20 @@ impl App {
                     );
                     self.gameplay_lights.set_cabinet_chart(key, events);
                 }
-                let mut gameplay_charts = crate::gameplay_entry::take_player_charts(gameplay_song);
+                let mut gameplay_charts = take_player_charts(gameplay_song);
                 let payload_ms = payload_started.elapsed().as_secs_f64() * 1000.0;
 
                 if play_style.is_versus() {
                     self.state
                         .screens
                         .select_music_state
-                        .preferred_difficulty_index = po_state.chart_difficulty_index[0];
+                        .preferred_difficulty_index = start.chart_difficulty_index[0];
                     self.state.screens.select_music_state.selected_steps_index =
                         resolved_steps_index[0];
                     self.state
                         .screens
                         .select_music_state
-                        .p2_preferred_difficulty_index = po_state.chart_difficulty_index[1];
+                        .p2_preferred_difficulty_index = start.chart_difficulty_index[1];
                     self.state
                         .screens
                         .select_music_state
@@ -9828,56 +10018,50 @@ impl App {
                         .screens
                         .select_music_state
                         .preferred_difficulty_index =
-                        po_state.chart_difficulty_index[last_played_idx];
+                        start.chart_difficulty_index[last_played_idx];
                     self.state.screens.select_music_state.selected_steps_index =
                         resolved_steps_index[last_played_idx];
                 }
 
-                // Auto-switch CMod → the player's configured alternative for
-                // no-cmod charts (this play only; the persisted profile is
-                // untouched, so song select restores CMod).
-                let mut scroll_speeds = player_options::apply_no_cmod_alternative(
-                    &mut po_state,
-                    cfg.tournament.enabled && cfg.tournament.enforce_no_cmod,
-                );
-                let player_profiles = crate::player_options::gameplay_profiles(
-                    &po_state.player_options,
-                    &po_state.judgment_palette_ids,
-                    &po_state.heart_rate_device_ids,
+                let stage_options = start.options;
+                let music_rate = stage_options.music_rate;
+                let (player_profiles, scroll_speeds) = deadsync_profile_gameplay::stage_options::gameplay_profiles(
+                    crate::player_options::active_profiles(),
+                    &song_arc,
+                    stage_options,
                     cfg.tournament,
                     play_style,
-                    &mut scroll_speeds,
-                    true,
+                    false,
+                    cfg.enable_golf,
                 );
 
                 let mut gameplay_session = gameplay_session();
-                let mut gameplay_init_view = crate::gameplay_runtime::init_view(
-                    &cfg,
+                let presentation_init = gameplay_presentation_init(&player_profiles);
+                let presentation = self.practice_gameplay_presentation;
+                let mut gameplay_startup = crate::gameplay_runtime::prepare_startup(
                     lobby_views::refresh(),
-                    song_arc.as_ref(),
                     &charts,
-                    &gameplay_charts,
                     &player_profiles,
                     &gameplay_session,
                     &mut self.state.screens.gameplay_score_cursor,
                 );
-                let practice_runtime_view =
-                    crate::gameplay_runtime::practice_view(&cfg, &gameplay_init_view);
+                let practice_init =
+                    crate::gameplay_runtime::practice_init(&cfg, &presentation_init.hud);
                 let init_started = Instant::now();
                 let metrics = self.state.shell.metrics;
                 let viewport = gameplay_viewport(metrics);
                 let display_size = space::current_window_px();
-                let music_rate = po_state.music_rate;
-                let color_index = po_state.active_color_index;
+                let color_index = start.color_index;
                 let loading = SongLuaLoading::for_song(&song_arc, cfg.song_lua_mode, color_index);
                 let bake_progress = loading.as_ref().map(|loading| loading.progress.clone());
                 let has_song_lua = !song_arc.background_lua_changes.is_empty()
                     || !song_arc.foreground_lua_changes.is_empty();
                 let init_config = cfg.clone();
-                let init = move || -> Result<gameplay::State, String> {
+                let init = move || -> Result<GameplayState, String> {
                     space::set_current_metrics(metrics);
                     space::set_current_window_px(display_size.0, display_size.1);
                     let prepared_song_lua = crate::gameplay_entry::prepare_song_lua(
+                        SONG_LUA_MEDIA_PROBES,
                         &song_arc,
                         &charts,
                         std::array::from_fn(|p| &gameplay_charts[p].timing),
@@ -9895,45 +10079,61 @@ impl App {
                         init_config.song_lua_mode,
                         bake_progress,
                     );
-                    if crate::gameplay_entry::apply_song_lua_reload(
+                    if apply_song_lua_reload(
                         &song_arc, &mut charts, &mut gameplay_charts, &prepared_song_lua,
-                        &mut gameplay_session, init_config.global_offset_seconds,
+                        &mut gameplay_session,
+                        |song, indices| {
+                            song_loading::load_gameplay_charts(
+                                song, indices, init_config.global_offset_seconds,
+                            )
+                        },
                     )? {
-                        crate::gameplay_runtime::refresh_chart_view(
-                            &mut gameplay_init_view, &init_config, &song_arc, &charts,
-                            &gameplay_charts, &player_profiles, &gameplay_session,
+                        crate::gameplay_runtime::refresh_chart_scores(
+                            &mut gameplay_startup, &charts, &player_profiles, &gameplay_session,
                         );
                     }
-                    let gs = gameplay::init(
-                        song_arc,
+                    let (mut prepared, scene) = prepare_gameplay_stage(GameplayStageInput {
+                        song: song_arc,
                         charts,
                         gameplay_charts,
                         viewport,
-                        gameplay_session,
-                        gameplay_config_from_config(&init_config),
-                        color_index,
+                        session: gameplay_session,
+                        config: gameplay_config_from_config(&init_config),
+                        active_color_index: color_index,
                         music_rate,
-                        scroll_speeds,
+                        scroll_speed: scroll_speeds,
                         player_profiles,
-                        None,
-                        None,
-                        Some(Arc::from("Practice Mode")),
-                        Arc::from("PRACTICE MODE"),
-                        Some(LeadInTiming {
+                        replay_edges: None,
+                        replay_offsets: None,
+                        lead_in_timing: Some(LeadInTiming {
                             min_seconds_to_step: 0.0,
                             min_seconds_to_music: 0.0,
                         }),
+                        course_display_carry: None,
+                        course_display_totals: None,
+                        course_display_timing: None,
+                        course_modifiers: None,
+                        course_life_config: [deadsync_gameplay::CourseLifeConfig::Bar; MAX_PLAYERS],
+                        include_post_fail_passes: false,
+                        combo_carry: [0; MAX_PLAYERS],
+                        song_lua_data: prepared_song_lua,
+                        mini_indicator: std::mem::take(&mut gameplay_startup.mini_indicator),
+                    });
+                    prepared.resolve_song_backgrounds(init_config.random_background_mode);
+                    let view = GameplayStageView {
+                        intro: GameplayStageIntro::Practice,
+                        replay: None,
+                        course: None,
+                    };
+                    (presentation.prepare)(&mut prepared);
+                    let gs = crate::gameplay_runtime::present_stage(
+                        prepared,
+                        scene,
                         None,
-                        None,
-                        None,
-                        None,
-                        [deadsync_gameplay::CourseLifeConfig::Bar; MAX_PLAYERS],
-                        false,
-                        None,
-                        None,
-                        [0; MAX_PLAYERS],
-                        prepared_song_lua,
-                        gameplay_init_view,
+                        gameplay_startup,
+                        |stage, assets, scores| {
+                            (presentation.build)(stage, assets, &view, &init_config, Some(presentation_init), scores)
+                        },
                     );
                     Ok(gs)
                 };
@@ -9941,7 +10141,7 @@ impl App {
                     started: init_started,
                     payload_ms,
                     config: cfg,
-                    runtime: practice_runtime_view,
+                    init: practice_init,
                     edit_snapshot,
                 };
                 if has_song_lua {
@@ -9949,6 +10149,7 @@ impl App {
                     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                     std::thread::Builder::new()
                         .name("practice-song-lua-prepare".to_string())
+                        .stack_size(GAMEPLAY_PREPARE_STACK_BYTES)
                         .spawn(move || {
                             let _ = sender.send(init());
                         })
@@ -9957,6 +10158,8 @@ impl App {
                         receiver,
                         finish: PendingGameplayFinish::Practice(finish),
                         loading,
+                        stage_card: None,
+                        ready: None,
                     });
                 } else {
                     match init() {
@@ -9968,14 +10171,14 @@ impl App {
                     }
                 }
             } else {
-                panic!("Navigating to Practice without PlayerOptions state!");
+                panic!("Navigating to Practice without a stage selection!");
             }
         }
         if target == CurrentScreen::Gameplay {
             let retained_scene = self.pending_song_lua_reload.take();
             let lua_reload = retained_scene.is_some();
             let (retained_scene, held_inputs) = retained_scene.map_or_else(
-                || (None, gameplay::SongLuaHeldInputs::default()), |(scene, held)| (Some(scene), held));
+                || (None, deadsync_input::HeldCallbackInputs::default()), |(scene, held)| (Some(scene), held));
 
             self.audio.stop_music();
             if prev != CurrentScreen::Gameplay {
@@ -9985,31 +10188,27 @@ impl App {
             let mut course_display_carry = None;
             // The session cursor already points past the active stage. A Lua
             // screen replacement reloads that stage without recording it.
-            let mut entry_course = self.state.session.course_run.clone();
-            if lua_reload && let Some(course) = &mut entry_course {
-                course.next_stage_index = course.next_stage_index.saturating_sub(1);
-            }
-            let entry_course = entry_course.as_ref();
-            let course_display_totals = entry_course.map(|course| course.course_display_totals);
-            let course_display_timing = entry_course.map(course_display_timing_for_run);
+            let course_run = self.state.session.course_run.as_ref().map(|course| &course.run);
+            let entry_course = course_run.map(|run| run.entry(lua_reload));
+            let course_display_totals = course_run.map(|run| run.course_display_totals);
+            let course_display_timing = entry_course.map(CourseEntry::display_timing);
             let course_modifiers = entry_course
-                .and_then(CourseRunState::next_stage)
+                .and_then(CourseEntry::next_stage)
                 .map(|stage| Arc::<str>::from(stage.modifiers.as_str()));
             let course_life_config = entry_course.map_or(
                 [deadsync_gameplay::CourseLifeConfig::Bar; MAX_PLAYERS],
-                |course| {
-                    course_life_config_for_stage(
-                        course,
-                        profile::get_session_play_style().chart_type(),
-                    )
-                },
+                |entry| entry.life_config(profile::get_session_play_style().chart_type()),
             );
+            let lead_in_timing = entry_course.and_then(CourseEntry::lead_in_timing);
+            let course_intro = entry_course.map(|entry| {
+                (entry.stage_number(), entry.finite_stage_count())
+            });
             if prev == CurrentScreen::Gameplay
                 && !lua_reload
                 && self.state.session.course_run.is_some()
                 && let Some(gs) = self.state.screens.gameplay_state.as_mut()
             {
-                crate::gameplay_runtime::exit(gs);
+                crate::gameplay_runtime::exit(gs, &mut self.state.screens.gameplay_telemetry);
             }
             if prev == CurrentScreen::Gameplay
                 && !lua_reload
@@ -10019,63 +10218,64 @@ impl App {
                 self.update_combo_carry_from_gameplay(&gameplay_results);
                 course_display_carry = Some(gameplay_results.course_display_carry());
                 let color_idx = gameplay_results.active_color_index();
-                Self::execute_evaluation_score_runtime(&gameplay_results);
+                Self::execute_evaluation_score_runtime(&gameplay_results.stage, &gameplay_results.pack_group);
                 let config = config::runtime::get();
-                let stage = Self::gameplay_stage_result(&gameplay_results);
+                let stage = Self::gameplay_stage_result(&gameplay_results.stage);
+                let evaluation_stage = EvaluationStage::from_gameplay_result(&gameplay_results.stage.gameplay, &stage);
                 let failed = stage_stats::all_players_failed(
                     &stage,
                     gameplay_results.setup.session.joined_sides,
                 );
+                let stage_number = self.state.session.active_stage_number();
                 let _ = self.record_stage_result(stage.clone(), failed, &config, false);
-                let init_view = Self::evaluation_init_view(&gameplay_results, &stage, &config);
-                let mut eval_state = evaluation::init(init_view);
-                eval_state.active_color_index = color_idx;
-                eval_state.return_to_course = true;
-                eval_state.auto_advance_seconds = None;
-                self.state.session.course_stage_eval_pages.push(eval_state);
+                let (init_view, context) =
+                    Self::evaluation_entry(&gameplay_results, &stage, stage_number, &config);
+                let overview = evaluation_views::prepare_overview(
+                    self.state.screens.stage_presentation.evaluation_overview().is_some(),
+                    &init_view.score_info,
+                    init_view.routine_shared_score_percent,
+                    init_view.stage_number,
+                    context.play_style,
+                    context.player_side,
+                );
+                let capture = EvaluationCapture::from_scores(&init_view.score_info);
+                let eval_state = ActiveTheme::init_evaluation(init_view, context, color_idx);
+                self.state.screens.course_evaluation.stages.push(CourseEvaluationPage {
+                    view: eval_state,
+                    overview,
+                    stage: evaluation_stage,
+                    capture,
+                });
             }
 
-            let replay_pending =
-                select_music::take_pending_replay(&mut self.state.screens.select_music_state);
-            let replay_edges = replay_pending.as_ref().map(|payload| {
-                payload
-                    .replay
-                    .iter()
-                    .copied()
-                    .map(|e| ReplayInputEdge {
-                        lane_index: e.lane_index,
-                        pressed: e.pressed,
-                        source: e.source,
-                        event_music_time_ns: e.event_music_time_ns,
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let replay_offsets = replay_pending.as_ref().map(|payload| ReplayOffsetSnapshot {
-                beat0_time_ns: payload.replay_beat0_time_ns,
-            });
-            let replay_status_text = replay_pending.as_ref().map(|payload| {
-                Arc::<str>::from(format!(
-                    "Autoplay - {} {:.2}%",
-                    payload.name,
-                    payload.score / 100.0
-                ))
-            });
-            if let Some(mut po_state) = self.state.screens.player_options_state.take() {
-                let song_arc = po_state.song.clone();
+            if let Some((mut start, options_screen)) = self.take_stage_start() {
+                let (replay_edges, replay_offsets, replay) =
+                    if let Some(mut replay) = start.replay.take() {
+                        let view = GameplayReplayView {
+                            name: std::mem::take(&mut replay.name),
+                            score_10000: replay.score,
+                        };
+                        let (edges, offsets) =
+                            deadsync_profile_gameplay::stage_replay::prepare_stage_replay(replay);
+                        (Some(edges), Some(offsets), Some(view))
+                    } else {
+                        (None, None, None)
+                    };
+                let song_arc = Arc::clone(&start.song);
                 let session = profile::get_session_snapshot();
                 let play_style = session.play_style;
                 let player_side = session.player_side;
                 let chart_plan = gameplay_chart_entry_plan(
                     &song_arc,
-                    po_state.chart_steps_index,
-                    po_state.chart_difficulty_index,
+                    start.options.chart_steps_index,
+                    start.chart_difficulty_index,
                     play_style,
                     player_side,
                 );
                 let last_played_commands = gameplay_last_played_commands(
                     song_arc.as_ref(),
                     &chart_plan,
-                    po_state.chart_difficulty_index,
+                    start.chart_difficulty_index,
                     play_style,
                     player_side,
                 );
@@ -10089,10 +10289,7 @@ impl App {
                 self.state.play_input_policy = InputRoutePolicy::from_config(&cfg);
                 let global_offset_seconds = cfg.global_offset_seconds;
                 let pack_sync_offset_seconds =
-                    deadsync_simfile::runtime_cache::pack_sync_offset_for_song_config(
-                        song_arc.as_ref(),
-                        &cfg,
-                    );
+                    song_loading::pack_sync_offset_for_song(song_arc.as_ref(), &cfg);
                 let cabinet_light_plan = cabinet_light_plan(song_arc.as_ref(), chart_ixs[0]);
                 let cabinet_light_key = cabinet_light_plan.as_ref().map(|plan| {
                     cabinet_light_key(
@@ -10188,12 +10385,7 @@ impl App {
                                     "Failed to load gameplay payload for '{}': {}",
                                     song_arc.title, e
                                 );
-                                player_options::prepare_presentation(
-                                    &mut po_state,
-                                    &self.asset_manager,
-                                );
-                                self.commit_screen_change(CurrentScreen::PlayerOptions);
-                                self.state.screens.player_options_state = Some(po_state);
+                                self.recover_player_options(start, options_screen);
                                 return commands;
                             }
                         }
@@ -10210,7 +10402,7 @@ impl App {
                     } else {
                         self.gameplay_lights.clear();
                     }
-                    crate::gameplay_entry::take_player_charts(gameplay_song)
+                    take_player_charts(gameplay_song)
                 };
                 let payload_ms = preloaded_payload_ms
                     .unwrap_or_else(|| payload_started.elapsed().as_secs_f64() * 1000.0);
@@ -10220,13 +10412,13 @@ impl App {
                     self.state
                         .screens
                         .select_music_state
-                        .preferred_difficulty_index = po_state.chart_difficulty_index[0];
+                        .preferred_difficulty_index = start.chart_difficulty_index[0];
                     self.state.screens.select_music_state.selected_steps_index =
                         resolved_steps_index[0];
                     self.state
                         .screens
                         .select_music_state
-                        .p2_preferred_difficulty_index = po_state.chart_difficulty_index[1];
+                        .p2_preferred_difficulty_index = start.chart_difficulty_index[1];
                     self.state
                         .screens
                         .select_music_state
@@ -10236,88 +10428,50 @@ impl App {
                         .screens
                         .select_music_state
                         .preferred_difficulty_index =
-                        po_state.chart_difficulty_index[last_played_idx];
+                        start.chart_difficulty_index[last_played_idx];
                     self.state.screens.select_music_state.selected_steps_index =
                         resolved_steps_index[last_played_idx];
                 }
 
-                // Auto-switch CMod → the player's configured alternative for
-                // no-cmod charts (this play only; the persisted profile is
-                // untouched, so song select restores CMod). Replays must
-                // reproduce the recorded scroll speed, so skip the swap there.
                 commands.extend(last_played_commands);
-                let mut scroll_speeds = if replay_pending.is_none() {
-                    player_options::apply_no_cmod_alternative(
-                        &mut po_state,
-                        cfg.tournament.enabled && cfg.tournament.enforce_no_cmod,
-                    )
-                } else {
-                    let to_scroll_speed = |m: &player_options::SpeedMod| match m.mod_type {
-                        player_options::SpeedModType::X => ScrollSpeedSetting::XMod(m.value),
-                        player_options::SpeedModType::C => ScrollSpeedSetting::CMod(m.value),
-                        player_options::SpeedModType::M => ScrollSpeedSetting::MMod(m.value),
-                    };
-                    [
-                        to_scroll_speed(&po_state.speed_mod[0]),
-                        to_scroll_speed(&po_state.speed_mod[1]),
-                    ]
-                };
 
-                let color_index = po_state.active_color_index;
-                let lead_in_timing = entry_course.and_then(|course| {
-                    (course.next_stage_index > 0).then_some(LeadInTiming {
-                        min_seconds_to_step: COURSE_MIN_SECONDS_TO_STEP_NEXT_SONG,
-                        min_seconds_to_music: COURSE_MIN_SECONDS_TO_MUSIC_NEXT_SONG,
-                    })
-                });
-                let (course_display_info, course_banner_path) = self
+                let color_index = start.color_index;
+                let course = self
                     .state
                     .session
                     .course_run
                     .as_ref()
-                    .map_or((None, None), |course| {
-                        (
-                            Some(gameplay::CourseDisplayInfo {
-                                name: Arc::from(course.name.as_str()),
-                            }),
-                            course.banner_path.clone(),
-                        )
-                    });
-                let stage_intro_text: Arc<str> = if let Some(course) = entry_course
-                {
-                    let stage_num = course.next_stage_index.saturating_add(1);
-                    if course.course_type == deadsync_theme::views::CourseTypeView::Endless {
-                        Arc::from(format!("STAGE {stage_num}"))
-                    } else {
-                        let total = course.stages.len().max(1);
-                        Arc::from(format!("STAGE {stage_num} / {total}"))
-                    }
+                    .map(|course| Arc::clone(&course.song));
+                let intro = if let Some((number, total)) = course_intro {
+                    GameplayStageIntro::Course { number, total }
                 } else if cfg.keyboard_features && self.state.session.gameplay_restart_count > 0 {
-                    Arc::from(format!(
-                        "RESTART {}",
-                        self.state.session.gameplay_restart_count
-                    ))
+                    GameplayStageIntro::Restart(self.state.session.gameplay_restart_count)
                 } else {
-                    deadsync_simfile::event_intro::gameplay_event_intro_text(song_arc.as_ref())
+                    GameplayStageIntro::Song {
+                        round: (!cfg.coin.event_mode())
+                            .then(|| self.state.session.active_stage_number()),
+                        event_name: deadsync_simfile::event_intro::song_event_name(&song_arc)
+                            .map(Arc::from),
+                    }
                 };
                 let combo_carry = self.state.session.combo_carry;
-                let player_profiles = crate::player_options::gameplay_profiles(
-                    &po_state.player_options,
-                    &po_state.judgment_palette_ids,
-                    &po_state.heart_rate_device_ids,
+                let stage_options = start.options;
+                let music_rate = stage_options.music_rate;
+                let (player_profiles, scroll_speeds) = deadsync_profile_gameplay::stage_options::gameplay_profiles(
+                    crate::player_options::active_profiles(),
+                    &song_arc,
+                    stage_options,
                     cfg.tournament,
                     play_style,
-                    &mut scroll_speeds,
-                    // Replays reproduce each participant's recorded options.
-                    replay_pending.is_none(),
+                    replay_offsets.is_some(),
+                    cfg.enable_golf,
                 );
                 let mut gameplay_session = gameplay_session();
-                let mut gameplay_init_view = crate::gameplay_runtime::init_view(
-                    &cfg,
+                let presentation_init = gameplay_presentation_init(&player_profiles);
+                let presentation = self.gameplay_presentation;
+                let mut gameplay_startup = crate::gameplay_runtime::prepare_startup(
                     self.gameplay_lobby.refresh_now(),
-                    song_arc.as_ref(),
                     &charts,
-                    &gameplay_charts,
                     &player_profiles,
                     &gameplay_session,
                     &mut self.state.screens.gameplay_score_cursor,
@@ -10333,7 +10487,6 @@ impl App {
                         .any(|change| change.path.is_file());
                 let viewport = gameplay_viewport(self.state.shell.metrics);
                 let gameplay_config = gameplay_config_from_config(&cfg);
-                let music_rate = po_state.music_rate;
                 let video_renderer = cfg.video_renderer;
                 let song_lua_prepared = prepared_song_lua.is_some();
                 let init_config = cfg.clone();
@@ -10350,6 +10503,9 @@ impl App {
                 let (pixel_width, pixel_height) = space::current_window_px();
                 let display_aspect_ratio = finish.config.display_aspect_ratio;
                 let song_lua_mode = finish.config.song_lua_mode;
+                let stage_card = (!lua_reload && !finish.restart)
+                    .then(|| self.begin_stage_card(finish.config.coin, &song_arc, music_rate))
+                    .flatten();
                 let loading = if !lua_reload && !song_lua_prepared {
                     SongLuaLoading::for_song(&song_arc, song_lua_mode, color_index)
                 } else {
@@ -10366,6 +10522,7 @@ impl App {
                     } else {
                         prepared_song_lua.unwrap_or_else(|| {
                         crate::gameplay_entry::prepare_song_lua(
+                            SONG_LUA_MEDIA_PROBES,
                             &song_arc,
                             &charts,
                             std::array::from_fn(|p| &gameplay_charts[p].timing),
@@ -10385,30 +10542,32 @@ impl App {
                         )
                         })
                     };
-                    if crate::gameplay_entry::apply_song_lua_reload(
+                    if apply_song_lua_reload(
                         &song_arc, &mut charts, &mut gameplay_charts, &prepared_song_lua,
-                        &mut gameplay_session, gameplay_config.global_offset_seconds,
+                        &mut gameplay_session,
+                        |song, indices| {
+                            song_loading::load_gameplay_charts(
+                                song, indices, gameplay_config.global_offset_seconds,
+                            )
+                        },
                     )? {
-                        crate::gameplay_runtime::refresh_chart_view(
-                            &mut gameplay_init_view, &init_config, &song_arc, &charts,
-                            &gameplay_charts, &player_profiles, &gameplay_session,
+                        crate::gameplay_runtime::refresh_chart_scores(
+                            &mut gameplay_startup, &charts, &player_profiles, &gameplay_session,
                         );
                     }
-                    let mut state = gameplay::init(
-                        song_arc,
+                    let (mut prepared, scene) = prepare_gameplay_stage(GameplayStageInput {
+                        song: song_arc,
                         charts,
                         gameplay_charts,
                         viewport,
-                        gameplay_session,
-                        gameplay_config,
-                        color_index,
+                        session: gameplay_session,
+                        config: gameplay_config,
+                        active_color_index: color_index,
                         music_rate,
-                        scroll_speeds,
+                        scroll_speed: scroll_speeds,
                         player_profiles,
                         replay_edges,
                         replay_offsets,
-                        replay_status_text,
-                        stage_intro_text,
                         lead_in_timing,
                         course_display_carry,
                         course_display_totals,
@@ -10416,20 +10575,32 @@ impl App {
                         course_modifiers,
                         course_life_config,
                         include_post_fail_passes,
-                        course_display_info,
-                        course_banner_path,
                         combo_carry,
-                        prepared_song_lua,
-                        gameplay_init_view,
+                        song_lua_data: prepared_song_lua,
+                        mini_indicator: std::mem::take(&mut gameplay_startup.mini_indicator),
+                    });
+                    prepared.resolve_song_backgrounds(init_config.random_background_mode);
+                    let course_title = course.as_ref().map(|course| course.title.as_str());
+                    let view = GameplayStageView { intro, replay, course: course.clone() };
+                    (presentation.prepare)(&mut prepared);
+                    let mut state = crate::gameplay_runtime::present_stage(
+                        prepared,
+                        scene,
+                        course_title,
+                        gameplay_startup,
+                        |stage, assets, scores| {
+                            (presentation.build)(stage, assets, &view, &init_config, Some(presentation_init), scores)
+                        },
                     );
-                    state.restore_song_lua_held_inputs(held_inputs);
+                    state.song_lua.restore_held_inputs(held_inputs);
                     Ok(state)
                 };
-                if lua_reload || (has_song_lua && !song_lua_prepared) {
+                if stage_card.is_some() || lua_reload || (has_song_lua && !song_lua_prepared) {
                     self.state.screens.gameplay_state = None;
                     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                     std::thread::Builder::new()
                         .name("song-lua-prepare".to_string())
+                        .stack_size(GAMEPLAY_PREPARE_STACK_BYTES)
                         .spawn(move || {
                             let _ = sender.send(init());
                         })
@@ -10438,6 +10609,8 @@ impl App {
                         receiver,
                         finish: PendingGameplayFinish::Gameplay(finish),
                         loading,
+                        stage_card,
+                        ready: None,
                     });
                 } else {
                     match init() {
@@ -10454,14 +10627,14 @@ impl App {
                     }
                 }
             } else {
-                panic!("Navigating to Gameplay without PlayerOptions state!");
+                panic!("Navigating to Gameplay without a stage selection!");
             }
         }
 
         if target == CurrentScreen::Evaluation {
             let config = config::runtime::get();
             if let Some(gs) = self.state.screens.gameplay_state.as_mut() {
-                crate::gameplay_runtime::exit(gs);
+                crate::gameplay_runtime::exit(gs, &mut self.state.screens.gameplay_telemetry);
             }
             let gameplay_results = self.state.screens.gameplay_state.take();
             if let Some(gs) = gameplay_results.as_ref() {
@@ -10470,25 +10643,34 @@ impl App {
             if let (Some(backend), Some(gs)) = (self.backend.as_mut(), gameplay_results.as_ref())
                 && let Some(path) = gs.song().banner_path.as_ref()
             {
-                media_cache::ensure_banner_texture(&mut self.asset_manager, backend, path);
+                media_cache::ensure_banner_texture(
+                    &mut self.asset_manager, backend, path, banner_cache_options,
+                );
             }
             let color_idx = gameplay_results.as_ref().map_or(
-                self.state.screens.evaluation_state.active_color_index,
+                ActiveTheme::evaluation_color_index(&self.state.screens.evaluation_state),
                 |gs| gs.gameplay.active_color_index(),
             );
             if let Some(gameplay) = gameplay_results.as_ref() {
-                Self::execute_evaluation_score_runtime(gameplay);
+                Self::execute_evaluation_score_runtime(&gameplay.stage, &gameplay.pack_group);
             }
             let in_course_run = self.state.session.course_run.is_some();
-            let (init_view, failed, completed_course) = if let Some(gameplay) =
+            self.state.screens.evaluation_origin = if in_course_run {
+                EvaluationOrigin::Course
+            } else {
+                EvaluationOrigin::Song
+            };
+            let ((init_view, context), evaluation_stage, failed, completed_course) = if let Some(gameplay) =
                 gameplay_results.as_ref()
             {
-                let stage = Self::gameplay_stage_result(gameplay);
+                let stage = Self::gameplay_stage_result(&gameplay.stage);
                 let failed =
                     stage_stats::all_players_failed(&stage, gameplay.setup.session.joined_sides);
+                let stage_number = self.state.session.active_stage_number();
                 let completed = self.record_stage_result(stage.clone(), failed, &config, true);
                 (
-                    Self::evaluation_init_view(gameplay, &stage, &config),
+                    Self::evaluation_entry(gameplay, &stage, stage_number, &config),
+                    EvaluationStage::from_gameplay_result(&gameplay.stage.gameplay, &stage),
                     failed,
                     completed,
                 )
@@ -10497,27 +10679,41 @@ impl App {
                 if completed.is_some() {
                     self.state.coin.record_course_stage();
                 }
-                (EvaluationInitView::default(), false, completed)
+                ((Default::default(), Default::default()), None, false, completed)
             };
-            self.state.screens.evaluation_state = evaluation::init(init_view);
-            self.state.screens.evaluation_state.active_color_index = color_idx;
-            self.state.screens.evaluation_state.return_to_course = in_course_run;
-            self.state.screens.evaluation_state.auto_advance_seconds = None;
+            self.state.screens.evaluation_overview = evaluation_views::prepare_overview(
+                self.state.screens.stage_presentation.evaluation_overview().is_some(),
+                &init_view.score_info,
+                init_view.routine_shared_score_percent,
+                init_view.stage_number,
+                context.play_style,
+                context.player_side,
+            );
+            self.state.screens.evaluation_capture = EvaluationCapture::from_scores(&init_view.score_info);
+            self.state.screens.evaluation_state =
+                ActiveTheme::init_evaluation(init_view, context, color_idx);
+            self.state.screens.evaluation_stage = evaluation_stage;
             let session_elapsed = self.state.session.session_start_time.map_or(0.0, |start| {
                 Instant::now().duration_since(start).as_secs_f32()
             });
             let gameplay_elapsed =
                 stage_stats::total_stage_duration_seconds(&self.state.session.played_stages);
-            evaluation::sync_elapsed(
+            ActiveTheme::sync_evaluation_elapsed(
                 &mut self.state.screens.evaluation_state,
                 session_elapsed,
                 gameplay_elapsed,
             );
             if in_course_run && gameplay_results.is_some() {
                 self.state
-                    .session
-                    .course_stage_eval_pages
-                    .push(self.state.screens.evaluation_state.clone());
+                    .screens
+                    .course_evaluation
+                    .stages
+                    .push(CourseEvaluationPage {
+                        view: self.state.screens.evaluation_state.clone(),
+                        overview: self.state.screens.evaluation_overview.clone(),
+                        stage: self.state.screens.evaluation_stage.clone(),
+                        capture: self.state.screens.evaluation_capture,
+                    });
             }
             self.finalize_entered_evaluation(&config, failed, completed_course);
             self.evaluation_policy = evaluation_views::EvaluationFramePolicy::from_config(&config);
@@ -10533,7 +10729,9 @@ impl App {
                 CurrentScreen::SelectCourse => {
                     self.state.screens.select_course_state.active_color_index
                 }
-                CurrentScreen::Evaluation => self.state.screens.evaluation_state.active_color_index,
+                CurrentScreen::Evaluation => ActiveTheme::evaluation_color_index(
+                    &self.state.screens.evaluation_state,
+                ),
                 _ => {
                     self.state
                         .screens
@@ -10555,10 +10753,20 @@ impl App {
             let display_stages = self
                 .post_select_display_stages(config::runtime::get().show_course_individual_scores)
                 .into_owned();
+            if let Some(ending) = self.state.screens.session_end.as_mut() {
+                let session = profile::get_session_snapshot();
+                ending.enter_summary(&display_stages, return_to, deadsync_theme::select_music::SessionStyleView {
+                    double: session.play_style.is_double(),
+                    versus: session.play_style.is_versus(),
+                    primary_side: profile_data::player_side_index(session.player_side),
+                });
+            }
             if let Some(backend) = self.backend.as_mut() {
                 for stage in display_stages.iter() {
                     if let Some(path) = stage.song.banner_path.as_ref() {
-                        media_cache::ensure_banner_texture(&mut self.asset_manager, backend, path);
+                        media_cache::ensure_banner_texture(
+                            &mut self.asset_manager, backend, path, banner_cache_options,
+                        );
                     }
                 }
             }
@@ -10578,27 +10786,44 @@ impl App {
                 CurrentScreen::SelectCourse => {
                     self.state.screens.select_course_state.active_color_index
                 }
-                CurrentScreen::Evaluation => self.state.screens.evaluation_state.active_color_index,
+                CurrentScreen::Evaluation => ActiveTheme::evaluation_color_index(
+                    &self.state.screens.evaluation_state,
+                ),
                 _ => self.state.screens.initials_state.active_color_index,
             };
             let display_stages = self
                 .post_select_display_stages(config::runtime::get().show_course_individual_scores)
                 .into_owned();
-            self.state.screens.initials_state =
-                initials::init(crate::post_song::initials_runtime_view(&display_stages));
+            let runtime = crate::post_song::initials_runtime_view(&display_stages);
+            if let Some(ending) = self.state.screens.session_end.as_mut() {
+                let records = crate::post_song::name_entry_records(&display_stages, &runtime);
+                ending.enter_names(
+                    runtime.players.each_ref().map(|player| player.name_entry_eligible),
+                    runtime.players.each_ref().map(|player| player.player_initials.as_str()),
+                    runtime.play_style.is_pump(),
+                    matches!(runtime.play_style, profile_data::PlayStyle::Double | profile_data::PlayStyle::PumpDouble),
+                    records,
+                );
+            }
+            self.state.screens.initials_state = initials::init(runtime);
             self.state.screens.initials_state.active_color_index = color_idx;
             initials::set_highscore_lists(&mut self.state.screens.initials_state, &display_stages);
 
             if let Some(backend) = self.backend.as_mut() {
                 for stage in display_stages.iter() {
                     if let Some(path) = stage.song.banner_path.as_ref() {
-                        media_cache::ensure_banner_texture(&mut self.asset_manager, backend, path);
+                        media_cache::ensure_banner_texture(
+                            &mut self.asset_manager, backend, path, banner_cache_options,
+                        );
                     }
                 }
             }
         }
 
         if target == CurrentScreen::GameOver {
+            if let Some(ending) = self.state.screens.session_end.as_mut() {
+                ending.enter_game_over();
+            }
             let color_idx = match prev {
                 CurrentScreen::Initials => self.state.screens.initials_state.active_color_index,
                 CurrentScreen::EvaluationSummary => {
@@ -10613,7 +10838,9 @@ impl App {
                 CurrentScreen::SelectCourse => {
                     self.state.screens.select_course_state.active_color_index
                 }
-                CurrentScreen::Evaluation => self.state.screens.evaluation_state.active_color_index,
+                CurrentScreen::Evaluation => ActiveTheme::evaluation_color_index(
+                    &self.state.screens.evaluation_state,
+                ),
                 _ => self.state.screens.gameover_state.active_color_index,
             };
             self.state.screens.gameover_state =
@@ -10622,7 +10849,7 @@ impl App {
         }
 
         if target == CurrentScreen::SelectMusic {
-            self.state.session.clear_course_runtime();
+            self.state.clear_course_runtime();
             self.begin_play_session();
             deadsync_online::requestline::sync_library_if_needed();
             let profile_session = profile::get_session_snapshot();
@@ -10636,6 +10863,7 @@ impl App {
 
             match prev {
                 CurrentScreen::PlayerOptions => {
+                    select_music::release_chance_lock(&mut self.state.screens.select_music_state);
                     select_music::sync_profile_picker(
                         &mut self.state.screens.select_music_state,
                         crate::local_profiles::picker_view(),
@@ -10647,6 +10875,7 @@ impl App {
                         .preferred_difficulty_index = preferred;
 
                     if let Some(po) = self.state.screens.player_options_state.as_ref() {
+                        let po = po.selection();
                         match profile_session.play_style {
                             profile_data::PlayStyle::Versus
                             | profile_data::PlayStyle::PumpVersus
@@ -10655,19 +10884,19 @@ impl App {
                             | profile_data::PlayStyle::Routine
                             | profile_data::PlayStyle::PumpRoutine => {
                                 self.state.screens.select_music_state.selected_steps_index =
-                                    po.chart_steps_index[0];
+                                    po.steps[0];
                                 self.state
                                     .screens
                                     .select_music_state
-                                    .p2_selected_steps_index = po.chart_steps_index[1];
+                                    .p2_selected_steps_index = po.steps[1];
                                 self.state
                                     .screens
                                     .select_music_state
-                                    .preferred_difficulty_index = po.chart_difficulty_index[0];
+                                    .preferred_difficulty_index = po.preferred[0];
                                 self.state
                                     .screens
                                     .select_music_state
-                                    .p2_preferred_difficulty_index = po.chart_difficulty_index[1];
+                                    .p2_preferred_difficulty_index = po.preferred[1];
                             }
                             profile_data::PlayStyle::Single
                             | profile_data::PlayStyle::Double
@@ -10676,11 +10905,11 @@ impl App {
                                 let idx =
                                     profile_data::player_side_index(profile_session.player_side);
                                 self.state.screens.select_music_state.selected_steps_index =
-                                    po.chart_steps_index[idx];
+                                    po.steps[idx];
                                 self.state
                                     .screens
                                     .select_music_state
-                                    .preferred_difficulty_index = po.chart_difficulty_index[idx];
+                                    .preferred_difficulty_index = po.preferred[idx];
                             }
                         }
                     }
@@ -10688,12 +10917,8 @@ impl App {
                     let desired_steps_index =
                         self.state.screens.select_music_state.selected_steps_index;
 
-                    if let Some(select_music::MusicWheelEntry::Song(song)) = self
-                        .state
-                        .screens
-                        .select_music_state
-                        .entries
-                        .get(self.state.screens.select_music_state.selected_index)
+                    if let Some(song) =
+                        select_music::focused_song(&self.state.screens.select_music_state)
                     {
                         let chart_type = profile_session.play_style.chart_type();
                         if song
@@ -10806,86 +11031,40 @@ impl App {
             // render immediately on entry (no initial debounce delay).
             select_music::prime_displayed_chart_data(&mut self.state.screens.select_music_state);
 
+            let state = &self.state.screens.select_music_state;
+            let song = select_music::focused_song(state);
             // Load the selected entry's banner during the fade-in so it appears immediately.
-            let banner_path = wheel_banner_path(
-                self.state
-                    .screens
-                    .select_music_state
-                    .entries
-                    .get(self.state.screens.select_music_state.selected_index),
+            let banner_path = song.map_or_else(
+                || wheel_banner_path(state.entries.get(state.selected_index)),
+                |song| song.banner_path.clone(),
             );
             commands.push(Command::SetBanner(banner_path));
-            let cdtitle_path = match self
-                .state
-                .screens
-                .select_music_state
-                .entries
-                .get(self.state.screens.select_music_state.selected_index)
-            {
-                Some(select_music::MusicWheelEntry::Song(song)) => song.cdtitle_path.clone(),
-                _ => None,
-            };
-            commands.push(Command::SetCdTitle(cdtitle_path));
+            commands.push(Command::SetCdTitle(
+                song.and_then(|song| song.cdtitle_path.clone()),
+            ));
 
             // Pre-render the density graph during the fade-in so the panel isn't blank on entry.
-            let chart_to_graph = match self
-                .state
-                .screens
-                .select_music_state
-                .entries
-                .get(self.state.screens.select_music_state.selected_index)
-            {
-                Some(select_music::MusicWheelEntry::Song(song)) => {
-                    let chart_type = profile_session.play_style.chart_type();
-                    song.chart_for_steps_index(
-                        chart_type,
-                        self.state.screens.select_music_state.selected_steps_index,
-                    )
-                    .map(|c| DensityGraphSource {
-                        max_nps: c.max_nps,
-                        measure_nps_vec: c.measure_nps_vec.clone(),
-                        measure_seconds_vec: c.measure_seconds_vec.clone(),
-                        first_second: c.first_second,
-                        last_second: song.precise_last_second(),
-                    })
-                }
-                _ => None,
+            let chart_type = profile_session.play_style.chart_type();
+            let chart_to_graph = |steps_index| {
+                let song = song?;
+                let chart = song.chart_for_steps_index(chart_type, steps_index)?;
+                Some(DensityGraphSource {
+                    max_nps: chart.max_nps,
+                    measure_nps_vec: chart.measure_nps_vec.clone(),
+                    measure_seconds_vec: chart.measure_seconds_vec.clone(),
+                    first_second: chart.first_second,
+                    last_second: song.precise_last_second(),
+                })
             };
             commands.push(Command::SetDensityGraph {
                 slot: DensityGraphSlot::SelectMusicP1,
-                chart_opt: chart_to_graph,
+                chart_opt: chart_to_graph(state.selected_steps_index),
             });
 
             if profile_session.play_style.is_versus() {
-                let chart_to_graph_p2 = match self
-                    .state
-                    .screens
-                    .select_music_state
-                    .entries
-                    .get(self.state.screens.select_music_state.selected_index)
-                {
-                    Some(select_music::MusicWheelEntry::Song(song)) => {
-                        let chart_type = profile_session.play_style.chart_type();
-                        song.chart_for_steps_index(
-                            chart_type,
-                            self.state
-                                .screens
-                                .select_music_state
-                                .p2_selected_steps_index,
-                        )
-                        .map(|c| DensityGraphSource {
-                            max_nps: c.max_nps,
-                            measure_nps_vec: c.measure_nps_vec.clone(),
-                            measure_seconds_vec: c.measure_seconds_vec.clone(),
-                            first_second: c.first_second,
-                            last_second: song.precise_last_second(),
-                        })
-                    }
-                    _ => None,
-                };
                 commands.push(Command::SetDensityGraph {
                     slot: DensityGraphSlot::SelectMusicP2,
-                    chart_opt: chart_to_graph_p2,
+                    chart_opt: chart_to_graph(state.p2_selected_steps_index),
                 });
             }
 
@@ -10902,8 +11081,8 @@ impl App {
                 .as_ref()
                 .map(|course| {
                     (
-                        course.path.clone(),
-                        Some(course.course_difficulty_name.clone()),
+                        course.run.path.clone(),
+                        Some(course.run.course_difficulty_name.clone()),
                     )
                 })
                 .or_else(|| {
@@ -10918,7 +11097,7 @@ impl App {
                             )
                         })
                 });
-            self.state.session.clear_course_runtime();
+            self.state.clear_course_runtime();
             self.begin_play_session();
 
             match prev {
@@ -10931,7 +11110,7 @@ impl App {
                     let current_color_index =
                         self.state.screens.select_course_state.active_color_index;
                     self.state.screens.select_course_state =
-                        select_course::init(crate::profile_load::select_course_init_view());
+                        crate::profile_load::prepare_course_screen();
                     self.state.screens.select_course_state.active_color_index = current_color_index;
                     select_course::trigger_immediate_refresh(
                         &mut self.state.screens.select_course_state,
@@ -10964,7 +11143,7 @@ impl App {
 }
 
 impl ApplicationHandler<UserEvent> for App {
-    fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {
+    fn new_events(&mut self, _event_loop: &ActiveEventLoop) {
         self.state
             .shell
             .gameplay_input_trace
@@ -10981,8 +11160,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::GamepadSystem(ev) => {
                 if matches!(
                     &ev,
-                    deadlib_input_native::GpSystemEvent::Connected {
-                        backend: deadlib_input_native::PadBackend::Reflex,
+                    deadsync_input::devices::GamepadSystemEvent::Connected {
+                        backend: deadsync_input::devices::GamepadBackend::Reflex,
                         ..
                     }
                 ) {
@@ -11009,7 +11188,7 @@ impl ApplicationHandler<UserEvent> for App {
                         .show_message(message, Instant::now());
                 }
             }
-            UserEvent::Pad(ev) => {
+            UserEvent::Pad(ev, _delivery) => {
                 if !self.accepts_live_input() {
                     return;
                 }
@@ -11036,7 +11215,7 @@ impl ApplicationHandler<UserEvent> for App {
                         if !matches!(action, ThemeEffect::None)
                             && let Err(e) = self.handle_action(action, event_loop)
                         {
-                            log::error!("Failed to handle Mappings raw pad action: {e}");
+                            deadlib_log::error!("Failed to handle Mappings raw pad action: {e}");
                         }
                     }
                     RawPadScreenRoute::Input => {
@@ -11052,7 +11231,7 @@ impl ApplicationHandler<UserEvent> for App {
                         );
                     }
                     RawPadScreenRoute::Evaluation => {
-                        screens::evaluation::handle_raw_pad_event(
+                        ActiveTheme::handle_evaluation_raw_pad(
                             &mut self.state.screens.evaluation_state,
                             &ev,
                         );
@@ -11069,7 +11248,7 @@ impl ApplicationHandler<UserEvent> for App {
                         .note_pad_handler(gameplay_screen, elapsed_us_since(handled_started));
                 }
             }
-            UserEvent::Key(ev) => {
+            UserEvent::Key(ev, _delivery) => {
                 if !self.accepts_live_input() {
                     return;
                 }
@@ -11101,7 +11280,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        window_id: winit::window::WindowId,
+        window_id: deadlib_window::window::WindowId,
         event: WindowEvent,
     ) {
         let Some(window) = self.window.clone() else {
@@ -11173,23 +11352,15 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_redraw(&window, reason);
                 }
             }
-            WindowEvent::KeyboardInput {
-                event: key_event, ..
-            } => {
+            WindowEvent::KeyboardInput { event: key_event } => {
                 if !self.accepts_live_input() {
                     return;
                 }
-                if key_event.state == winit::event::ElementState::Pressed
-                    && let Some(text) = key_event.text.as_deref()
-                {
-                    let typed_by = match key_event.physical_key {
-                        winit::keyboard::PhysicalKey::Code(code) => Some(code),
-                        winit::keyboard::PhysicalKey::Unidentified(_) => None,
-                    };
-                    self.handle_key_text(event_loop, text, typed_by, key_event.repeat);
+                if key_event.pressed && let Some(text) = key_event.text {
+                    self.handle_key_text(event_loop, text, key_event.code, key_event.repeat);
                 }
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                self.handle_unix_window_keyboard_fallback(event_loop, &key_event);
+                self.handle_unix_window_keyboard(event_loop, &key_event);
             }
             WindowEvent::RedrawRequested => {
                 let redraw_started = Instant::now();
@@ -11203,7 +11374,6 @@ impl ApplicationHandler<UserEvent> for App {
                     redraw_request_reason,
                 );
             }
-            _ => {}
         }
     }
 
@@ -11215,7 +11385,7 @@ impl ApplicationHandler<UserEvent> for App {
             .shell
             .gameplay_input_trace
             .finish_batch_if_enabled(self.state.screens.current_screen);
-        match self.flush_due_input_events(event_loop) {
+        match self.flush_due_input_events(event_loop, true) {
             // Capped modes draw at the scheduler's deadline. Input is already
             // dispatched with its original timestamp and must not add an early frame.
             Ok(true) if self.redraw_interval_state(&window).interval.is_none() => {
@@ -11280,11 +11450,11 @@ pub fn init_paths(dirs: &AppDirs) -> Result<(), &'static str> {
     use deadsync_simfile::media::{BG_ANIMATIONS_DIR, RANDOM_MOVIES_DIR, SONG_MOVIES_DIR};
     let cwd = std::env::current_dir().ok();
     let media_roots = |name| dirs.media_roots(name, cwd.as_deref());
-    if let Err(error) = deadsync_updater::workshop::migrate(
+    if let Err(error) = crate::workshop::migrate(
         &dirs.workshop_dir(cwd.as_deref()),
         &media_roots("noteskin-packs"),
     ) {
-        log::warn!("Cannot relocate HURG-IIDX's Workshop: {error}");
+        deadlib_log::warn!("Cannot relocate HURG-IIDX's Workshop: {error}");
     }
     deadsync_config::runtime::init_paths(dirs.config_path(), dirs.judgment_palettes_path())?;
     deadsync_assets::init_paths(dirs.asset_paths(cwd.as_deref()))?;
@@ -11293,15 +11463,18 @@ pub fn init_paths(dirs: &AppDirs) -> Result<(), &'static str> {
         dirs.default_player_options_path(),
         dirs.pad_config_path(),
     )?;
-    deadsync_simfile::app_runtime::init_paths(deadsync_simfile::app_runtime::ScanPaths {
-        song_cache: dirs.song_cache_dir(),
-        extra_songs: dirs.extra_song_roots(),
-        extra_courses: dirs.extra_course_roots(),
-        autogen_courses: dirs.courses_dir(),
-        song_movies: media_roots(SONG_MOVIES_DIR),
-        random_movies: media_roots(RANDOM_MOVIES_DIR),
-        bg_animations: media_roots(BG_ANIMATIONS_DIR),
-    })?;
+    deadsync_simfile::app_runtime::init_paths(
+        deadsync_simfile::app_runtime::ScanPaths {
+            song_cache: dirs.song_cache_dir(),
+            extra_songs: dirs.extra_song_roots(),
+            extra_courses: dirs.extra_course_roots(),
+            autogen_courses: dirs.courses_dir(),
+            song_movies: media_roots(SONG_MOVIES_DIR),
+            random_movies: media_roots(RANDOM_MOVIES_DIR),
+            bg_animations: media_roots(BG_ANIMATIONS_DIR),
+        },
+        deadsync_audio_stream::music_length_seconds,
+    )?;
     deadsync_online::runtime::init_paths(
         dirs.downloads_dir(),
         dirs.songs_dir(),
@@ -11310,15 +11483,35 @@ pub fn init_paths(dirs: &AppDirs) -> Result<(), &'static str> {
     deadsync_updater::init_cache_dir(dirs.cache_dir.clone())
 }
 
+/// Load machine settings and apply the initial overscan to presentation.
+pub fn load_config() -> config::runtime_state::PublishedConfigEffects {
+    let effects = config::runtime_load::load();
+    let (translate_x, translate_y, add_width, add_height) = effects.overscan;
+    space::set_overscan(translate_x, translate_y, add_width, add_height);
+    effects
+}
+
+/// Load local profiles after the machine settings have been loaded.
+pub fn load_profiles() {
+    profile_data::app_runtime::initialize_machine_player_defaults(
+        &crate::local_profiles::machine_player_options_fallback(),
+    );
+    profile_data::app_runtime::load_profiles(
+        crate::local_profiles::configured_default_profiles(),
+        config::runtime_update::update_default_profiles,
+    );
+}
+
 pub fn run(
     dirs: AppDirs,
     audio: deadsync_audio_stream::AudioControl,
     music_clock: deadsync_audio_stream::MusicClock,
     live_case: Option<crate::live_case::LiveCase>,
+    mount: impl FnOnce(&config::app_config::Config) -> ThemeMount,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (config_generation, config) = config::runtime::snapshot();
     let show_stats_mode = config.show_stats_mode.min(2);
-    let color_index = config.simply_love_color;
+    let color_index = config.theme_color;
     let profile_data = profile::get();
     let event_loop: EventLoop<UserEvent> = EventLoop::<UserEvent>::with_user_event().build()?;
     let mut app = App::new(
@@ -11331,6 +11524,7 @@ pub fn run(
         audio,
         music_clock,
         live_case,
+        mount(&config),
     );
 
     // Spawn background input backend threads; all input stays decoupled from frame rate.
@@ -11344,6 +11538,7 @@ pub fn run(
     if app.live_case.is_none() {
         launch_input_backends(
             proxy,
+            app.pending_inputs.clone(),
             InputBackendConfig {
                 data_dir: app.dirs.data_dir.clone(),
                 #[cfg(target_os = "windows")]
@@ -11383,6 +11578,7 @@ const fn frame_screen_step_plan(context: FrameScreenStepContext) -> FrameScreenS
 mod tests {
     use super::*;
     use deadsync_chart::{ArrowStats, ChartData, SongData, StaminaCounts, TechCounts};
+    use deadsync_theme_simply_love::screens::evaluation;
 
     #[test]
     fn screen_step_follows_transition_gate() {
@@ -11487,22 +11683,24 @@ mod tests {
 
     #[test]
     fn options_restores_main_row_only_from_standalone_main_list_children() {
-        assert!(options_entry_restores_main_selection(
-            CurrentScreen::ManageLocalProfiles
-        ));
-        assert!(options_entry_restores_main_selection(
-            CurrentScreen::Credits
-        ));
-
-        for screen in [
-            CurrentScreen::Menu,
-            CurrentScreen::Mappings,
-            CurrentScreen::Input,
-            CurrentScreen::ConfigurePads,
-            CurrentScreen::TestLights,
-            CurrentScreen::SmxAssignPads,
-        ] {
-            assert!(!options_entry_restores_main_selection(screen));
+        for from_main in [false, true] {
+            for screen in [CurrentScreen::ManageLocalProfiles, CurrentScreen::Credits] {
+                assert!(options_entry_restores_main_selection(screen, from_main));
+            }
+            for screen in [CurrentScreen::Mappings, CurrentScreen::Input] {
+                assert_eq!(
+                    options_entry_restores_main_selection(screen, from_main),
+                    from_main,
+                );
+            }
+            for screen in [
+                CurrentScreen::Menu,
+                CurrentScreen::ConfigurePads,
+                CurrentScreen::TestLights,
+                CurrentScreen::SmxAssignPads,
+            ] {
+                assert!(!options_entry_restores_main_selection(screen, from_main));
+            }
         }
     }
 
@@ -11632,7 +11830,7 @@ mod tests {
         assert!(policy.theme_background_video.is_none());
         assert!(!policy.show_select_music_banners);
         assert!(!policy.show_version_overlay);
-        assert_eq!(policy.visual, simply_love_visual_policy(&config));
+        assert_eq!(policy.visual, SimplyLoveVisualPolicyView::from_config(&config));
     }
 
     #[test]
@@ -11664,7 +11862,7 @@ mod tests {
     #[test]
     fn wheel_banner_path_owns_shared_pack_banner_for_shell_command() {
         let banner: Arc<Path> = Arc::from(PathBuf::from("Packs/Test/banner.png"));
-        let entry = select_music::MusicWheelEntry::PackHeader {
+        let entry = MusicWheelEntry::PackHeader {
             name: Arc::from("Test"),
             original_index: 0,
             banner_path: Some(Arc::clone(&banner)),
@@ -11680,157 +11878,13 @@ mod tests {
         assert_eq!(wheel_banner_path(None), None);
     }
 
-    #[test]
-    fn visual_policy_resolves_runtime_style_and_bar_choices() {
-        let mut config = config::app_config::Config {
-            visual_style: config::theme::VisualStyle::Technique,
-            machine_bar_color: config::theme::MachineBarColor::Transparent,
-            ..Default::default()
-        };
-        let technique = simply_love_visual_policy(&config);
-        assert_eq!(technique.background, VisualBackgroundView::Technique);
-        assert_eq!(technique.screen_bar, ScreenBarBackgroundView::Transparent);
-        assert!(!technique.srpg10_tint);
-
-        config.visual_style = config::theme::VisualStyle::Srpg9;
-        config.srpg_variant = config::theme::SrpgVariant::Srpg10;
-        config.machine_bar_color = config::theme::MachineBarColor::Colored;
-        config.simply_love_color = 4;
-        config.machine_font = config::theme::MachineFont::Mega;
-        let srpg10 = simply_love_visual_policy(&config);
-        assert_eq!(srpg10.background, VisualBackgroundView::Srpg);
-        assert_eq!(
-            srpg10.assets.shared_background,
-            visual_styles::for_style_and_variant(config.visual_style, config.srpg_variant)
-                .shared_background
-        );
-        assert_eq!(
-            srpg10.screen_bar,
-            ScreenBarBackgroundView::Colored(color::srpg10_rgba(4))
-        );
-        assert!(srpg10.srpg10_tint);
-        assert_eq!(srpg10.machine_font, config::theme::MachineFont::Mega);
-        assert_eq!(
-            srpg10.title_logo_texture_key,
-            Some(visual_styles::SRPG10_TITLE_LOGO)
-        );
-    }
-
-    #[test]
-    fn ecs15_visual_policy_uses_curtains_logo_and_technique_defaults() {
-        let mut config = config::app_config::Config {
-            visual_style: config::theme::VisualStyle::Srpg9,
-            srpg_variant: config::theme::SrpgVariant::Ecs15,
-            ..Default::default()
-        };
-        let policy = FramePolicy::from_config(&config);
-        assert_eq!(policy.visual.background, VisualBackgroundView::Ecs15);
-        assert_eq!(policy.visual.assets, &visual_styles::ECS15_ASSETS);
-        assert_eq!(
-            policy.visual.title_logo_texture_key,
-            Some(visual_styles::ECS15_TITLE_LOGO)
-        );
-        assert_eq!(
-            policy.visual.screen_bar,
-            ScreenBarBackgroundView::Transparent
-        );
-        assert!(!policy.visual.srpg10_tint);
-        assert!(policy.theme_background_video.is_none());
-        config.machine_bar_color = config::theme::MachineBarColor::Colored;
-        assert_eq!(
-            simply_love_visual_policy(&config).screen_bar,
-            ScreenBarBackgroundView::Colored(color::decorative_rgba(config.simply_love_color))
-        );
-        config.visual_style = config::theme::VisualStyle::Hearts;
-        assert_eq!(
-            simply_love_visual_policy(&config).background,
-            VisualBackgroundView::Tiled
-        );
-        assert!(
-            simply_love_visual_policy(&config)
-                .title_logo_texture_key
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn transition_gameplay_keeps_only_lobby_runtime_effects() {
-        let mut effects = Vec::with_capacity(8);
-        effects.extend([
-            ThemeEffect::Navigate(CurrentScreen::Evaluation),
-            ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                SimplyLoveOnlineRequest::Lobby(SimplyLoveLobbyRequest::Disconnect),
-            )),
-        ]);
-
-        retain_lobby_effects(&mut effects);
-
-        assert!(matches!(
-            effects.as_slice(),
-            [ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                SimplyLoveOnlineRequest::Lobby(SimplyLoveLobbyRequest::Disconnect)
-            ))]
-        ));
-        assert_eq!(effects.capacity(), 8);
-    }
-
-    #[test]
-    fn transition_gameplay_retains_bounded_lobby_order() {
-        let mut effects = Vec::with_capacity(8);
-        effects.extend([
-            ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                SimplyLoveOnlineRequest::Lobby(SimplyLoveLobbyRequest::Disconnect),
-            )),
-            ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                SimplyLoveOnlineRequest::Lobby(SimplyLoveLobbyRequest::UpdateMachineState {
-                    screen_name: "ScreenGameplay",
-                    ready: false,
-                }),
-            )),
-            ThemeEffect::Navigate(CurrentScreen::Evaluation),
-            ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                SimplyLoveOnlineRequest::Lobby(SimplyLoveLobbyRequest::UpdateMachineStats {
-                    screen_name: "ScreenGameplay",
-                    p1_ready: true,
-                    p2_ready: true,
-                    p1_stats: None,
-                    p2_stats: None,
-                }),
-            )),
-        ]);
-
-        retain_lobby_effects(&mut effects);
-
-        assert!(matches!(
-            effects.as_slice(),
-            [
-                ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::Lobby(SimplyLoveLobbyRequest::Disconnect)
-                )),
-                ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::Lobby(SimplyLoveLobbyRequest::UpdateMachineState {
-                        ready: false,
-                        ..
-                    })
-                )),
-                ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Online(
-                    SimplyLoveOnlineRequest::Lobby(SimplyLoveLobbyRequest::UpdateMachineStats {
-                        p1_ready: true,
-                        p2_ready: true,
-                        ..
-                    })
-                )),
-            ]
-        ));
-        assert_eq!(effects.capacity(), 8);
-    }
-
     fn test_chart(hash: &str) -> ChartData {
         test_chart_with("dance-single", "Hard", hash)
     }
 
     fn test_chart_with(chart_type: &str, difficulty: &str, hash: &str) -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: chart_type.to_string(),
             difficulty: difficulty.to_string(),
             description: String::new(),
@@ -11902,6 +11956,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: vec![test_chart(hashes[0]), test_chart(hashes[1])],
@@ -11910,17 +11965,191 @@ mod tests {
 
     #[test]
     fn music_preferences_snap_missing_medium() {
-        let chart_type = profile::get_session_play_style().chart_type();
+        let chart_type = SelectMusicSessionView::default().play_style.chart_type();
         let mut song = test_song("song.ssc", 0.0, ["hard", "unused"]);
         song.charts = vec![test_chart_with(chart_type, "Hard", "hard")];
 
         let mut state = select_music::init_placeholder();
-        state.entries = vec![select_music::MusicWheelEntry::Song(Arc::new(song))];
+        state.entries = vec![MusicWheelEntry::Song(Arc::new(song))];
         apply_music_preferences(&mut state, 2, 2);
 
         assert_eq!(state.selected_steps_index, 3);
         assert_eq!(state.p2_selected_steps_index, 3);
         assert_eq!(state.preferred_difficulty_index, 2);
+    }
+
+    fn profile_music_session(
+        play_style: profile_data::PlayStyle,
+        player_side: profile_data::PlayerSide,
+    ) -> SelectMusicSessionView {
+        SelectMusicSessionView {
+            play_style,
+            player_side,
+            joined: std::array::from_fn(|side| {
+                play_style.is_versus() || side == profile_data::player_side_index(player_side)
+            }),
+            guest: [true; MAX_PLAYERS],
+            music_rate: 1.0,
+        }
+    }
+
+    fn sync_profile_music_session(
+        state: &mut select_music::State,
+        session: SelectMusicSessionView,
+    ) {
+        select_music::sync_runtime_view(
+            state,
+            deadsync_theme_simply_love::views::SelectMusicRuntimeView {
+                session: Some(session),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn profile_music_state(session: SelectMusicSessionView) -> select_music::State {
+        let mut song = test_song("song.ssc", 0.0, ["easy", "expert"]);
+        song.charts = vec![
+            test_chart_with(session.play_style.chart_type(), "Easy", "easy"),
+            test_chart_with(session.play_style.chart_type(), "Challenge", "expert"),
+        ];
+        for chart in &mut song.charts {
+            chart.music_path = Some(PathBuf::from("song.ogg"));
+        }
+        let mut state = select_music::init_placeholder();
+        sync_profile_music_session(&mut state, session);
+        state.entries = vec![MusicWheelEntry::Song(Arc::new(song))];
+        state.selected_steps_index = 4;
+        state.preferred_difficulty_index = 4;
+        state.p2_selected_steps_index = 1;
+        state.p2_preferred_difficulty_index = 1;
+        select_music::prime_displayed_chart_data(&mut state);
+        state
+    }
+
+    fn apply_test_music_profile_selection(
+        state: &mut select_music::State,
+        previous: SelectMusicSessionView,
+        selected: SelectMusicSessionView,
+        changed_profiles: [bool; MAX_PLAYERS],
+        preferred_difficulties: [usize; MAX_PLAYERS],
+    ) {
+        let updates = prepare_music_profile_selection(
+            state,
+            previous,
+            selected,
+            changed_profiles,
+            preferred_difficulties,
+        );
+        sync_profile_music_session(state, selected);
+        select_music::apply_profile_preferences(state, updates);
+    }
+
+    #[test]
+    fn music_profile_selection_retains_physical_charts_when_players_unjoin_and_rejoin() {
+        use profile_data::{PlayStyle, PlayerSide};
+        for (single, versus) in [
+            (PlayStyle::Single, PlayStyle::Versus),
+            (PlayStyle::PumpSingle, PlayStyle::PumpVersus),
+        ] {
+            let both = profile_music_session(versus, PlayerSide::P1);
+            let solo_p2 = profile_music_session(single, PlayerSide::P2);
+            let mut state = profile_music_state(both);
+            state.selected_steps_index = 1;
+            state.preferred_difficulty_index = 1;
+            state.p2_selected_steps_index = 4;
+            state.p2_preferred_difficulty_index = 4;
+            select_music::prime_displayed_chart_data(&mut state);
+
+            apply_test_music_profile_selection(&mut state, both, solo_p2, [false; 2], [2; 2]);
+            assert_eq!(
+                (state.selected_steps_index, state.preferred_difficulty_index),
+                (4, 4)
+            );
+
+            apply_test_music_profile_selection(&mut state, solo_p2, both, [true, false], [2; 2]);
+            assert_eq!(
+                (state.selected_steps_index, state.p2_selected_steps_index),
+                (1, 4)
+            );
+            assert_eq!(
+                (
+                    state.preferred_difficulty_index,
+                    state.p2_preferred_difficulty_index
+                ),
+                (2, 4)
+            );
+        }
+    }
+
+    #[test]
+    fn music_profile_selection_preserves_current_charts_when_switching_to_guest() {
+        use profile_data::{PlayStyle, PlayerSide};
+        let guest = profile_music_session(PlayStyle::Versus, PlayerSide::P1);
+        let local = SelectMusicSessionView {
+            guest: [false; 2],
+            ..guest
+        };
+        for (selected, changed) in [(guest, [true; 2]), (local, [false; 2])] {
+            let mut state = profile_music_state(local);
+            apply_test_music_profile_selection(&mut state, local, selected, changed, [2; 2]);
+            assert_eq!(
+                (state.selected_steps_index, state.p2_selected_steps_index),
+                (4, 1)
+            );
+            assert_eq!(
+                (
+                    state.preferred_difficulty_index,
+                    state.p2_preferred_difficulty_index
+                ),
+                (4, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn music_profile_selection_applies_local_preferences_only_to_changed_physical_side() {
+        use profile_data::{PlayStyle, PlayerSide};
+        for style in [PlayStyle::Single, PlayStyle::Versus, PlayStyle::PumpVersus] {
+            for side in [PlayerSide::P1, PlayerSide::P2] {
+                let guest = profile_music_session(style, side);
+                let local = SelectMusicSessionView {
+                    guest: [false; 2],
+                    ..guest
+                };
+                let mut state = profile_music_state(guest);
+                let mut changed = [false; 2];
+                changed[profile_data::player_side_index(side)] = true;
+                apply_test_music_profile_selection(&mut state, guest, local, changed, [2, 4]);
+                let expected = match (style.is_versus(), side) {
+                    (true, PlayerSide::P1) => (1, 1),
+                    (true, PlayerSide::P2) => (4, 4),
+                    (false, PlayerSide::P1) => (1, 1),
+                    (false, PlayerSide::P2) => (4, 1),
+                };
+                assert_eq!(
+                    (state.selected_steps_index, state.p2_selected_steps_index),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn music_profile_selection_new_solo_guest_starts_on_first_available_chart() {
+        use profile_data::{PlayStyle, PlayerSide};
+        for (old_side, new_side) in [
+            (PlayerSide::P1, PlayerSide::P2),
+            (PlayerSide::P2, PlayerSide::P1),
+        ] {
+            let previous = profile_music_session(PlayStyle::Single, old_side);
+            let selected = profile_music_session(PlayStyle::Single, new_side);
+            let mut state = profile_music_state(previous);
+            apply_test_music_profile_selection(&mut state, previous, selected, [false; 2], [2; 2]);
+            assert_eq!(
+                (state.selected_steps_index, state.preferred_difficulty_index),
+                (1, 2)
+            );
+        }
     }
 
     fn test_score_info(
@@ -11929,8 +12158,8 @@ mod tests {
         hash: &str,
         speed_mod: ScrollSpeedSetting,
         music_rate: f32,
-    ) -> deadsync_theme_simply_love::views::ScoreInfo {
-        deadsync_theme_simply_love::views::ScoreInfo {
+    ) -> crate::session_results::EvaluationScoreView {
+        deadsync_theme::views::EvaluationView {
             song: song.clone(),
             chart: Arc::new(test_chart(hash)),
             course_graph_stages: Vec::new(),
@@ -11944,6 +12173,9 @@ mod tests {
             itl: score_data::ItlEvalState::default(),
             judgment_counts: [0; judgment_rules::JUDGE_GRADE_COUNT],
             score_percent: 0.0,
+            numeric_score: 0,
+            radar_achievement: None,
+            stages_passed: 0,
             earned_grade_points: 0,
             possible_grade_points: 0,
             grade: score_data::Grade::Tier01,
@@ -11952,10 +12184,14 @@ mod tests {
                 let profile = profile::get_for_side(side);
                 profile_data::evaluation_mods_text(&profile, speed_mod)
             },
+            max_combo: 0,
+            combo_runs: Arc::from([]),
+            jumps: [0, 0],
             hands_achieved: 0,
             hands_total: 0,
             holds_held: 0,
             holds_held_for_score: 0,
+            dropped_hold_or_roll: false,
             holds_total: 0,
             rolls_held: 0,
             rolls_held_for_score: 0,
@@ -11972,6 +12208,7 @@ mod tests {
             graph_last_second: song.precise_last_second(),
             music_rate,
             life_history: Vec::new(),
+            steps_life: Default::default(),
             fail_time: None,
             window_counts: timing_rules::WindowCounts::default(),
             window_counts_10ms: timing_rules::WindowCounts::default(),
@@ -12011,7 +12248,7 @@ mod tests {
         use deadsync_profile::{PlayStyle, PlayerSide};
         use deadsync_theme_simply_love::views::EvaluationContextView;
 
-        let assets = AssetManager::new();
+        let assets = RenderAssets::new();
         let label = deadsync_theme_simply_love::i18n::tr("Evaluation", "Barely");
         for (style, side) in [
             (PlayStyle::Single, PlayerSide::P1),
@@ -12098,6 +12335,7 @@ mod tests {
         CourseStageRuntime {
             song,
             steps_index: [0; MAX_PLAYERS],
+            jumps: [0; MAX_PLAYERS],
             preferred_difficulty_index: [0; MAX_PLAYERS],
             modifiers: String::new(),
             gain_seconds: 0.0,
@@ -12124,14 +12362,21 @@ mod tests {
             itl: score_data::ItlEvalState::default(),
             grade,
             score_percent,
+            numeric_score: 0,
+            radar_achievement: None,
+            stages_passed: u32::from(grade != score_data::Grade::Failed),
             earned_grade_points,
             possible_grade_points,
             ex_score_percent: 100.0,
             hard_ex_score_percent: 100.0,
+            max_combo: 20,
+            combo_runs: Arc::from([]),
+            jumps: [0, 0],
             hands_achieved: 1,
             hands_total: 1,
             holds_held: 2,
             holds_held_for_score: 2,
+            dropped_hold_or_roll: false,
             holds_total: 2,
             rolls_held: 1,
             rolls_held_for_score: 1,
@@ -12177,6 +12422,7 @@ mod tests {
             graph_first_second: 0.0,
             graph_last_second: 60.0,
             life_history: vec![(0.0, 1.0), (60.0, 0.0)],
+            steps_life: Default::default(),
             fail_time: Some(60.0),
             show_w0: true,
             show_ex_score: true,
@@ -12225,20 +12471,24 @@ mod tests {
             mines_total: 6,
         };
         let course = CourseRunState {
-            path: PathBuf::from("Courses/Test.crs"),
-            name: "Test Course".to_string(),
-            banner_path: None,
-            score_hash: "course-hash".to_string(),
-            course_difficulty_name: "Hard".to_string(),
-            course_meter: Some(12),
-            course_stepchart_label: "Hard".to_string(),
-            course_type: deadsync_theme::views::CourseTypeView::Nonstop,
-            lives: -1,
-            song_stub: song_a.clone(),
-            stages: vec![test_course_stage(song_a.clone()), test_course_stage(song_b)],
-            course_display_totals,
-            next_stage_index: 1,
-            interrupted: false,
+            endless_source: None,
+            song: {
+                let mut song = song_a.as_ref().clone();
+                song.title = "Test Course".into();
+                song.banner_path = None;
+                Arc::new(song)
+            },
+            run: CourseRun {
+                path: PathBuf::from("Courses/Test.crs"),
+                score_hash: "course-hash".to_string(),
+                course_difficulty_name: "Hard".to_string(),
+                course_meter: Some(12),
+                course_type: deadsync_rules::course::CourseType::Nonstop,
+                lives: -1,
+                stages: vec![test_course_stage(song_a.clone()), test_course_stage(song_b)],
+                course_display_totals,
+                progress: CourseProgress::new(1),
+            },
             stage_summaries: vec![stage_stats::StageSummary {
                 song: song_a,
                 music_rate: 1.0,
@@ -12303,29 +12553,33 @@ mod tests {
         };
         // An Endless cycle of two songs that ended after the first.
         let course = CourseRunState {
-            path: PathBuf::from("Courses/Test.crs"),
-            name: "Test Course".to_string(),
-            banner_path: None,
-            score_hash: "routine-course-hash".to_string(),
-            course_difficulty_name: "Hard".to_string(),
-            course_meter: Some(12),
-            course_stepchart_label: "Hard".to_string(),
-            course_type: deadsync_theme::views::CourseTypeView::Endless,
-            lives: -1,
-            song_stub: song.clone(),
-            stages: vec![test_course_stage(song.clone()), test_course_stage(song)],
-            course_display_totals: [
-                CourseDisplayTotals {
-                    possible_grade_points: 200,
-                    ..CourseDisplayTotals::default()
-                },
-                CourseDisplayTotals {
-                    possible_grade_points: 100,
-                    ..CourseDisplayTotals::default()
-                },
-            ],
-            next_stage_index: 1,
-            interrupted: false,
+            endless_source: None,
+            song: {
+                let mut song = song.as_ref().clone();
+                song.title = "Test Course".into();
+                song.banner_path = None;
+                Arc::new(song)
+            },
+            run: CourseRun {
+                path: PathBuf::from("Courses/Test.crs"),
+                score_hash: "routine-course-hash".to_string(),
+                course_difficulty_name: "Hard".to_string(),
+                course_meter: Some(12),
+                course_type: deadsync_rules::course::CourseType::Endless,
+                lives: -1,
+                stages: vec![test_course_stage(song.clone()), test_course_stage(song)],
+                course_display_totals: [
+                    CourseDisplayTotals {
+                        possible_grade_points: 200,
+                        ..CourseDisplayTotals::default()
+                    },
+                    CourseDisplayTotals {
+                        possible_grade_points: 100,
+                        ..CourseDisplayTotals::default()
+                    },
+                ],
+                progress: CourseProgress::new(1),
+            },
             stage_summaries: vec![stage],
         };
         let summary = build_course_summary_stage(&course).expect("course summary");
@@ -12348,12 +12602,15 @@ mod tests {
         assert!(own[0].is_some() && own[1].is_some());
 
         let graphs = std::array::from_fn(|_| Vec::new());
+        let profiles = course_summary_profiles(
+            &summary, profile_data::PlayStyle::Routine, profile_data::PlayerSide::P1,
+        );
         let score_info = build_course_summary_score_info(
             &summary,
             Some(&shared),
             &graphs,
             profile_data::PlayStyle::Routine,
-            profile_data::PlayerSide::P1,
+            &profiles,
         );
         let [Some(master), Some(partner)] = &score_info else {
             panic!("both course pages");
@@ -12435,38 +12692,46 @@ mod tests {
             },
         ];
         let course = CourseRunState {
-            path: PathBuf::from("Courses/Test.crs"),
-            name: "Test Course".into(),
-            banner_path: None,
-            score_hash: "course-hash".into(),
-            course_difficulty_name: "Hard".into(),
-            course_meter: Some(12),
-            course_stepchart_label: "Hard".into(),
-            course_type: deadsync_theme::views::CourseTypeView::Nonstop,
-            lives: -1,
-            song_stub: song.clone(),
-            stages: vec![test_course_stage(song.clone()), test_course_stage(song)],
-            course_display_totals: [CourseDisplayTotals::default(); MAX_PLAYERS],
-            next_stage_index: 1,
-            interrupted: false,
+            endless_source: None,
+            song: {
+                let mut song = song.as_ref().clone();
+                song.title = "Test Course".into();
+                song.banner_path = None;
+                Arc::new(song)
+            },
+            run: CourseRun {
+                path: PathBuf::from("Courses/Test.crs"),
+                score_hash: "course-hash".into(),
+                course_difficulty_name: "Hard".into(),
+                course_meter: Some(12),
+                course_type: deadsync_rules::course::CourseType::Nonstop,
+                lives: -1,
+                stages: vec![test_course_stage(song.clone()), test_course_stage(song)],
+                course_display_totals: [CourseDisplayTotals::default(); MAX_PLAYERS],
+                progress: CourseProgress::new(1),
+            },
             stage_summaries: Vec::new(),
         };
-        let mut session = ShellSessionState::<()>::new(0, [0; MAX_PLAYERS]);
+        let mut session = SessionState::new(0, [0; MAX_PLAYERS]);
+        session.record_stage_result(stages[0].clone());
+        assert_eq!(session.active_stage_number(), 2);
         session.course_run = Some(course.clone());
+        assert_eq!(session.active_stage_number(), 1);
         session.record_stage_result(stages[0].clone());
         assert!(session.take_final_course(false).is_none());
         session
             .course_run
             .as_mut()
             .expect("active course")
-            .next_stage_index = 2;
+            .run
+            .progress
+            .finish_entry(false);
+        assert_eq!(session.active_stage_number(), 2);
         session.record_stage_result(stages[1].clone());
         let completed = session.take_final_course(false).expect("completed course");
         assert!(session.course_run.is_none());
-        assert!(session.course_stage_eval_pages.is_empty());
-        assert!(session.course_eval_pages.is_empty());
-        assert_eq!(session.played_stages.len(), 2);
-        assert_eq!(session.course_individual_stage_indices, [0, 1]);
+        assert_eq!(session.played_stages.len(), 3);
+        assert_eq!(session.course_individual_stage_indices, [1, 2]);
         let summary = build_course_summary_stage(&completed).expect("canonical course result");
         let player = summary.players[1].as_ref().expect("P2 result");
         assert_eq!(player.calories_burned, 25.0);
@@ -12491,35 +12756,38 @@ mod tests {
         assert_eq!(columns[2].early_w5, 3);
         assert_eq!(columns[2].early_total_w5, 4);
         // Early failure finalizes from the same data with no evaluation screen.
-        let mut failed = ShellSessionState::<()>::new(0, [0; MAX_PLAYERS]);
+        let mut failed = SessionState::new(0, [0; MAX_PLAYERS]);
         failed.course_run = Some(course);
         failed.record_stage_result(stages[0].clone());
         let completed = failed.take_final_course(true).expect("failed course");
         assert_eq!(completed.stage_summaries.len(), 1);
-        assert!(failed.course_stage_eval_pages.is_empty());
         assert!(build_course_summary_stage(&completed).is_some());
     }
 
     #[test]
-    fn evaluation_restart_payload_uses_score_side_for_single_p2() {
+    fn evaluation_restart_payload_uses_result_side_for_single_p2() {
         let song = Arc::new(test_song("Songs/Test/song.ssc", 0.0, ["p1", "p2"]));
-        let mut score_info = std::array::from_fn(|_| None);
-        score_info[0] = Some(test_score_info(
-            song.clone(),
-            profile_data::PlayerSide::P2,
-            "p2hash",
-            ScrollSpeedSetting::MMod(777.0),
-            1.5,
-        ));
-
-        let payload = restart_payload_from_eval(&score_info).expect("score info should restart");
+        let stage = stage_stats::StageSummary {
+            song: Arc::clone(&song),
+            players: [None, Some(test_player_stage_summary(
+                Arc::new(test_chart("p2hash")), score_data::Grade::Tier01, 1.0, 100, 100,
+            ))],
+            music_rate: 1.5,
+            duration_seconds: 60.0,
+        };
+        let player = Some((profile_data::PlayerSide::P2, ScrollSpeedSetting::MMod(777.0)));
+        let payload = EvaluationStage::from_stage_result(&stage, [player, None])
+            .expect("stage result should restart");
 
         assert!(Arc::ptr_eq(&payload.song, &song));
-        assert!(payload.chart_hashes[0].is_empty());
-        assert_eq!(payload.chart_hashes[1], "p2hash");
+        assert_eq!(payload.chart_hashes(), ["", "p2hash"]);
+        assert_eq!(payload.player_chart_queries(), [Some((profile_data::PlayerSide::P2, "p2hash")), None]);
         assert!((payload.music_rate - 1.5).abs() < f32::EPSILON);
         assert_eq!(payload.scroll_speed[0], ScrollSpeedSetting::default());
         assert_eq!(payload.scroll_speed[1], ScrollSpeedSetting::MMod(777.0));
+
+        let versus = EvaluationStage::from_stage_result(&stage, [None, player]).unwrap();
+        assert_eq!(versus.player_chart_queries(), [None, Some((profile_data::PlayerSide::P2, "p2hash"))]);
     }
 
     #[test]

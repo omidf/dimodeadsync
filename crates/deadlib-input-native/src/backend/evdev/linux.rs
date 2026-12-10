@@ -4,8 +4,8 @@ use super::{
 };
 use crate::backend::axis_fix::{AxisRange, DirectionState};
 use crate::backend::poll_registration;
-use deadlib_platform::input::RawKeyboardEvent;
-use log::{debug, warn};
+use deadlib_platform::input::{KeyCode, RawKeyboardEvent};
+use deadlib_log::{debug, warn};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::fs;
@@ -13,8 +13,6 @@ use std::io::ErrorKind;
 use std::mem::{MaybeUninit, size_of};
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::platform::scancode::PhysicalKeyExtScancode;
 
 const POLLIN: i16 = 0x0001;
 const POLLERR: i16 = 0x0008;
@@ -773,14 +771,6 @@ fn code_u32(type_: u16, code: u16) -> u32 {
 }
 
 #[inline(always)]
-fn linux_key_code(code: u16) -> Option<KeyCode> {
-    let PhysicalKey::Code(code) = PhysicalKey::from_scancode(u32::from(code)) else {
-        return None;
-    };
-    Some(code)
-}
-
-#[inline(always)]
 fn read_trimmed(path: &str) -> Option<String> {
     let text = fs::read_to_string(path).ok()?;
     let text = text.trim_matches(|ch: char| ch.is_ascii_whitespace() || ch == '\0');
@@ -1049,11 +1039,9 @@ fn add_dev_if_new(
     if devs.iter().any(|dev| dev.path == spec.path) {
         return;
     }
-    // Skip the StepManiaX stage's generic-HID duplicate while native SMX input
-    // owns the pad (see `native_smx_owns_device`).
-    if host.native_smx_owns_device(spec.vendor_id, spec.product_id) {
-        log::debug!(
-            "linux evdev: ignoring StepManiaX pad (vid={:04x?} pid={:04x?}); native SMX input owns it",
+    if host.device_claimed(spec.vendor_id, spec.product_id) {
+        deadlib_log::debug!(
+            "linux evdev: ignoring pad (vid={:04x?} pid={:04x?}); claimed by another input provider",
             spec.vendor_id,
             spec.product_id
         );
@@ -1378,7 +1366,7 @@ fn run_inner(
                 if !keyboard_capture_active() {
                     continue;
                 }
-                let Some(code) = linux_key_code(ev.code) else {
+                let Some(code) = KeyCode::from_evdev_code(ev.code) else {
                     continue;
                 };
                 let repeat = ev.value == 2;
@@ -1470,7 +1458,6 @@ mod tests {
             |_, _| 0,
             |_, _| false,
             || 42,
-            |_| 0,
             |_| None,
             crate::backend::InputThreadPolicy::none,
         )

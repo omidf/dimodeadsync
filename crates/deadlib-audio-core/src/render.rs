@@ -1,10 +1,11 @@
+use crate::position::publish_callback_window_start_nanos_with_device_clock;
 use crate::ring::{AudioRenderHandle, MusicBlock};
 use crate::{
-    ActiveSfx, CallbackClockSource, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
-    i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
+    ActiveSfx, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
+    f32_to_i16, i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
     music_map_generation, music_target_gain, music_total_frames, music_track_active_relaxed,
     music_track_has_started, music_track_start_frame, note_timing_diag_callback_gap,
-    publish_callback_window_end, publish_callback_window_start_nanos, push_queued_sfx,
+    publish_callback_window_end, push_queued_sfx,
 };
 use std::sync::Arc;
 
@@ -16,8 +17,10 @@ pub struct RenderReport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallbackInfo {
+    /// Native monotonic host time at which this buffer's first frame is played.
+    /// Backends that cannot observe playback directly supply an estimated time.
+    /// Zero means no playback timestamp is available for this buffer yet.
     pub anchor_nanos: u64,
-    pub clock: CallbackClockSource,
 }
 
 pub enum OutputBufferMut<'a> {
@@ -57,18 +60,11 @@ const MIX_CHUNK_FRAMES: usize = 2048;
 #[inline(always)]
 fn advance_gain(current: &mut f32, target: f32) -> bool {
     let diff = target - *current;
-    // Magnitude bits have numeric order up to infinity; larger patterns are NaNs.
-    let magnitude = diff.to_bits() & 0x7fff_ffff;
-    if magnitude <= MUSIC_GAIN_MAX_STEP.to_bits() {
+    if diff.abs() <= MUSIC_GAIN_MAX_STEP {
         *current = target;
         true
     } else {
-        *current = if magnitude > f32::INFINITY.to_bits() {
-            diff.signum().mul_add(MUSIC_GAIN_MAX_STEP, *current)
-        } else {
-            // Multiplying the step by +/-1 is exact, so only the addition rounds.
-            *current + MUSIC_GAIN_MAX_STEP.copysign(diff)
-        };
+        *current = diff.signum().mul_add(MUSIC_GAIN_MAX_STEP, *current);
         false
     }
 }
@@ -160,22 +156,13 @@ fn convert_music_chunk(
 }
 
 #[inline]
-#[allow(
-    unsafe_code,
-    reason = "PCM conversion is explicitly bounded and NaN-free"
-)]
 fn write_i16_samples(src: &[f32], dst: &mut [i16], has_audio: bool) {
     if !has_audio {
         dst.fill(0);
         return;
     }
-    // Explicit saturation lets LLVM use packed float-to-integer conversions.
     for (dst, &src) in dst.iter_mut().zip(src) {
-        let scaled = (src * 32768.0).clamp(-32768.0, 32767.0);
-        let bounded = if scaled.is_nan() { 0.0 } else { scaled };
-        // SAFETY: clamping maps infinities and out-of-range values to i16 bounds;
-        // the explicit NaN case leaves only finite, representable values.
-        *dst = unsafe { bounded.to_int_unchecked::<i16>() };
+        *dst = f32_to_i16(src);
     }
 }
 
@@ -207,7 +194,7 @@ impl RenderState {
     fn begin_callback_nanos(
         &mut self,
         anchor_nanos: u64,
-        source: CallbackClockSource,
+        device_correlated: bool,
     ) -> (u64, u64) {
         self.stale_blocks_left = self.transport.capacity_blocks();
         let track_active = music_track_active_relaxed();
@@ -217,8 +204,12 @@ impl RenderState {
         }
         let total_before = music_total_frames();
         let callback_gap_ns =
-            note_timing_diag_callback_gap(anchor_nanos, source).unwrap_or_default();
-        publish_callback_window_start_nanos(total_before, anchor_nanos, source);
+            note_timing_diag_callback_gap(anchor_nanos).unwrap_or_default();
+        publish_callback_window_start_nanos_with_device_clock(
+            total_before,
+            anchor_nanos,
+            device_correlated,
+        );
         (total_before, callback_gap_ns)
     }
 
@@ -315,21 +306,31 @@ impl RenderState {
             if self.load_music_block() {
                 let active = self.active_music.as_ref().unwrap();
                 let timing = active.timing();
-                self.music_cursor = Some((timing.generation,
+                self.music_cursor = Some((
+                    timing.generation,
                     ((self.active_sample / channels) as f64)
-                        .mul_add(timing.music_sec_per_frame, timing.music_start_sec)));
+                        .mul_add(timing.music_sec_per_frame, timing.music_start_sec),
+                ));
             }
-            if DIRECT_PCM { pcm.fill(0); } else { mix_f32.fill(0.0); }
+            if DIRECT_PCM {
+                pcm.fill(0);
+            } else {
+                mix_f32.fill(0.0);
+            }
             if let Some((generation, seconds)) = self.music_cursor
                 && generation == self.music_map_generation
             {
                 mark_music_track_started(total_before);
-                self.transport.push_played(generation, MusicMapSeg {
-                    stream_frame_start: total_before.saturating_sub(music_track_start_frame()) as i64,
-                    frames: frames as i64,
-                    music_start_sec: seconds,
-                    music_sec_per_frame: 0.0,
-                });
+                self.transport.push_played(
+                    generation,
+                    MusicMapSeg {
+                        stream_frame_start: total_before.saturating_sub(music_track_start_frame())
+                            as i64,
+                        frames: frames as i64,
+                        music_start_sec: seconds,
+                        music_sec_per_frame: 0.0,
+                    },
+                );
             }
             // Intentional silence is not an output underrun. Sound effects are
             // mixed separately and keep advancing on the device timeline.
@@ -386,9 +387,11 @@ impl RenderState {
                 },
             );
             self.active_sample += consumed;
-            self.music_cursor = Some((timing.generation,
+            self.music_cursor = Some((
+                timing.generation,
                 ((block_frame + take) as f64)
-                    .mul_add(timing.music_sec_per_frame, timing.music_start_sec)));
+                    .mul_add(timing.music_sec_per_frame, timing.music_start_sec),
+            ));
             frame += take;
             let exhausted = self.active_sample == active.samples().len();
             if exhausted && !self.recycle_active() {
@@ -575,8 +578,37 @@ impl RenderState {
     where
         I: IntoIterator<Item = QueuedSfx>,
     {
+        self.render_inner(output, callback, queued_sfx, false)
+    }
+
+    /// Render with an anchor correlated to a current device-position observation.
+    /// The anchor must describe this packet's first frame on the nominal sample
+    /// timeline. Position queries use this newest observation even while the
+    /// packet is queued for future playback. Ordinary buffer estimates use `render`.
+    pub fn render_with_device_clock<I>(
+        &mut self,
+        output: OutputBufferMut<'_>,
+        callback: CallbackInfo,
+        queued_sfx: I,
+    ) -> RenderReport
+    where
+        I: IntoIterator<Item = QueuedSfx>,
+    {
+        self.render_inner(output, callback, queued_sfx, true)
+    }
+
+    fn render_inner<I>(
+        &mut self,
+        output: OutputBufferMut<'_>,
+        callback: CallbackInfo,
+        queued_sfx: I,
+        device_correlated: bool,
+    ) -> RenderReport
+    where
+        I: IntoIterator<Item = QueuedSfx>,
+    {
         let (total_before, callback_gap_ns) =
-            self.begin_callback_nanos(callback.anchor_nanos, callback.clock);
+            self.begin_callback_nanos(callback.anchor_nanos, device_correlated);
         let (emitted_samples, popped_samples) = match output {
             OutputBufferMut::I16(out) => {
                 let len = out.len();
@@ -607,7 +639,7 @@ mod tests {
         AudioRenderHandle, MusicBlockTiming, MusicBlockWriter, PlayedMapReader, music_transport,
     };
     use crate::{
-        CallbackClockSource, MixBus, MixControls, QueuedSfx, activate_music_track,
+        MixBus, MixControls, QueuedSfx, activate_music_track,
         bump_music_map_generation, i16_to_f32, music_map_generation, music_track_start_frame,
         reset_music_target_gain, set_music_target_gain, snap_music_gain_generation,
         stop_music_track,
@@ -649,6 +681,59 @@ mod tests {
 
         assert_eq!(popped, 0);
         assert!(output.iter().all(|&sample| sample == 0));
+    }
+
+    #[test]
+    fn regular_render_restores_buffer_timing_after_a_device_clock_render() {
+        let _guard = GlobalAudioGuard::acquire();
+        let (_stream, render_handle) = music_transport(SAMPLE_RATE, CHANNELS);
+        let mut render = test_render(render_handle);
+        let mut output = [0i16; 2_048];
+        let callback = |anchor_nanos| super::CallbackInfo {
+            anchor_nanos,
+        };
+        render.render(
+            super::OutputBufferMut::I16(&mut output),
+            callback(0),
+            std::iter::empty::<QueuedSfx>(),
+        );
+        let before = crate::music_total_frames();
+        let start = before - 512;
+        render.render_with_device_clock(
+            super::OutputBufferMut::I16(&mut output[..256]),
+            callback(1_008_500_000),
+            std::iter::empty::<QueuedSfx>(),
+        );
+        let (_, window) =
+            crate::position::load_callback_clock_snapshot_now(|| 1_000_000_000);
+        assert!(window.device_correlated);
+        assert_eq!(window.total_frames, before + 128);
+        let position = crate::position::stream_position_frames_from_window(
+            SAMPLE_RATE,
+            start,
+            1_000_000_000,
+            window,
+        )
+        .unwrap();
+        assert!((position - 104.0).abs() < 1e-6);
+
+        render.render(
+            super::OutputBufferMut::I16(&mut output[..256]),
+            callback(1_020_000_000),
+            std::iter::empty::<QueuedSfx>(),
+        );
+        let (_, window) =
+            crate::position::load_callback_clock_snapshot_now(|| 1_000_000_000);
+        assert!(!window.device_correlated);
+        assert_eq!(window.total_frames, before + 256);
+        let position = crate::position::stream_position_frames_from_window(
+            SAMPLE_RATE,
+            start,
+            1_000_000_000,
+            window,
+        )
+        .unwrap();
+        assert!((position - 417.391_304_347_826_06).abs() < 1e-6);
     }
 
     struct GlobalAudioGuard;
@@ -761,11 +846,17 @@ mod tests {
                 pop_map(&mut stream.played_map);
                 let cursor = render.active_sample;
                 render.controls.set_stream_paused(true);
-                if muted { render.controls.set_stream_gain(0.0); }
+                if muted {
+                    render.controls.set_stream_gain(0.0);
+                }
                 let sfx = QueuedSfx {
-                    data: Arc::from([8192; 8]), bus: EFFECT_BUS, generation: 0,
-                    restart_slot: None, pan: crate::SfxPan::Center,
-                    target_stream_frame: 0, voice: None,
+                    data: Arc::from([8192; 8]),
+                    bus: EFFECT_BUS,
+                    generation: 0,
+                    restart_slot: None,
+                    pan: crate::SfxPan::Center,
+                    target_stream_frame: 0,
+                    voice: None,
                 };
                 if integer_output {
                     let mut out = [i16::MAX; 40];
@@ -818,7 +909,10 @@ mod tests {
         let start = music_track_start_frame();
         render.controls.set_stream_paused(true);
         render.mix_f32_buffer(start, 40);
-        assert!(stream.played_map.pop().is_none(), "no invented music origin before decoding");
+        assert!(
+            stream.played_map.pop().is_none(),
+            "no invented music origin before decoding"
+        );
         push_all(&mut stream.writer, &[1000; 40], generation, 0);
         render.mix_f32_buffer(start + 20, 40);
         assert_eq!(render.active_sample, 0);
@@ -1002,7 +1096,7 @@ mod tests {
 
         bump_music_map_generation();
         stop_music_track();
-        let (total_before, _) = render.begin_callback_nanos(0, CallbackClockSource::Instant);
+        let (total_before, _) = render.begin_callback_nanos(0, false);
         let (popped, _) = render.mix_f32_buffer(total_before, CHANNELS);
 
         assert_eq!(popped, 0);
@@ -1126,8 +1220,3 @@ mod tests {
         assert_eq!(render.stale_blocks_left, pool_blocks - (pool_blocks - 1));
     }
 }
-
-
-#[cfg(test)]
-#[path = "pcm_conversion_tests.rs"]
-mod pcm_conversion_tests;

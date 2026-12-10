@@ -2,12 +2,9 @@
 //! service's snapshots; closing the editor never stops gameplay sensor reads.
 mod config;
 mod detection;
-mod mapping;
 mod protocol;
 mod view;
-pub use mapping::install_default_bindings;
-/// Vendor-specific codes avoid matching generic joystick button bindings.
-pub const BUTTON_CODE_BASE: u32 = 0x5246_0000;
+pub use deadsync_input::devices::REFLEX_BUTTON_CODE_BASE as BUTTON_CODE_BASE;
 #[cfg(any(
     windows,
     target_os = "linux",
@@ -18,17 +15,16 @@ mod io;
 
 use config::Config;
 pub use config::LightMode;
-use deadlib_input_native::{GpSystemEvent, uuid_from_bytes};
-use deadlib_platform::input::{PadEvent, REFLEX_PAD_ID_BASE};
+use deadlib_platform::input::{GpSystemEvent, PadEvent};
+use deadsync_input::REFLEX_PAD_ID_BASE;
 use deadsync_input::fsr::{BackendKind, HostPadAction, PadDeviceId, PadView};
 use detection::Detector;
 use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -61,16 +57,24 @@ struct Service {
     lights: Mutex<([LightFrame; 2], Instant)>,
     stop: AtomicBool,
     save_failed: AtomicBool,
-    thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "macos"
+    ))]
+    worker: Mutex<io::Worker>,
+    has_devices: AtomicBool,
+    next_token: AtomicUsize,
     input: Arc<dyn Fn(PadEvent) + Send + Sync>,
-    system: Arc<dyn Fn(GpSystemEvent) + Send + Sync>,
+    system: Arc<dyn Fn(GpSystemEvent<()>) + Send + Sync>,
 }
 static SERVICE: OnceLock<Arc<Service>> = OnceLock::new();
 
 pub fn start(
     data_dir: &Path,
     input: impl Fn(PadEvent) + Send + Sync + 'static,
-    system: impl Fn(GpSystemEvent) + Send + Sync + 'static,
+    system: impl Fn(GpSystemEvent<()>) + Send + Sync + 'static,
 ) {
     if std::env::var_os("DEADSYNC_MOCK_PADS").is_some() || SERVICE.get().is_some() {
         return;
@@ -83,7 +87,7 @@ pub fn start(
                 "RE:Flex settings {}: {e}; service disabled, file preserved",
                 path.display()
             );
-            log::error!("{error}");
+            deadlib_log::error!("{error}");
             (
                 Config {
                     enabled: false,
@@ -103,28 +107,33 @@ pub fn start(
         lights: Mutex::new(([LightFrame::default(); 2], Instant::now())),
         stop: AtomicBool::new(false),
         save_failed: AtomicBool::new(false),
-        thread: Mutex::new(None),
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "macos"
+        ))]
+        worker: Mutex::default(),
+        has_devices: AtomicBool::new(false),
+        next_token: AtomicUsize::new(1),
         input: Arc::new(input),
         system: Arc::new(system),
     });
-    if SERVICE.set(service.clone()).is_err() {
-        return;
+    if SERVICE.set(service).is_ok() {
+        refresh();
     }
+}
+
+/// Probe once at startup or on entry to the pad editor.
+pub fn refresh() {
     #[cfg(any(
         windows,
         target_os = "linux",
         target_os = "freebsd",
         target_os = "macos"
     ))]
-    if service.registry.lock().unwrap().config.enabled {
-        let worker = service.clone();
-        match std::thread::Builder::new()
-            .name("reflex-discovery".into())
-            .spawn(move || io::run(worker))
-        {
-            Ok(thread) => *service.thread.lock().unwrap() = Some(thread),
-            Err(e) => service.diagnostic(format!("RE:Flex worker failed: {e}")),
-        }
+    if let Some(service) = SERVICE.get() {
+        io::refresh(service);
     }
 }
 impl Service {
@@ -133,7 +142,7 @@ impl Service {
         if r.diagnostics.last() == Some(&message) {
             return;
         }
-        log::warn!("{message}");
+        deadlib_log::warn!("{message}");
         if r.diagnostics.len() == 16 {
             r.diagnostics.remove(0);
         }
@@ -144,25 +153,30 @@ impl Service {
 pub fn shutdown() {
     if let Some(s) = SERVICE.get() {
         s.stop.store(true, Ordering::Release);
-        if let Some(thread) = s.thread.lock().unwrap().take()
-            && thread.join().is_err()
-        {
-            log::error!("RE:Flex service panicked during shutdown");
-        }
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "freebsd",
+            target_os = "macos"
+        ))]
+        io::join(s);
     }
 }
 pub fn connected() -> bool {
     SERVICE.get().is_some_and(|s| {
-        s.registry
-            .lock()
-            .unwrap()
-            .devices
-            .iter()
-            .any(|d| d.alive.load(Ordering::Acquire))
+        s.has_devices.load(Ordering::Acquire)
+            && s.registry
+                .lock()
+                .unwrap()
+                .devices
+                .iter()
+                .any(|d| d.alive.load(Ordering::Acquire))
     })
 }
 pub fn poll_pads_into(pads: &mut Vec<PadView>) {
-    if let Some(s) = SERVICE.get() {
+    if let Some(s) = SERVICE.get()
+        && s.has_devices.load(Ordering::Acquire)
+    {
         for d in &s.registry.lock().unwrap().devices {
             if d.alive.load(Ordering::Acquire) {
                 pads.push(view::pad(d, s.save_failed.load(Ordering::Relaxed)));
@@ -239,7 +253,9 @@ pub fn host_action(id: PadDeviceId, action: HostPadAction) -> bool {
             core.revision += 1;
             other.alive.store(false, Ordering::Release);
         }
-        log::info!(
+        drop(r);
+        refresh();
+        deadlib_log::info!(
             "RE:Flex {} reassigned from P{} to P{}",
             d.serial,
             old + 1,
@@ -280,6 +296,9 @@ pub fn trigger_label(id: usize, code: u32) -> Option<String> {
 pub fn needs_default_mapping(player: usize) -> bool {
     player < 2
         && SERVICE.get().is_some_and(|s| {
+            if !s.has_devices.load(Ordering::Acquire) {
+                return false;
+            }
             let r = s.registry.lock().unwrap();
             !r.config.mapping_initialized[player]
                 && r.devices

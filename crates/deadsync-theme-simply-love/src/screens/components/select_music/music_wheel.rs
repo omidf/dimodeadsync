@@ -2,7 +2,7 @@ use crate::act;
 use crate::color;
 use crate::fonts::machine_font_key;
 use crate::screens::components::shared::banner as shared_banner;
-use crate::screens::select_music::MusicWheelEntry;
+use deadsync_gameplay::music_wheel::{MusicWheelEntry, wheel_entry_index};
 use crate::views::{MUSIC_WHEEL_SLOT_COUNT, MusicWheelRuntimeView, MusicWheelSlotRuntimeRequest};
 use deadlib_present::actors::Actor;
 use deadlib_present::cache::{
@@ -24,8 +24,8 @@ use deadsync_profile as profile_data;
 use deadsync_score as score_data;
 use deadsync_simfile::event_intro::{is_itl_event_song, is_srpg_event_song};
 use deadsync_theme::FontRole;
-use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
+use deadlib_hash::{FxHashMap, FxHashSet};
+use deadlib_collection::SmallVec;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -198,9 +198,7 @@ fn visit_visible_song_select_bg_paths(
         if offset_from_center_f.abs() > WHEEL_DRAW_RADIUS {
             continue;
         }
-        let list_index = ((selected_index as isize + offset_from_center + num_entries as isize)
-            as usize)
-            % num_entries;
+        let list_index = wheel_entry_index(selected_index, offset_from_center, num_entries);
         let path = match entries.get(list_index) {
             Some(MusicWheelEntry::PackHeader {
                 banner_path: Some(path),
@@ -700,6 +698,12 @@ fn chart_for_meter<'a>(
     song.charts.get(meter_indices[index].1)
 }
 
+#[derive(Default)]
+pub(crate) struct WheelSlotOptions {
+    pub sort_meter: Option<u32>,
+    pub show_golf_pars: bool,
+}
+
 /// Build the fixed borrowed slot request shared by Select Music and Select
 /// Course. Slot-to-entry and side-to-chart mapping intentionally mirrors the
 /// composer so shell-prepared data stays aligned while the wheel animates.
@@ -713,7 +717,7 @@ pub(crate) fn runtime_slot_requests<'a>(
     preferred_difficulty_index: [usize; profile_data::PLAYER_SLOTS],
     play_style: profile_data::PlayStyle,
     cached_meta: Option<&FxHashMap<usize, WheelSongMeta>>,
-    sort_meter: Option<u32>,
+    options: WheelSlotOptions,
 ) -> [MusicWheelSlotRuntimeRequest<'a>; MUSIC_WHEEL_SLOT_COUNT] {
     if entries.is_empty() {
         return [MusicWheelSlotRuntimeRequest::Empty; MUSIC_WHEEL_SLOT_COUNT];
@@ -731,9 +735,9 @@ pub(crate) fn runtime_slot_requests<'a>(
         });
     std::array::from_fn(|slot| {
         let offset = slot as isize - CENTER_WHEEL_SLOT_INDEX as isize;
-        let list_index =
-            ((selected_index as isize + offset + entries.len() as isize) as usize) % entries.len();
+        let list_index = wheel_entry_index(selected_index, offset, entries.len());
         match &entries[list_index] {
+            MusicWheelEntry::Random(_) => MusicWheelSlotRuntimeRequest::Empty,
             MusicWheelEntry::PackHeader {
                 name,
                 pack_key: None,
@@ -748,7 +752,7 @@ pub(crate) fn runtime_slot_requests<'a>(
                     cached_meta.and_then(|cache| cache.get(&(Arc::as_ptr(song) as usize)));
                 let charts = if slot == CENTER_WHEEL_SLOT_INDEX {
                     selected_charts
-                } else if let Some(meter) = sort_meter {
+                } else if let Some(meter) = options.sort_meter {
                     let chart = song_meta
                         .and_then(|meta| chart_for_meter(song, meter, &meta.meter_indices));
                     [chart, chart]
@@ -790,7 +794,11 @@ pub(crate) fn runtime_slot_requests<'a>(
                 });
                 MusicWheelSlotRuntimeRequest::Song {
                     song,
-                    golf_pars: charts.map(|chart| wheel_golf_par(song, target_chart_type, chart)),
+                    golf_pars: if options.show_golf_pars {
+                        charts.map(|chart| wheel_golf_par(song, target_chart_type, chart))
+                    } else {
+                        [None; 2]
+                    },
                     chart_hashes,
                     has_edit: song_meta.map_or_else(
                         || {
@@ -938,11 +946,7 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
                 continue;
             }
             let y_center_item = offset_from_center_f.mul_add(slot_spacing, center_y);
-            // The selected_index from the state now freely increments/decrements. We use it as a base
-            // and apply the modulo here for safe list access.
-            let list_index =
-                ((p.selected_index as isize + offset_from_center + num_entries as isize) as usize)
-                    % num_entries;
+            let list_index = wheel_entry_index(p.selected_index, offset_from_center, num_entries);
 
             let Some(entry) = p.entries.get(list_index) else {
                 continue;
@@ -953,6 +957,7 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
             };
 
             match entry {
+                MusicWheelEntry::Random(_) => {}
                 MusicWheelEntry::PackHeader {
                     name,
                     original_index,
@@ -1658,7 +1663,8 @@ pub fn build(p: MusicWheelParams) -> Vec<Actor> {
 #[cfg(test)]
 mod tests {
     use super::{
-        chart_for_difficulty, itl_fetch_flags, itl_rank_color, pack_header_color, pack_header_text_x,
+        WheelSlotOptions, chart_for_difficulty, itl_fetch_flags, itl_rank_color, pack_header_color,
+        pack_header_text_x,
         runtime_slot_requests, song_select_bg_path, srpg_rate_color, visible_song_select_bg_paths,
         visible_song_select_bg_paths_match, wheel_bg_layout, wheel_score_color, wheel_song_meta,
     };
@@ -1708,6 +1714,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: Vec::new(),
@@ -1721,6 +1728,7 @@ mod tests {
         has_note_data: bool,
     ) -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: chart_type.to_string(),
             difficulty: difficulty.to_string(),
             description: String::new(),
@@ -2082,7 +2090,7 @@ mod tests {
             MusicWheelEntry::Song(Arc::clone(&neighbor)),
             MusicWheelEntry::Song(Arc::clone(&no_easy)),
         ];
-        let mut cached = rustc_hash::FxHashMap::default();
+        let mut cached = deadlib_hash::FxHashMap::default();
         for song in [&selected, &neighbor, &no_easy] {
             cached.insert(
                 Arc::as_ptr(song) as usize,
@@ -2096,7 +2104,7 @@ mod tests {
             [4, 4],
             profile_data::PlayStyle::Single,
             Some(&cached),
-            None,
+            WheelSlotOptions::default(),
         );
         let center = MUSIC_WHEEL_SLOT_COUNT / 2;
 
@@ -2163,15 +2171,24 @@ mod tests {
         let center = MUSIC_WHEEL_SLOT_COUNT / 2;
 
         // Browsing at Hard.
-        let slots = runtime_slot_requests(
-            &entries,
-            0,
-            [Some(&selected.charts[0]), Some(&selected.charts[0])],
-            [3, 3],
-            profile_data::PlayStyle::Single,
-            None,
-            None,
-        );
+        let hard_slots = |show_golf_pars| {
+            runtime_slot_requests(
+                &entries,
+                0,
+                [Some(&selected.charts[0]), Some(&selected.charts[0])],
+                [3, 3],
+                profile_data::PlayStyle::Single,
+                None,
+                WheelSlotOptions {
+                    show_golf_pars,
+                    ..Default::default()
+                },
+            )
+        };
+        let hidden = hard_slots(false);
+        assert_eq!(slot_golf_pars(&hidden, center + 1), [None; 2]);
+        assert_eq!(slot_golf_pars(&hidden, center + 2), [None; 2]);
+        let slots = hard_slots(true);
         assert_eq!(
             slot_golf_pars(&slots, center + 1),
             [Some(7.0), Some(7.0)],
@@ -2191,7 +2208,10 @@ mod tests {
             [0, 0],
             profile_data::PlayStyle::Single,
             None,
-            None,
+            WheelSlotOptions {
+                show_golf_pars: true,
+                ..Default::default()
+            },
         );
         assert_eq!(slot_golf_pars(&slots, center + 1), [Some(7.0), Some(7.0)]);
         assert_eq!(
@@ -2224,7 +2244,7 @@ mod tests {
             MusicWheelEntry::Song(Arc::clone(&selected)),
             MusicWheelEntry::Song(Arc::clone(&neighbor)),
         ];
-        let mut cached = rustc_hash::FxHashMap::default();
+        let mut cached = deadlib_hash::FxHashMap::default();
         for song in [&selected, &neighbor] {
             cached.insert(
                 Arc::as_ptr(song) as usize,
@@ -2238,7 +2258,10 @@ mod tests {
             [0, 0],
             profile_data::PlayStyle::Single,
             Some(&cached),
-            Some(12),
+            WheelSlotOptions {
+                sort_meter: Some(12),
+                ..Default::default()
+            },
         );
 
         assert!(matches!(
@@ -2279,7 +2302,7 @@ mod tests {
             MusicWheelEntry::Song(Arc::clone(&selected)),
             MusicWheelEntry::Song(Arc::clone(&neighbor)),
         ];
-        let mut cached = rustc_hash::FxHashMap::default();
+        let mut cached = deadlib_hash::FxHashMap::default();
         cached.insert(
             Arc::as_ptr(&neighbor) as usize,
             wheel_song_meta(&neighbor, "dance-single", false, false, SyncPref::Itg),
@@ -2291,7 +2314,7 @@ mod tests {
             [2, 2],
             profile_data::PlayStyle::Versus,
             Some(&cached),
-            None,
+            WheelSlotOptions::default(),
         );
 
         assert!(matches!(
@@ -2332,7 +2355,7 @@ mod tests {
             [0, 0],
             profile_data::PlayStyle::Single,
             None,
-            None,
+            WheelSlotOptions::default(),
         );
 
         assert_eq!(slots.len(), MUSIC_WHEEL_SLOT_COUNT);
@@ -2375,7 +2398,7 @@ mod tests {
             [0, 0],
             profile_data::PlayStyle::Single,
             None,
-            None,
+            WheelSlotOptions::default(),
         );
 
         assert!(matches!(

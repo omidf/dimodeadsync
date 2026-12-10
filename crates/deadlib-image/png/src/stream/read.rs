@@ -1,8 +1,8 @@
-use super::{DecodeEvent, DecodeStatus, ImageInfo, ImageKind, Row, RowSamples, StreamDecoder};
+use super::{DecodeEvent, DecodeStatus, ImageInfo, ImageKind, StreamDecoder};
 use crate::{Animation, DecodeOptions, Error, Frame, Image, Png, Samples, reserve};
 use std::io::Read;
 
-fn allocate(info: ImageInfo) -> Result<Image, Error> {
+fn allocate(info: ImageInfo, filtered_limit: usize) -> Result<Image, Error> {
     let count = (info.width as usize)
         .checked_mul(info.height as usize)
         .and_then(|n| n.checked_mul(info.color_type.channels()))
@@ -16,7 +16,18 @@ fn allocate(info: ImageInfo) -> Result<Image, Error> {
         Samples::U16(v)
     } else {
         let mut v = Vec::new();
-        reserve(&mut v, count)?;
+        let capacity = if !info.interlaced
+            && info.bit_depth == 8
+            && info.width as usize * info.color_type.channels() >= 511
+        {
+            count
+                .checked_add(info.height as usize)
+                .filter(|size| (32 * 1024..=filtered_limit).contains(size))
+                .unwrap_or(count)
+        } else {
+            count
+        };
+        reserve(&mut v, capacity)?;
         if info.interlaced {
             v.resize(count, 0);
         }
@@ -31,38 +42,28 @@ fn allocate(info: ImageInfo) -> Result<Image, Error> {
     })
 }
 
-fn scatter(image: &mut Image, row: Row<'_>) -> Result<(), Error> {
-    let channels = image.color_type.channels();
-    let start = (row.y as usize * image.width as usize + row.x as usize) * channels;
-    macro_rules! copy {
-        ($dest:expr,$src:expr) => {
-            if row.pass == 0 {
-                $dest.extend_from_slice($src);
-            } else if row.x_step == 1 {
-                $dest[start..start + $src.len()].copy_from_slice($src);
-            } else {
-                let out = &mut $dest[start..];
-                let step = row.x_step as usize;
-                match channels {
-                    1 => crate::scanline::scatter::<_, 1>($src, out, step),
-                    2 => crate::scanline::scatter::<_, 2>($src, out, step),
-                    3 => crate::scanline::scatter::<_, 3>($src, out, step),
-                    _ => crate::scanline::scatter::<_, 4>($src, out, step),
-                }
-            }
-        };
+pub(super) fn row_image(png: &mut Png, kind: ImageKind) -> Result<&mut Image, Error> {
+    match kind {
+        ImageKind::Default => Ok(&mut png.image),
+        ImageKind::AnimationFrame(index) => png
+            .animation
+            .as_mut()
+            .and_then(|a| a.frames.get_mut(index as usize))
+            .and_then(|f| f.image.as_mut())
+            .ok_or(Error::Invalid("missing frame image")),
     }
-    match (&mut image.samples, row.samples) {
-        (Samples::U8(dest), RowSamples::U8(src)) => copy!(dest, src),
-        (Samples::U16(dest), RowSamples::U16(src)) => copy!(dest, src),
-        _ => return Err(Error::Invalid("row sample representation")),
-    }
-    Ok(())
 }
 
-pub(super) fn collect(png: &mut Option<Png>, event: DecodeEvent<'_>) -> Result<(), Error> {
+fn collect(
+    png: &mut Option<Png>,
+    decoder: &mut StreamDecoder,
+    filtered_limit: usize,
+) -> Result<(), Error> {
+    let event = decoder
+        .event()
+        .ok_or(Error::Invalid("missing decode event"))?;
     if let DecodeEvent::Header(info) = event {
-        let mut out = Png::new(allocate(info)?);
+        let mut out = Png::new(allocate(info, filtered_limit)?);
         out.interlaced = info.interlaced;
         *png = Some(out);
         return Ok(());
@@ -70,11 +71,13 @@ pub(super) fn collect(png: &mut Option<Png>, event: DecodeEvent<'_>) -> Result<(
     let png = png.as_mut().ok_or(Error::Invalid("missing IHDR"))?;
     match event {
         DecodeEvent::Header(_) => unreachable!(),
-        DecodeEvent::Palette(values) => png.palette.extend_from_slice(values),
-        DecodeEvent::Transparency(value) => png.transparency = Some(value.clone()),
-        DecodeEvent::Metadata { chunk, .. } => {
+        DecodeEvent::Metadata { .. } => {
             reserve(&mut png.ancillary, 1)?;
-            png.ancillary.push(chunk.clone());
+            png.ancillary.push(
+                decoder
+                    .owned_ancillary()
+                    .ok_or(Error::Invalid("missing decode event"))?,
+            );
         }
         DecodeEvent::Animation { plays, .. } => {
             png.animation = Some(Animation {
@@ -102,7 +105,7 @@ pub(super) fn collect(png: &mut Option<Png>, event: DecodeEvent<'_>) -> Result<(
             let image = if uses_default_image {
                 None
             } else {
-                Some(allocate(info)?)
+                Some(allocate(info, 0)?)
             };
             let animation = png
                 .animation
@@ -115,19 +118,8 @@ pub(super) fn collect(png: &mut Option<Png>, event: DecodeEvent<'_>) -> Result<(
             reserve(&mut animation.frames, 1)?;
             animation.frames.push(Frame { control, image });
         }
-        DecodeEvent::Row(row) => {
-            let image = match row.image {
-                ImageKind::Default => &mut png.image,
-                ImageKind::AnimationFrame(index) => png
-                    .animation
-                    .as_mut()
-                    .and_then(|a| a.frames.get_mut(index as usize))
-                    .and_then(|f| f.image.as_mut())
-                    .ok_or(Error::Invalid("missing frame image"))?,
-            };
-            scatter(image, row)?;
-        }
-        DecodeEvent::ImageEnd(_) => (),
+        DecodeEvent::Row(_) => return Err(Error::Invalid("missing image decoder")),
+        DecodeEvent::Palette(_) | DecodeEvent::Transparency(_) | DecodeEvent::ImageEnd(_) => (),
     }
     Ok(())
 }
@@ -146,41 +138,77 @@ fn read(reader: &mut impl Read, bytes: &mut [u8]) -> Result<usize, Error> {
 
 /// Decode a complete PNG from a possibly short-reading source. Retains only
 /// final native samples/metadata, a small input buffer, and the row pipeline.
+/// Plain 8-bit images can also hold a filter byte per row in their sample
+/// allocation until reconstruction.
 /// Like `decode`, rejects bytes after IEND. Use `StreamDecoder` for prefix parsing
 /// or to consume rows without retaining complete images and animation frames.
 pub fn decode_reader(mut reader: impl Read, options: &DecodeOptions) -> Result<Png, Error> {
-    let mut decoder = StreamDecoder::new(*options);
+    decode_from(&mut reader, options, None)
+}
+
+/// Decode the default image, without retaining ancillary data or reading APNG frames.
+/// The default image's complete IDAT stream and chunk checksums are verified.
+/// `max_pixels` bounds the raster before allocating native samples.
+pub fn decode_default_reader(
+    mut reader: impl Read,
+    options: &DecodeOptions,
+    max_pixels: usize,
+) -> Result<Png, Error> {
+    decode_from(&mut reader, options, Some(max_pixels))
+}
+
+fn decode_from(
+    reader: &mut impl Read,
+    options: &DecodeOptions,
+    default_limit: Option<usize>,
+) -> Result<Png, Error> {
+    let mut decoder = StreamDecoder::for_reader(*options);
     let mut png = None;
     let mut input = [0; 8192];
     let (mut pos, mut end) = (0, 0);
-    loop {
-        let progress = decoder.process(&input[pos..end])?;
+    let default_verified = loop {
+        let progress = decoder.process_into(&input[pos..end], png.as_mut())?;
         pos += progress.consumed;
         match progress.status {
-            DecodeStatus::Event => collect(
-                &mut png,
-                decoder
-                    .event()
-                    .ok_or(Error::Invalid("missing decode event"))?,
-            )?,
+            DecodeStatus::Event => match decoder.event() {
+                Some(DecodeEvent::ImageEnd(ImageKind::Default)) if default_limit.is_some() => {
+                    break true;
+                }
+                Some(DecodeEvent::Header(info)) => {
+                    if default_limit.is_some_and(|max_pixels| {
+                        u64::from(info.width) * u64::from(info.height) > max_pixels as u64
+                    }) {
+                        return Err(Error::LimitExceeded);
+                    }
+                    collect(&mut png, &mut decoder, options.limits.max_output_bytes)?;
+                }
+                _ if default_limit.is_none() => {
+                    collect(&mut png, &mut decoder, options.limits.max_output_bytes)?;
+                }
+                _ => (),
+            },
             DecodeStatus::NeedInput => {
                 if pos != end {
                     return Err(Error::Invalid("decoder input progress"));
                 }
-                end = read(&mut reader, &mut input)?;
+                end = read(reader, &mut input)?;
                 pos = 0;
                 if end == 0 {
-                    decoder.finish()?;
-                    return png.ok_or(Error::Invalid("missing IHDR"));
+                    break false;
                 }
             }
             DecodeStatus::Done => {
-                if pos != end || read(&mut reader, &mut [0; 1])? != 0 {
+                if pos != end || read(reader, &mut [0; 1])? != 0 {
                     return Err(Error::Invalid("data after IEND"));
                 }
-                decoder.finish()?;
-                return png.ok_or(Error::Invalid("missing IHDR"));
+                break false;
             }
         }
+    };
+    if !default_verified {
+        decoder.finish()?;
     }
+    let mut png = png.ok_or(Error::Invalid("missing IHDR"))?;
+    (png.palette, png.transparency) = decoder.take_palette_and_transparency();
+    Ok(png)
 }

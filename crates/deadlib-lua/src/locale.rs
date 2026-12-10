@@ -8,7 +8,7 @@ use crate::ErrorKind;
 use std::{
     cmp::Ordering,
     sync::{
-        Mutex, RwLock,
+        Mutex, RwLock, RwLockReadGuard,
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
 };
@@ -17,15 +17,17 @@ static DECIMAL: Mutex<Decimal> = Mutex::new(Decimal::Dot);
 static DECIMAL_DOT: AtomicBool = AtomicBool::new(true);
 static COLLATE_C: AtomicBool = AtomicBool::new(true);
 static REVISION: AtomicU64 = AtomicU64::new(0);
-// Publish the class/case table and its C-locale flag as one snapshot.
-struct Ctype {
-    values: [u32; 256],
-    is_c: bool,
-}
-static CTYPE: RwLock<Ctype> = RwLock::new(Ctype {
-    values: [0; 256],
-    is_c: true,
+static CTYPE_C: AtomicBool = AtomicBool::new(true);
+static CTYPE: RwLock<CharacterRules> = RwLock::new(CharacterRules {
+    table: [0; 256],
+    ascii_end: [0; 2],
 });
+
+struct CharacterRules {
+    table: [u32; 256],
+    // First byte that maps differently from Rust's ASCII case conversion.
+    ascii_end: [usize; 2],
+}
 
 #[cfg(all(windows, target_env = "msvc"))]
 #[allow(unsafe_code)]
@@ -56,12 +58,35 @@ pub(crate) fn set(name: Option<&[u8]>, category: usize) -> Result<Option<Vec<u8>
                 DECIMAL_DOT.store(&**decimal == b".", AtomicOrdering::Release);
             }
             if let Some((ctype, ctype_c)) = cache.ctype {
-                *CTYPE
+                let mut values = CTYPE
                     .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Ctype {
-                    values: ctype,
-                    is_c: ctype_c,
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ascii_end = if ctype_c {
+                    [256; 2]
+                } else {
+                    [false, true].map(|upper| {
+                        let shift = if upper { 8 } else { 0 };
+                        ctype
+                            .iter()
+                            .enumerate()
+                            .position(|(index, &value)| {
+                                let byte = index as u8;
+                                let ascii = if upper {
+                                    byte.to_ascii_uppercase()
+                                } else {
+                                    byte.to_ascii_lowercase()
+                                };
+                                (value >> shift) as u8 != ascii
+                            })
+                            .unwrap_or(256)
+                    })
                 };
+                *values = CharacterRules {
+                    table: ctype,
+                    ascii_end,
+                };
+                CTYPE_C.store(ctype_c, AtomicOrdering::Release);
+                drop(values);
                 REVISION.fetch_add(1, AtomicOrdering::Release);
             }
             if let Some(collate_c) = cache.collate_c {
@@ -135,8 +160,11 @@ impl std::ops::Deref for Decimal {
         }
     }
 }
+pub(crate) fn decimal_is_dot() -> bool {
+    DECIMAL_DOT.load(AtomicOrdering::Acquire)
+}
 pub(crate) fn decimal() -> Decimal {
-    if DECIMAL_DOT.load(AtomicOrdering::Acquire) {
+    if decimal_is_dot() {
         Decimal::Dot
     } else {
         DECIMAL
@@ -146,7 +174,7 @@ pub(crate) fn decimal() -> Decimal {
     }
 }
 pub(crate) fn try_localize(bytes: &mut Vec<u8>) -> Result<(), Error> {
-    if !DECIMAL_DOT.load(AtomicOrdering::Acquire)
+    if !decimal_is_dot()
         && let Some(at) = bytes.iter().position(|&b| b == b'.')
     {
         let point = decimal();
@@ -164,7 +192,7 @@ pub(crate) fn try_localize_owned_from(
     bytes: &mut crate::memory::Buffer<u8>,
     start: usize,
 ) -> Result<(), Error> {
-    if !DECIMAL_DOT.load(AtomicOrdering::Acquire)
+    if !decimal_is_dot()
         && let Some(offset) = bytes[start..].iter().position(|&b| b == b'.')
     {
         let at = start + offset;
@@ -186,12 +214,18 @@ pub(crate) fn try_localize_owned_from(
     }
     Ok(())
 }
-fn mask(byte: u8) -> u32 {
-    CTYPE
+fn ctype() -> Option<RwLockReadGuard<'static, CharacterRules>> {
+    if CTYPE_C.load(AtomicOrdering::Acquire) {
+        return None;
+    }
+    let values = CTYPE
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .values[usize::from(byte)]
-        >> 16
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A locale change can publish C before this reader acquires the lock.
+    (!CTYPE_C.load(AtomicOrdering::Relaxed)).then_some(values)
+}
+fn mask(byte: u8) -> u32 {
+    ctype().map_or(0, |values| values.table[usize::from(byte)] >> 16)
 }
 pub(crate) fn is_alpha(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || (byte >= 128 && mask(byte) & 0x103 != 0)
@@ -202,72 +236,99 @@ pub(crate) fn is_alnum(byte: u8) -> bool {
 pub(crate) fn is_digit(byte: u8) -> bool {
     byte.is_ascii_digit() || (byte >= 128 && mask(byte) & 4 != 0)
 }
+pub(crate) fn ascii_space(byte: u8) -> bool {
+    (byte == b' ') | (byte.wrapping_sub(b'\t') <= b'\r' - b'\t')
+}
 pub(crate) fn is_space(byte: u8) -> bool {
-    matches!(byte, b'\t'..=b'\r' | b' ') || (byte >= 128 && mask(byte) & 8 != 0)
+    ascii_space(byte) || (byte >= 128 && mask(byte) & 8 != 0)
 }
-pub(crate) fn class(byte: u8, class: u8) -> bool {
-    if byte >= 128 {
-        let bits = mask(byte);
-        let hit = match class.to_ascii_lowercase() {
-            b'a' => bits & 0x103 != 0,
-            b'c' => bits & 32 != 0,
-            b'd' => bits & 4 != 0,
-            b'l' => bits & 2 != 0,
-            b'p' => bits & 16 != 0,
-            b's' => bits & 8 != 0,
-            b'u' => bits & 1 != 0,
-            b'w' => bits & 0x107 != 0,
-            b'x' => bits & 128 != 0,
-            b'z' => false,
-            _ => return byte == class,
+pub(crate) fn is_control(byte: u8) -> bool {
+    byte.is_ascii_control() || (byte >= 128 && mask(byte) & 32 != 0)
+}
+
+pub(crate) const fn ascii_class_bits(class: u8) -> [u64; 2] {
+    let mut bits = [0; 2];
+    let mut byte = 0u8;
+    while byte < 128 {
+        let hit = match class {
+            b'a' => byte.is_ascii_alphabetic(),
+            b'c' => byte.is_ascii_control(),
+            b'd' => byte.is_ascii_digit(),
+            b'l' => byte.is_ascii_lowercase(),
+            b'p' => byte.is_ascii_punctuation(),
+            b's' => matches!(byte, b'\t'..=b'\r' | b' '),
+            b'u' => byte.is_ascii_uppercase(),
+            b'w' => byte.is_ascii_alphanumeric(),
+            b'x' => byte.is_ascii_hexdigit(),
+            b'z' => byte == 0,
+            _ => unreachable!(),
         };
-        return hit != class.is_ascii_uppercase();
+        if hit {
+            bits[(byte / 64) as usize] |= 1u64 << (byte % 64);
+        }
+        byte += 1;
     }
-    let hit = match class.to_ascii_lowercase() {
-        b'a' => byte.is_ascii_alphabetic(),
-        b'c' => byte.is_ascii_control(),
-        b'd' => byte.is_ascii_digit(),
-        b'l' => byte.is_ascii_lowercase(),
-        b'p' => byte.is_ascii_punctuation(),
-        b's' => is_space(byte),
-        b'u' => byte.is_ascii_uppercase(),
-        b'w' => byte.is_ascii_alphanumeric(),
-        b'x' => byte.is_ascii_hexdigit(),
-        b'z' => byte == 0,
-        _ => return byte == class,
-    };
-    hit != class.is_ascii_uppercase()
+    bits
 }
-pub(crate) fn map_case(source: &[u8], upper: bool, output: &mut crate::memory::Buffer<u8>) {
-    let ctype = CTYPE
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if ctype.is_c {
-        for byte in source.iter().map(|b| {
-            if upper {
-                b.to_ascii_uppercase()
-            } else {
-                b.to_ascii_lowercase()
+
+pub(crate) fn add_class_bits(set: &mut [u64; 4], code: u8) {
+    let ([lo, hi], flags) = match code.to_ascii_lowercase() {
+        b'a' => (const { ascii_class_bits(b'a') }, 0x103),
+        b'c' => (const { ascii_class_bits(b'c') }, 32),
+        b'd' => (const { ascii_class_bits(b'd') }, 4),
+        b'l' => (const { ascii_class_bits(b'l') }, 2),
+        b'p' => (const { ascii_class_bits(b'p') }, 16),
+        b's' => (const { ascii_class_bits(b's') }, 8),
+        b'u' => (const { ascii_class_bits(b'u') }, 1),
+        b'w' => (const { ascii_class_bits(b'w') }, 0x107),
+        b'x' => (const { ascii_class_bits(b'x') }, 128),
+        b'z' => (const { ascii_class_bits(b'z') }, 0),
+        _ => {
+            set[usize::from(code / 64)] |= 1u64 << (code % 64);
+            return;
+        }
+    };
+    let mut bits = [lo, hi, 0, 0];
+    if flags != 0
+        && let Some(ctype) = ctype()
+    {
+        for (word, values) in bits[2..]
+            .iter_mut()
+            .zip(ctype.table[128..].as_chunks::<64>().0)
+        {
+            for (bit, &value) in values.iter().enumerate() {
+                *word |= u64::from(value & (flags << 16) != 0) << bit;
             }
-        }) {
-            output.push(byte);
         }
-    } else {
+    }
+    let complement = 0u64.wrapping_sub(u64::from(code.is_ascii_uppercase()));
+    for (word, members) in set.iter_mut().zip(bits) {
+        *word |= members ^ complement;
+    }
+}
+pub(crate) fn map_case(bytes: &mut [u8], upper: bool) {
+    let table = ctype();
+    if let Some(values) = table.as_deref() {
         let shift = if upper { 8 } else { 0 };
-        for &byte in source {
-            output.push((ctype.values[usize::from(byte)] >> shift) as u8);
+        let ascii_end = values.ascii_end[usize::from(upper)];
+        if bytes.len() < 1024 || ascii_end < 128 || (ascii_end != 256 && !bytes.is_ascii()) {
+            for byte in bytes {
+                *byte = (values.table[usize::from(*byte)] >> shift) as u8;
+            }
+            return;
         }
+    }
+    if upper {
+        bytes.make_ascii_uppercase();
+    } else {
+        bytes.make_ascii_lowercase();
     }
 }
 pub(crate) fn lower(byte: u8) -> u8 {
-    let ctype = CTYPE
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if ctype.is_c {
-        byte.to_ascii_lowercase()
-    } else {
-        ctype.values[usize::from(byte)] as u8
-    }
+    ctype().map_or_else(
+        || byte.to_ascii_lowercase(),
+        |values| values.table[usize::from(byte)] as u8,
+    )
 }
 pub(crate) fn compare(left: &[u8], right: &[u8]) -> Result<Ordering, Error> {
     if COLLATE_C.load(AtomicOrdering::Acquire) {
@@ -298,17 +359,39 @@ fn terminated(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(result)
 }
 
-pub(crate) fn parse_number(bytes: &[u8]) -> Option<f64> {
-    let bytes = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
+#[inline]
+pub(crate) fn trim_number_text(bytes: &[u8]) -> &[u8] {
+    let ascii_prefix = if bytes.len() >= 128 && ascii_space(bytes[0]) {
+        crate::pattern::scan_boundary(bytes, |byte| !ascii_space(byte))
+    } else {
+        0
+    };
+    let bytes = &bytes[ascii_prefix..];
+    // The skipped ASCII whitespace cannot contain the C-string terminator.
+    let nul = if bytes.len() < 32 {
+        bytes.iter().position(|&byte| byte == 0)
+    } else {
+        crate::pattern::find_byte(bytes, 0)
+    };
+    let bytes = &bytes[..nul.unwrap_or(bytes.len())];
     let start = bytes
         .iter()
         .position(|&b| !is_space(b))
         .unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|&b| !is_space(b))
-        .map_or(start, |i| i + 1);
-    let bytes = &bytes[start..end];
+    let bytes = &bytes[start..];
+    let end = if bytes.len() >= 64 && bytes.last().is_some_and(|&byte| ascii_space(byte)) {
+        trailing_space_end(bytes)
+    } else {
+        bytes
+            .iter()
+            .rposition(|&byte| !is_space(byte))
+            .map_or(0, |i| i + 1)
+    };
+    &bytes[..end]
+}
+
+pub(crate) fn parse_number(bytes: &[u8]) -> Option<f64> {
+    let bytes = trim_number_text(bytes);
     if DECIMAL_DOT.load(AtomicOrdering::Acquire) {
         return parse_normalized(bytes);
     }
@@ -316,26 +399,64 @@ pub(crate) fn parse_number(bytes: &[u8]) -> Option<f64> {
         return None;
     }
     let point = decimal();
-    if point.is_empty() || !bytes.windows(point.len()).any(|window| window == &*point) {
+    let has_point = match &*point {
+        [] => false,
+        [byte] => crate::pattern::find_byte(bytes, *byte).is_some(),
+        point => bytes.windows(point.len()).any(|window| window == point),
+    };
+    if !has_point {
         return parse_normalized(bytes);
     }
     crate::numeric::localized_number(bytes, &point)
 }
+
+fn trailing_space_end(bytes: &[u8]) -> usize {
+    let (head, blocks) = bytes.as_rchunks::<32>();
+    for (index, block) in blocks.iter().enumerate().rev() {
+        // ASCII-only whitespace needs no locale-sensitive classification.
+        if block
+            .iter()
+            .fold(false, |found, &byte| found | !ascii_space(byte))
+            && let Some(offset) = block.iter().rposition(|&byte| !is_space(byte))
+        {
+            return head.len() + index * 32 + offset + 1;
+        }
+    }
+    head.iter()
+        .rposition(|&byte| !is_space(byte))
+        .map_or(0, |i| i + 1)
+}
+
 fn parse_normalized(bytes: &[u8]) -> Option<f64> {
     let (negative, unsigned) = match bytes.first() {
         Some(b'-') => (true, &bytes[1..]),
         Some(b'+') => (false, &bytes[1..]),
         _ => (false, bytes),
     };
-    if unsigned.starts_with(b"0x") || unsigned.starts_with(b"0X") {
-        let hex = &unsigned[2..];
+    if let [b'0', b'x' | b'X', hex @ ..] = unsigned {
+        let hex = if hex.len() >= 64 && hex[0] == b'0' {
+            // Leading integer zeros leave both the significand and radix
+            // position unchanged. Keep one so the digit check still applies.
+            &hex[crate::pattern::byte_run(hex, b'0') - 1..]
+        } else {
+            hex
+        };
         return crate::numeric::hex_number(hex.iter().copied(), negative);
+    }
+    if let Some(integer) = crate::lexer::short_decimal_integer(unsigned) {
+        return Some(if negative { -integer } else { integer });
     }
     // UCRT's runtime converter truncates its decimal significand after 768
     // digits and clamps the textual exponent before adjusting for the radix
     // position. Short inputs cannot expose either difference from core's parser.
     if cfg!(all(windows, target_env = "msvc")) && bytes.len() > 768 {
-        return crate::numeric::localized_number(bytes, b".");
+        let unsigned = if unsigned.starts_with(b"00000000") {
+            // Keep a zero so the mantissa remains present before a dot or exponent.
+            &unsigned[crate::pattern::byte_run(unsigned, b'0') - 1..]
+        } else {
+            unsigned
+        };
+        return crate::numeric::decimal_number(unsigned.iter().copied(), negative);
     }
-    crate::lexer::parse_number(bytes)
+    std::str::from_utf8(bytes).ok()?.parse().ok()
 }

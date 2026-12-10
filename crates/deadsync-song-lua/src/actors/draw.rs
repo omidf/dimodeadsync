@@ -1,9 +1,6 @@
 //! Custom draw traversal and render-target scopes over the Rust host API.
 use super::*;
-use crate::draw_commands::{
-    Capture, Context, DRAW_INSTALLED_KEY, MAX_BYTES, MAX_OPS, RawCall, RawFrame, RawOp,
-    partially_opaque,
-};
+use crate::draw_commands::{Capture, Color, Context, DRAW_INSTALLED_KEY, Pose};
 use sprites::{field, set};
 
 const ACTIVE: &str = "__songlua_draw_callback_active";
@@ -47,47 +44,28 @@ fn function(call: &mut HostCall<'_>, actor: TableId) -> Result<Value, Error> {
         Err(call.error(b"actor draw function must be a function"))
     }
 }
-fn budget(call: &HostCall<'_>) -> Error {
-    call.error(b"custom draw capture exceeds its song budget")
-}
-fn push(call: &mut HostCall<'_>, op: RawOp) -> Result<(), Error> {
+fn target_command(call: &mut HostCall<'_>, target: usize, preserve: Option<bool>) -> Result<(), Error> {
     let live = live(call.store());
-    let store = call.store();
-    let Some(capture) = &mut store.draw_capture else {
-        return Ok(());
-    };
-    let Some(context) = &capture.context else {
-        return Ok(());
-    };
-    let owner = context.owner;
-    let extra = match &op {
-        RawOp::Draw(_, _, context, vertices) => {
-            context.parents.len() * size_of::<crate::SongLuaOverlayState>()
-                + vertices.as_ref().map_or(0, |vertices| {
-                    vertices.len() * size_of::<crate::SongLuaOverlayMeshVertex>()
-                })
-        }
-        _ => 0,
-    };
-    let bytes = size_of::<RawCall>() + extra;
-    if (!live && capture.frame_ops >= MAX_OPS) || capture.bytes.saturating_add(bytes) > MAX_BYTES {
-        return Err(budget(call));
+    if let Some(capture) = &mut call.store().draw_capture && capture.context.is_some() {
+        capture.target(target, preserve, live).map_err(|error| call.error(error.as_bytes()))?;
     }
-    capture.bytes += bytes;
-    capture.frame_ops += 1;
-    capture.calls.push(RawCall { owner, op });
     Ok(())
 }
 pub(super) fn begin(call: &mut HostCall<'_>, actor: TableId, preserve: bool) -> Result<(), Error> {
     let pointer = pointer(call, actor);
-    push(call, RawOp::Begin(pointer, preserve))?;
+    target_command(call, pointer, Some(preserve))?;
     if let Some(capture) = &mut call.store().draw_capture
         && let Some(prior) = capture.context.take()
     {
         let owner = prior.owner;
+        let color = prior.color;
+        let native_skipped = prior.native_skipped;
         capture.targets.push((pointer, prior));
         capture.context = Some(Context {
             owner,
+            // Native BeginRenderingTo resets matrices, not Actor internal colors.
+            color,
+            native_skipped,
             ..Context::default()
         });
     }
@@ -104,7 +82,7 @@ pub(super) fn finish(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Erro
     {
         return Err(call.error(b"FinishRenderingTo does not match the active target"));
     }
-    push(call, RawOp::Finish(pointer))?;
+    target_command(call, pointer, None)?;
     if let Some(capture) = &mut call.store().draw_capture
         && let Some((_, prior)) = capture.targets.pop()
     {
@@ -113,6 +91,7 @@ pub(super) fn finish(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Erro
     Ok(())
 }
 fn state(call: &mut HostCall<'_>, actor: TableId) -> Result<crate::SongLuaOverlayState, Error> {
+    let actor_id = actor;
     // The native preparation reader resolves an uninitialized Sprite's
     // Texture/AFT getter before reading later scalar fields. Keep this read
     // at draw time; snapshotting raw semantic state must not invoke it early.
@@ -145,12 +124,45 @@ fn state(call: &mut HostCall<'_>, actor: TableId) -> Result<crate::SongLuaOverla
     state.draw_order = actor.state.draw_order;
     state.hibernating = actor.hibernate > 0.0;
     state.spin_baked = live && actor.effects.spin_baked;
+    if state.vibrate {
+        state.vibrate_zoom = Some(actor.destination().zoom_x);
+    }
+    if live {
+        effects::render_live_time(call, actor_id, &mut state)?;
+        if let Some(actor) = call.store().actors.get(&actor_id) {
+            sprite_animation::render(actor, &mut state);
+        }
+        initial_state::normalize_live_scale(&mut state);
+    }
     Ok(state)
+}
+fn color(
+    call: &HostCall<'_>,
+    actor: TableId,
+    mut state: crate::SongLuaOverlayState,
+    inherited: Color,
+) -> (Color, bool) {
+    if let Some(actor) = call.store_ref().actors.get(&actor) {
+        // Bind the actor's current effect accumulator without reading Lua clocks
+        // or changing the raw pose retained in the draw payload.
+        effects::render_time(actor, [0.0; 2], &mut state);
+    }
+    let state = crate::playback::song_lua_pre_draw_local_colors(state, [0.0; 2]);
+    inherited.pre_draw(state)
 }
 fn scoped_context(
     call: &mut HostCall<'_>,
     actor: TableId,
     prior: &Context,
+) -> Result<Option<Context>, Error> {
+    scoped_context_for(call, actor, prior, false, false)
+}
+fn scoped_context_for(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    prior: &Context,
+    native: bool,
+    force_visible: bool,
 ) -> Result<Option<Context>, Error> {
     let transition = get_static(call, actor, b"__songlua_transition_state")?;
     if transition != Value::Nil {
@@ -166,6 +178,7 @@ fn scoped_context(
         return Ok(None);
     }
     let kind = assets::field(call, actor, b"__songlua_actor_type")?.unwrap_or_default();
+    let native = native || kind.eq_ignore_ascii_case("PlayerActor");
     if kind.eq_ignore_ascii_case("ActorFrameTexture") {
         let allocation = get_static(call, actor, b"__songlua_aft_allocation")?;
         if allocation == Value::Nil {
@@ -186,17 +199,33 @@ fn scoped_context(
     };
     let mut parents = Vec::with_capacity(prior.parents.len() + wrappers.len() + 1);
     parents.extend_from_slice(&prior.parents);
+    let mut native_skipped = prior.native_skipped;
+    // Actor::Draw starts the outermost direct wrapper with fresh internal
+    // colors, then replaces the owner's incoming tint with the inner result.
+    let mut inherited_color = if wrappers.is_empty() {
+        prior.color
+    } else {
+        Color::default()
+    };
     for wrapper in wrappers.into_iter().rev() {
-        let wrapper = state(call, wrapper)?;
-        if !wrapper.draw_visible() || (live && !partially_opaque(wrapper, &parents)) {
+        let wrapper_state = state(call, wrapper)?;
+        let (final_color, partially_opaque) = color(call, wrapper, wrapper_state, inherited_color);
+        if !wrapper_state.draw_visible() || ((live || native) && !partially_opaque) {
             return Ok(None);
         }
-        parents.push(wrapper);
+        native_skipped |= !partially_opaque;
+        inherited_color = final_color;
+        parents.push(wrapper_state);
     }
-    let state = state(call, actor)?;
-    if !state.draw_visible() || (live && !partially_opaque(state, &parents)) {
+    let mut state = state(call, actor)?;
+    if force_visible {
+        state.visible = true;
+    }
+    let (color, partially_opaque) = color(call, actor, state, inherited_color);
+    if !state.draw_visible() || ((live || native) && !partially_opaque) {
         return Ok(None);
     }
+    native_skipped |= !partially_opaque;
     parents.push(state);
     Ok(Some(Context {
         owner: prior.owner,
@@ -206,7 +235,76 @@ fn scoped_context(
         } else {
             prior.camera
         },
+        color,
+        inherited_color,
+        native_skipped,
     }))
+}
+
+fn native_player_boundary(call: &mut HostCall<'_>, root: TableId) -> Result<Option<usize>, Error> {
+    let globals = table(call, helper(call, 5)?)?;
+    let Value::Table(top) = get_static(call, globals, b"__songlua_top_screen")? else {
+        return Ok(None);
+    };
+    let store = call.store_ref();
+    Ok(store
+        .actors
+        .get(&top)
+        .and_then(|actor| store.scenes.get(&actor.scene))
+        .and_then(|scene| scene.song_session.as_ref())
+        .filter(|session| session.roots == root)
+        .map(|session| session.background_layer_count))
+}
+
+fn native_players(call: &mut HostCall<'_>) -> Result<(), Error> {
+    let globals = table(call, helper(call, 5)?)?;
+    let Value::Table(top) = get_static(call, globals, b"__songlua_top_screen")? else {
+        return Ok(());
+    };
+    let Some(context) = scoped_context_for(call, top, &Context::default(), true, false)? else {
+        return Ok(());
+    };
+    for index in 0..crate::LUA_PLAYERS {
+        let Some(actor) = live_feedback::attached_player(call, top, index)? else {
+            continue;
+        };
+        if scoped_context_for(call, actor, &context, true, false)?.is_some() {
+            // Player's board pass owns the positioner even when NoteField itself
+            // is invisible. Player/wrapper early-abort guards still apply.
+            live_feedback::draw_note_field(call, actor)?;
+        }
+    }
+    Ok(())
+}
+
+fn native_player_proxy(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    prior: &Context,
+) -> Result<(), Error> {
+    if prior.native_skipped {
+        return Ok(());
+    }
+    let Value::Table(target) = get_static(call, actor, b"__songlua_proxy_target_actor")? else {
+        return Ok(());
+    };
+    if !assets::field(call, target, b"__songlua_actor_type")?
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("PlayerActor"))
+    {
+        return Ok(());
+    }
+    // Keep generic preparation draw payloads, including transparent proxies.
+    // Native publication separately follows strict draw-entry guards, starting
+    // from the pre-proxy context so wrappers and colors are applied only once.
+    let Some(context) = scoped_context_for(call, actor, prior, true, false)? else {
+        return Ok(());
+    };
+    if scoped_context_for(call, target, &context, true, true)?.is_some() {
+        // ActorProxy temporarily forces only the target's own visibility. It
+        // leaves wrappers, alpha and hibernation intact, and submits it once.
+        live_feedback::draw_note_field(call, target)?;
+    }
+    Ok(())
 }
 fn children_each(
     call: &mut HostCall<'_>,
@@ -250,6 +348,16 @@ fn draw(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Error> {
         let result = (|| {
             let callback = function(call, actor)?;
             if callback != Value::Nil {
+                // ActorFrame::DrawPrimitives returns after a custom function;
+                // its SetInternalDiffuse/Glow child loop has not run.
+                call.store()
+                    .draw_capture
+                    .as_mut()
+                    .unwrap()
+                    .context
+                    .as_mut()
+                    .unwrap()
+                    .color = Color::default();
                 let result = call.with_roots(&[callback], |call| {
                     let sources = call.store().live_sources.is_some();
                     let observed = sources && !theme_callback(call, callback)?;
@@ -277,6 +385,9 @@ fn draw(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Error> {
                 screen.as_deref(),
                 Some("Underlay" | "Overlay" | "SongBackground" | "SongForeground" | "In")
             ) || matches!(player.as_deref(), Some("Judgment" | "Combo"));
+            if kind.eq_ignore_ascii_case("PlayerActor") && !context.native_skipped {
+                live_feedback::draw_note_field(call, actor)?;
+            }
             if kind.eq_ignore_ascii_case("Actor") {
                 return Ok(());
             }
@@ -305,6 +416,7 @@ fn draw(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Error> {
                     return Ok(());
                 }
                 table(call, target)?;
+                native_player_proxy(call, actor, &prior)?;
             }
             if !external
                 && (kind.eq_ignore_ascii_case("ActorFrame")
@@ -326,21 +438,27 @@ fn draw(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Error> {
                     "{kind} '{name}' (screen child '{}')",
                     screen.unwrap_or_default()
                 );
-                let bytes = label.len() + size_of::<(usize, String)>();
+                let bytes = label.capacity() + size_of::<(usize, String)>();
                 let store = call.store();
                 let capture = store.draw_capture.as_mut().unwrap();
-                if capture.bytes.saturating_add(bytes) > MAX_BYTES {
-                    return Err(budget(call));
+                match capture.reserve_bytes(bytes) {
+                    Ok(()) => { capture.labels.insert(pointer, label); }
+                    Err(error) => return Err(call.error(error.as_bytes())),
                 }
-                capture.bytes += bytes;
-                capture.labels.insert(pointer, label);
             }
             let vertices = meshes::read(call, actor)?.map(|mesh| mesh.vertices);
             let parents = Arc::from(&context.parents[..context.parents.len() - 1]);
-            push(
-                call,
-                RawOp::Draw(pointer, local, Context { parents, ..context }, vertices),
-            )
+            let pose = Pose {
+                state: local,
+                parents,
+                inherited_diffuse: context.inherited_color.diffuse,
+                inherited_glow: context.inherited_color.glow,
+                camera: context.camera.map(Arc::new),
+                vertices,
+            };
+            let live = live(call.store());
+            call.store().draw_capture.as_mut().unwrap().draw(pointer, pose, live)
+                .map_err(|error| call.error(error.as_bytes()))
         })();
         if target {
             finish(call, actor)?;
@@ -371,34 +489,25 @@ fn second(call: &mut HostCall<'_>) -> Result<f32, Error> {
 fn immediate(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Error> {
     let second = second(call)?;
     let owner = pointer(call, actor);
-    let start = {
+    let pending = {
         let store = call.store();
         let capture = store.draw_capture.get_or_insert_with(Capture::default);
         capture.context = Some(Context {
             owner,
             ..Context::default()
         });
-        capture.calls.len()
+        std::mem::take(&mut capture.pending)
     };
     let result = draw(call, actor);
     let store = call.store();
     let capture = store.draw_capture.as_mut().unwrap();
     capture.context = None;
-    let calls = capture.calls.split_off(start);
-    if !calls.is_empty() {
-        let bytes = size_of::<RawFrame>() + size_of::<usize>();
-        if capture.bytes.saturating_add(bytes) > MAX_BYTES {
-            return Err(budget(call));
-        }
-        capture.bytes += bytes;
-        capture.frames.push(RawFrame {
-            second,
-            immediate: true,
-            owners: vec![owner],
-            calls,
-        });
+    if result.is_err() {
+        capture.targets.clear();
     }
-    result
+    let recorded = capture.record(second, Some(owner));
+    capture.pending = pending;
+    result.and_then(|()| recorded.map_err(|error| call.error(error.as_bytes())))
 }
 fn visit(call: &mut HostCall<'_>, actor: TableId, prior: &Context) -> Result<(), Error> {
     if live(call.store()) && truthy(get_static(call, actor, b"__songlua_live_inactive")?) {
@@ -421,7 +530,9 @@ fn visit(call: &mut HostCall<'_>, actor: TableId, prior: &Context) -> Result<(),
         capture.context = None;
         if !capture.targets.is_empty() {
             capture.targets.clear();
-            return Err(call.error(b"draw callback left a render target active"));
+            if result.is_ok() {
+                return Err(call.error(b"draw callback left a render target active"));
+            }
         }
         return result;
     }
@@ -439,12 +550,42 @@ fn visit(call: &mut HostCall<'_>, actor: TableId, prior: &Context) -> Result<(),
             } else {
                 prior.camera
             },
+            color: prior
+                .color
+                .pre_draw(crate::playback::song_lua_pre_draw_local_colors(
+                    state, [0.0; 2],
+                ))
+                .0,
+            inherited_color: prior.color,
+            native_skipped: prior.native_skipped,
         };
-        return children_each(call, actor, |call, child| visit(call, child, &context));
+        let boundary = native_player_boundary(call, actor)?;
+        let mut index = 0;
+        let mut positioned = false;
+        children_each(call, actor, |call, child| {
+            if !positioned && boundary.is_some_and(|boundary| index >= boundary) {
+                // ScreenGameplay draws song backgrounds, then Player boards,
+                // before drawing its foreground children.
+                native_players(call)?;
+                positioned = true;
+            }
+            visit(call, child, &context)?;
+            index += 1;
+            Ok(())
+        })?;
+        if boundary.is_some() && !positioned {
+            native_players(call)?;
+        }
+        return Ok(());
     }
     let Some(context) = scoped_context(call, actor, prior)? else {
         return Ok(());
     };
+    if assets::field(call, actor, b"__songlua_actor_type")?
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("ActorProxy"))
+    {
+        native_player_proxy(call, actor, prior)?;
+    }
     children_each(call, actor, |call, child| visit(call, child, &context))
 }
 fn run(call: &mut HostCall<'_>, root: TableId) -> Result<(), Error> {
@@ -453,27 +594,44 @@ fn run(call: &mut HostCall<'_>, root: TableId) -> Result<(), Error> {
     {
         capture.context = None;
         capture.targets.clear();
-        capture.calls.clear();
+        capture.clear_calls();
         capture.owners.clear();
         capture.frames.retain(|frame| frame.immediate);
         if capture.frames.is_empty() {
-            capture.labels.clear();
-            capture.bytes = 0;
+            capture.reset_storage();
         }
         capture.frame_ops = 0;
     }
     let globals = table(call, helper(call, 5)?)?;
-    if !truthy(get(call, globals, DRAW_INSTALLED_KEY.as_bytes())?) {
+    let helpers = table(call, call.captures()[1])?;
+    let custom = truthy(get(call, globals, DRAW_INSTALLED_KEY.as_bytes())?);
+    if !custom
+        && !truthy(get_static(
+            call,
+            helpers,
+            proxies::PLAYER_DRAW_KEY.as_bytes(),
+        )?)
+    {
+        if native_player_boundary(call, root)?.is_some() {
+            native_players(call)?;
+        }
         if let Some(capture) = &mut call.store().draw_capture {
             capture.frame_ops = 0;
         }
         return Ok(());
     }
     let screen = get_static(call, globals, b"__songlua_top_screen")?;
-    let screen = if screen == Value::Nil {
-        None
+    let (screen, color, native_skipped) = if screen == Value::Nil {
+        (None, Color::default(), false)
     } else {
-        Some(state(call, table(call, screen)?)?)
+        let actor = table(call, screen)?;
+        let state = state(call, actor)?;
+        let color = color(call, actor, state, Color::default()).0;
+        // Capture keeps its existing screen transform/color. Native side
+        // effects also obey ScreenGameplay's outer wrapper entry guards.
+        let native_skipped =
+            scoped_context_for(call, actor, &Context::default(), true, false)?.is_none();
+        (Some(state), color, native_skipped)
     };
     let parents = screen.as_ref().map_or_else(
         || Arc::from([]),
@@ -485,27 +643,19 @@ fn run(call: &mut HostCall<'_>, root: TableId) -> Result<(), Error> {
         &Context {
             parents,
             camera: screen.filter(|state| state.fov.is_some()),
+            color,
+            native_skipped,
             ..Context::default()
         },
     );
+    if !custom {
+        return result;
+    }
     let second = second(call)?;
     if let Some(capture) = &mut call.store().draw_capture {
-        let bytes = size_of::<RawFrame>() + capture.owners.len() * size_of::<usize>();
-        if capture.bytes.saturating_add(bytes) > MAX_BYTES {
-            capture.calls.clear();
-            capture.owners.clear();
-            return Err(budget(call));
-        }
-        capture.bytes += bytes;
-        let calls = std::mem::take(&mut capture.calls);
-        let owners = std::mem::take(&mut capture.owners);
-        capture.frames.push(RawFrame {
-            second,
-            immediate: false,
-            owners,
-            calls,
-        });
+        let recorded = capture.record(second, None);
         capture.frame_ops = 0;
+        return result.and_then(|()| recorded.map_err(|error| call.error(error.as_bytes())));
     }
     result
 }

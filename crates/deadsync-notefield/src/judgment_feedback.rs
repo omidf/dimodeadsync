@@ -4,20 +4,21 @@ use crate::{
 };
 use deadlib_present::actors::{FlatDraw, FlatSprite, SpriteSource};
 use deadlib_render_core::BlendMode;
+use deadsync_core::hud_style::{HoldFeedbackStyle, JudgmentFeedbackStyle, TapFeedbackTween};
 use deadsync_core::input::MAX_COLS;
 use deadsync_gameplay::{
     HELD_MISS_TOTAL_DURATION, HOLD_JUDGMENT_TOTAL_DURATION, HeldMissRenderInfo,
     HoldJudgmentRenderInfo, JudgmentRenderInfo, VisualEffects,
 };
 use deadsync_rules::note::HoldResult;
-use deadsync_theme::JudgmentFeedbackStyle;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum TapJudgmentAnimation {
     #[default]
     Default,
     Still,
     Itg,
+    Tween(&'static TapFeedbackTween),
 }
 
 impl TapJudgmentAnimation {
@@ -25,6 +26,7 @@ impl TapJudgmentAnimation {
         match self {
             Self::Default | Self::Still => 0.9,
             Self::Itg => 1.0,
+            Self::Tween(tween) => tween.end_s,
         }
     }
 }
@@ -54,12 +56,13 @@ pub(crate) struct TapJudgmentFeedback<'a> {
     pub rotation_deg: f32,
 }
 
-/// Geometry borrowed from note preparation for this frame's active lane span.
+/// Pre-Mini geometry borrowed from note preparation for the active lane span.
 pub(crate) struct HoldIndicatorGeometry<'a> {
     pub col_offsets: &'a [f32],
     pub invert: &'a [f32],
     pub tornado: &'a [TornadoBounds],
     pub beat_factor: f32,
+    pub field_zoom: f32,
 }
 
 pub(crate) struct JudgmentFeedbackRequest<'a> {
@@ -71,11 +74,13 @@ pub(crate) struct JudgmentFeedbackRequest<'a> {
     pub tap_xy: [f32; 2],
     pub judgment_back: bool,
     pub judgment_zoom: f32,
+    pub tap_zoom: Option<f32>,
     pub judgment_animation: TapJudgmentAnimation,
     pub held_misses: &'a [Option<HeldMissRenderInfo>],
     pub held_miss_sprite: Option<&'a IndicatorSprite>,
     pub hold_judgments: &'a [Option<HoldJudgmentRenderInfo>],
     pub hold_sprite: Option<&'a IndicatorSprite>,
+    pub hold_style: Option<&'static HoldFeedbackStyle>,
     pub current_beat: f32,
     pub arrow_effect_time: f32,
     pub mini: f32,
@@ -97,12 +102,15 @@ pub(crate) struct JudgmentFeedbackRequest<'a> {
 pub(crate) fn compose_judgment_feedback(
     draws: &mut Vec<FlatDraw>,
     request: JudgmentFeedbackRequest<'_>,
-) {
+) -> std::ops::Range<usize> {
+    let start = draws.len();
     if request.blind {
-        return;
+        return start..start;
     }
     append_tap_judgment(draws, &request);
+    let end = draws.len();
     append_hold_indicators(draws, &request);
+    start..end
 }
 
 fn append_tap_judgment(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackRequest<'_>) {
@@ -110,8 +118,11 @@ fn append_tap_judgment(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackRequ
         return;
     };
     let elapsed = (request.elapsed_screen - feedback.render.started_at_screen_s).max(0.0);
-    let Some(zoom) = tap_judgment_zoom(elapsed, request.judgment_zoom, request.judgment_animation)
-    else {
+    let Some(scale) = tap_judgment_scale(
+        elapsed,
+        request.tap_zoom.unwrap_or(request.judgment_zoom),
+        request.judgment_animation,
+    ) else {
         return;
     };
     let columns = sprite.frame_cols.max(1);
@@ -129,7 +140,7 @@ fn append_tap_judgment(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackRequ
         z,
         feedback.rotation_deg,
         frame_index,
-        zoom,
+        scale,
         1.0,
     );
     if let Some(overlay_row) = feedback.overlay_row {
@@ -140,7 +151,7 @@ fn append_tap_judgment(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackRequ
             z,
             feedback.rotation_deg,
             (overlay_row * columns + col) as u32,
-            zoom,
+            scale,
             request.style.split_overlay_alpha,
         );
     }
@@ -156,26 +167,38 @@ pub(crate) fn tap_judgment_active(
     (elapsed_screen - render.started_at_screen_s).max(0.0) < animation.duration()
 }
 
-fn tap_judgment_zoom(elapsed: f32, zoom_mod: f32, animation: TapJudgmentAnimation) -> Option<f32> {
+fn tap_judgment_scale(
+    elapsed: f32,
+    zoom_mod: f32,
+    animation: TapJudgmentAnimation,
+) -> Option<[f32; 2]> {
     if elapsed >= animation.duration() {
         return None;
     }
-    let (start_zoom, settle_duration, shrink_start) = match animation {
-        TapJudgmentAnimation::Default => (0.8, 0.1, 0.7),
-        TapJudgmentAnimation::Still => return Some(0.75 * zoom_mod),
-        TapJudgmentAnimation::Itg => (1.0, 0.2, 0.8),
-    };
-    let zoom = if elapsed < settle_duration {
+    let (start_scale, resting_scale, settle_duration, shrink_start, shrink_duration) =
+        match animation {
+            TapJudgmentAnimation::Default => ([0.8_f32; 2], 0.75, 0.1, 0.7, 0.2),
+            TapJudgmentAnimation::Still => return Some([0.75 * zoom_mod; 2]),
+            TapJudgmentAnimation::Itg => ([1.0; 2], 0.75, 0.2, 0.8, 0.2),
+            TapJudgmentAnimation::Tween(tween) => (
+                tween.initial_scale,
+                1.0,
+                tween.settle_s,
+                tween.shrink_start_s,
+                tween.end_s - tween.shrink_start_s,
+            ),
+        };
+    let scale = if elapsed < settle_duration {
         let t = elapsed / settle_duration;
         let ease = (1.0 - t).mul_add(-(1.0 - t), 1.0);
-        (0.75_f32 - start_zoom).mul_add(ease, start_zoom)
+        start_scale.map(|start| (resting_scale - start).mul_add(ease, start))
     } else if elapsed < shrink_start {
-        0.75
+        [resting_scale; 2]
     } else {
-        let t = (elapsed - shrink_start) / 0.2;
-        0.75 * t.mul_add(-t, 1.0)
+        let t = (elapsed - shrink_start) / shrink_duration;
+        [resting_scale * t.mul_add(-t, 1.0); 2]
     };
-    Some(zoom * zoom_mod)
+    Some(scale.map(|axis| axis * zoom_mod))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,14 +209,17 @@ fn append_tap_sprite(
     z: i16,
     rotation_deg: f32,
     frame_index: u32,
-    zoom: f32,
+    scale: [f32; 2],
     alpha: f32,
 ) {
     append_sprite(
         draws,
         sprite.source.clone(),
         xy,
-        [sprite.frame_size[0] * zoom, sprite.frame_size[1] * zoom],
+        [
+            sprite.frame_size[0] * scale[0],
+            sprite.frame_size[1] * scale[1],
+        ],
         z,
         rotation_deg,
         frame_uv(frame_index, sprite.frame_cols, sprite.frame_rows),
@@ -219,13 +245,14 @@ fn append_hold_indicators(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackR
     let mut fallback_offsets;
     let mut fallback_invert;
     let mut fallback_tornado;
-    let (col_offsets, invert, tornado, beat_push) =
+    let (col_offsets, invert, tornado, beat_push, field_zoom) =
         if let Some(geometry) = request.prepared_geometry.as_ref() {
             (
                 geometry.col_offsets,
                 geometry.invert,
                 geometry.tornado,
                 geometry.beat_factor,
+                geometry.field_zoom,
             )
         } else {
             fallback_offsets = [0.0; MAX_COLS];
@@ -236,7 +263,7 @@ fn append_hold_indicators(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackR
                 request.noteskin_column_xs,
                 num_cols,
                 request.spacing_multiplier,
-                request.field_zoom,
+                1.0,
             );
             compute_active_note_geometry(
                 &request.visual,
@@ -254,6 +281,7 @@ fn append_hold_indicators(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackR
                     request.visual.beat_offset,
                     request.visual.beat_mult,
                 ),
+                request.field_zoom,
             )
         };
 
@@ -270,7 +298,7 @@ fn append_hold_indicators(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackR
                 continue;
             }
             let xy = [
-                indicator_x(request, i, beat_push, col_offsets, invert, tornado),
+                indicator_x(request, i, beat_push, col_offsets, invert, tornado, field_zoom),
                 player_metric_y(
                     request.screen_center_y,
                     request.field_center_y,
@@ -279,27 +307,45 @@ fn append_hold_indicators(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackR
                     request.style.held_miss_reverse_y,
                 ),
             ];
-            append_indicator_sprite(draws, sprite, xy, request.style.held_miss_z, 0, zoom);
+            append_indicator_sprite(draws, sprite, xy, request.style.held_miss_z, 0, zoom, 0.0);
         }
     }
 
     if let Some(sprite) = request.hold_sprite {
+        let (initial_zoom, final_zoom, release_rotation, show_missed_head) = request.hold_style.map_or(
+            (
+                request.style.hold_initial_zoom,
+                request.style.hold_final_zoom,
+                0.0,
+                true,
+            ),
+            |style| {
+                (style.initial_zoom, style.final_zoom, style.release_rotation_deg, style.show_missed_head)
+            },
+        );
         for (i, feedback) in request.hold_judgments.iter().take(num_cols).enumerate() {
             let Some(feedback) = feedback else { continue };
             let elapsed = (request.elapsed_screen - feedback.started_at_screen_s).max(0.0);
-            if elapsed >= HOLD_JUDGMENT_TOTAL_DURATION {
+            if elapsed >= HOLD_JUDGMENT_TOTAL_DURATION
+                || (feedback.result == HoldResult::Missed && !show_missed_head)
+            {
                 continue;
             }
             let progress = (elapsed / 0.3).clamp(0.0, 1.0);
-            let zoom = (request.style.hold_initial_zoom
-                + progress * (request.style.hold_final_zoom - request.style.hold_initial_zoom))
+            let zoom = (initial_zoom + progress * (final_zoom - initial_zoom))
                 * request.judgment_zoom;
-            let frame_index = match feedback.result {
-                HoldResult::Held => 0,
-                HoldResult::LetGo | HoldResult::Missed => 1,
+            let frame_index = u32::from(feedback.result != HoldResult::Held);
+            let rotation = if release_rotation != 0.0 && feedback.result == HoldResult::LetGo {
+                if feedback.alternate {
+                    release_rotation
+                } else {
+                    -release_rotation
+                }
+            } else {
+                0.0
             };
             let xy = [
-                indicator_x(request, i, beat_push, col_offsets, invert, tornado),
+                indicator_x(request, i, beat_push, col_offsets, invert, tornado, field_zoom),
                 player_metric_y(
                     request.screen_center_y,
                     request.field_center_y,
@@ -315,6 +361,7 @@ fn append_hold_indicators(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackR
                 request.style.hold_z,
                 frame_index,
                 [zoom, zoom],
+                rotation,
             );
         }
     }
@@ -327,9 +374,11 @@ fn indicator_x(
     col_offsets: &[f32],
     invert: &[f32],
     tornado: &[TornadoBounds],
+    field_zoom: f32,
 ) -> f32 {
-    hold_indicator_column_x(
-        request.playfield_center_x,
+    // Player::Update applies Mini after GetXPos, independently of HUD zoom.
+    let offset = hold_indicator_column_x(
+        0.0,
         local_col,
         beat_push,
         request.arrow_effect_time,
@@ -378,7 +427,8 @@ fn indicator_x(
             ..NoteXParams::default()
         },
         request.visual.tiny,
-    )
+    );
+    request.playfield_center_x + offset * field_zoom
 }
 
 fn append_indicator_sprite(
@@ -388,6 +438,7 @@ fn append_indicator_sprite(
     z: i16,
     frame_index: u32,
     zoom: [f32; 2],
+    rotation: f32,
 ) {
     append_sprite(
         draws,
@@ -398,7 +449,7 @@ fn append_indicator_sprite(
             sprite.frame_size[1] * zoom[1] * sprite.scale,
         ],
         z,
-        0.0,
+        rotation,
         frame_uv(frame_index, sprite.frame_cols, sprite.frame_rows),
         [1.0; 4],
     );
@@ -415,6 +466,7 @@ fn append_sprite(
     tint: [f32; 4],
 ) {
     draws.push(FlatDraw::Sprite(FlatSprite {
+        vertex_color_encoding: Default::default(),
         center,
         world_z: 0.0,
         size,
@@ -548,11 +600,13 @@ mod tests {
             tap_xy: [320.0, 150.0],
             judgment_back: false,
             judgment_zoom: 1.0,
+            tap_zoom: None,
             judgment_animation: TapJudgmentAnimation::Default,
             held_misses,
             held_miss_sprite: None,
             hold_judgments,
             hold_sprite: None,
+            hold_style: None,
             current_beat: 4.0,
             arrow_effect_time: 10.0,
             mini: 0.0,
@@ -567,6 +621,49 @@ mod tests {
             screen_height: 480.0,
             field_center_y: 5.0,
             column_reverse_percent: &[0.0, 1.0, 0.0, 1.0],
+        }
+    }
+
+    #[test]
+    fn themed_hold_style_uses_the_correct_cell_tween_and_release_angle() {
+        static STYLE: HoldFeedbackStyle = HoldFeedbackStyle {
+            initial_zoom: 1.25,
+            final_zoom: 1.0,
+            release_rotation_deg: 20.0,
+            show_missed_head: false,
+        };
+        let atlas = IndicatorSprite {
+            source: source("themed hold"),
+            frame_size: [78.0, 44.0],
+            frame_cols: 1,
+            frame_rows: 2,
+            scale: 1.0,
+        };
+        let mut draws = Vec::new();
+        for (result, alternate, elapsed, scale, angle, row) in [
+            (HoldResult::Held, false, 0.0, 1.25, 0.0, 0),
+            (HoldResult::LetGo, false, 0.15, 1.125, -20.0, 1),
+            (HoldResult::LetGo, true, 0.3, 1.0, 20.0, 1),
+            (HoldResult::Held, true, 0.799, 1.0, 0.0, 0),
+            (HoldResult::Missed, false, 0.15, 0.0, 0.0, 1),
+            (HoldResult::Held, false, 0.8, 0.0, 0.0, 0),
+        ] {
+            let holds = [Some(HoldJudgmentRenderInfo { result, started_at_screen_s: 0.0, alternate })];
+            let mut request = empty_request(&[], &holds);
+            request.hold_sprite = Some(&atlas);
+            request.hold_style = Some(&STYLE);
+            request.elapsed_screen = elapsed;
+            draws.clear();
+            assert!(compose_judgment_feedback(&mut draws, request).is_empty());
+            if scale == 0.0 {
+                assert!(draws.is_empty());
+                continue;
+            }
+            assert_eq!(draws.len(), 1);
+            assert_sprite(
+                &draws[0], "themed hold", [224.0, 155.0], [78.0 * scale, 44.0 * scale],
+                [1.0; 4], frame_uv(row, 1, 2), angle, 195,
+            );
         }
     }
 
@@ -664,17 +761,35 @@ mod tests {
             ),
         ] {
             for (elapsed, expected) in samples {
-                let zoom = tap_judgment_zoom(elapsed, 1.5, animation).unwrap();
+                let [zoom, zoom_y] = tap_judgment_scale(elapsed, 1.5, animation).unwrap();
+                assert_eq!(zoom, zoom_y);
                 assert!(
                     (zoom - expected * 1.5).abs() < 0.00001,
                     "{animation:?} at {elapsed}"
                 );
             }
             assert_eq!(
-                tap_judgment_zoom(animation.duration(), 1.5, animation),
+                tap_judgment_scale(animation.duration(), 1.5, animation),
                 None
             );
         }
+    }
+
+    #[test]
+    fn stretch_settles_each_axis_then_shrinks() {
+        let animation = TapJudgmentAnimation::Tween(&TapFeedbackTween {
+            initial_scale: [1.3, 1.7],
+            settle_s: 0.1,
+            shrink_start_s: 1.1,
+            end_s: 1.3,
+        });
+        assert_eq!(tap_judgment_scale(0.0, 1.0, animation), Some([1.3, 1.7]));
+        assert_eq!(tap_judgment_scale(0.1, 1.0, animation), Some([1.0; 2]));
+        assert_eq!(tap_judgment_scale(1.09, 1.0, animation), Some([1.0; 2]));
+        let scale = tap_judgment_scale(1.2, 1.0, animation).unwrap();
+        assert!((scale[0] - 0.75).abs() < 0.000_01);
+        assert_eq!(scale[0], scale[1]);
+        assert_eq!(tap_judgment_scale(1.3, 1.0, animation), None);
     }
 
     #[test]
@@ -734,6 +849,7 @@ mod tests {
             Some(HoldJudgmentRenderInfo {
                 result: HoldResult::LetGo,
                 started_at_screen_s: 2.05,
+                alternate: false,
             }),
         ];
         let mut request = empty_request(&held_misses, &hold_judgments);
@@ -788,6 +904,7 @@ mod tests {
         let holds = [Some(HoldJudgmentRenderInfo {
             result: HoldResult::Held,
             started_at_screen_s: 2.0,
+            alternate: false,
         }); MAX_COLS];
         let misses = [Some(HeldMissRenderInfo {
             started_at_screen_s: 2.0,
@@ -849,6 +966,7 @@ mod tests {
         let hold_judgments = [Some(HoldJudgmentRenderInfo {
             result: HoldResult::Held,
             started_at_screen_s: 2.0,
+            alternate: false,
         }); MAX_COLS];
         let reverse = [0.0; MAX_COLS];
         let info = judgment_info(2.0);
@@ -913,10 +1031,36 @@ mod tests {
     }
 
     #[test]
+    fn mini_hold_indicator_x_matches_native_player_scaling() {
+        let mut request = empty_request(&[], &[]);
+        request.arrow_effect_time = 0.0;
+        request.visual.drunk = 1.0;
+        request.visual.flip = 0.5;
+        request.visual.tiny = 1.0;
+        let columns = [-96.0, -32.0, 32.0, 96.0];
+        // Native GetXPos at col 0, time/travel zero: 100% Drunk adds 32,
+        // 50% Flip cancels the -96 lane offset, then 100% Tiny halves X.
+        // Player.cpp1000-1004 applies Mini to the resulting 16 pixels.
+        for zoom in [0.0, 0.005, -0.005, 0.75, 1.0, -0.5] {
+            let actual = indicator_x(
+                &request,
+                0,
+                0.0,
+                &columns,
+                &[0.0; 4],
+                &[TornadoBounds::default(); 4],
+                zoom,
+            );
+            assert_eq!(actual, request.playfield_center_x + 16.0 * zoom);
+        }
+    }
+
+    #[test]
     fn prepared_hold_geometry_matches_fallback_draws_bitwise() {
         let holds = [Some(HoldJudgmentRenderInfo {
             result: HoldResult::LetGo,
             started_at_screen_s: 2.0,
+            alternate: false,
         }); MAX_COLS];
         let misses = [Some(HeldMissRenderInfo {
             started_at_screen_s: 2.0,
@@ -956,7 +1100,7 @@ mod tests {
                         let mut offsets = [0.0; MAX_COLS];
                         let mut invert = [0.0; MAX_COLS];
                         let mut tornado = [TornadoBounds::default(); MAX_COLS];
-                        fill_lane_col_offsets(&mut offsets, columns, num_cols, 1.17, 0.73);
+                        fill_lane_col_offsets(&mut offsets, columns, num_cols, 1.17, 1.0);
                         compute_active_note_geometry(
                             &request.visual,
                             &offsets[..num_cols],
@@ -972,6 +1116,7 @@ mod tests {
                                 request.visual.beat_offset,
                                 request.visual.beat_mult,
                             ),
+                            field_zoom: request.field_zoom,
                         });
                         // Prepared geometry must bypass all fallback calculations.
                         request.spacing_multiplier = f32::NAN;
@@ -1018,7 +1163,7 @@ mod tests {
         let tornado = [TornadoBounds::default(); 4];
         let beat_push = 12.0;
 
-        let actual = indicator_x(&request, 1, beat_push, &col_offsets, &invert, &tornado);
+        let actual = indicator_x(&request, 1, beat_push, &col_offsets, &invert, &tornado, 1.0);
         let params = NoteXParams {
             screen_height: request.screen_height,
             tornado: request.visual.tornado,

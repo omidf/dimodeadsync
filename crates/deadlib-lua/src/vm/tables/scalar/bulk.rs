@@ -50,9 +50,9 @@ impl Vm {
         if prototype.vararg || prototype.compat_arg {
             return None;
         }
-        let constants = &loaded.constants[closure.prototype];
-        let mut code = &*prototype.code;
-        let mut lines = &*prototype.lines;
+        let constants = loaded.bound_constants(closure.prototype);
+        let mut code = prototype.code();
+        let mut metadata = prototype.metadata();
         let mut counter = None;
         let mut changed = None;
         if Self::sort_counter_prefix(code, prototype.params) {
@@ -89,7 +89,7 @@ impl Vm {
             });
             changed = Some(get.a);
             code = &code[3..];
-            lines = &lines[3..];
+            metadata = metadata.skip(3);
         }
         let initial = |register: u16| -> Option<bool> {
             if changed.is_some_and(|r| u16::from(r) == register) {
@@ -105,7 +105,7 @@ impl Vm {
             return Some(Plan {
                 predicate: Predicate::Always(first.c == 1 && initial(u16::from(first.a))?),
                 counter,
-                line: lines[0],
+                line: prototype.adjust_line(metadata.line_at(0)),
             });
         }
         let second = *code.get(1)?;
@@ -115,54 +115,48 @@ impl Vm {
                 Op::Load => initial(u16::from(first.a))?,
                 Op::Move if first.c != OPEN => initial(first.b)?,
                 _ => {
-                    return self.bulk_numeric_plan(
-                        first,
-                        second,
-                        code,
-                        lines,
-                        prototype.params,
-                        counter,
-                    );
+                    return self
+                        .bulk_numeric_plan(first, second, code, metadata, prototype, counter);
                 }
             };
             return Some(Plan {
                 predicate: Predicate::Always(value),
                 counter,
-                line: lines[1],
+                line: prototype.adjust_line(metadata.line_at(1)),
             });
         }
-        self.bulk_numeric_plan(first, second, code, lines, prototype.params, counter)
+        self.bulk_numeric_plan(first, second, code, metadata, prototype, counter)
     }
     fn bulk_numeric_plan(
         &self,
         first: Instruction,
         second: Instruction,
         code: &[Instruction],
-        lines: &[u32],
-        params: u16,
+        metadata: crate::memory::MetadataView<'_>,
+        prototype: &crate::bytecode::Prototype,
         counter: Option<Counter>,
     ) -> Option<Plan> {
-        if params < 2
+        if prototype.params < 2
             || !matches!(first.op, Op::Lt | Op::Gt)
             || !matches!((first.b, first.c), (0, 1) | (1, 0))
         {
             return None;
         }
         let line = if second.op == Op::Return && second.c == 1 && second.a == first.a {
-            lines[1]
+            metadata.line_at(1)
         } else if second.op == Op::Bool && second.c == 0 {
             let third = *code.get(2)?;
             if third.op != Op::Return || third.c != 1 || third.a != second.a {
                 return None;
             }
-            lines[2]
+            metadata.line_at(2)
         } else {
             return None;
         };
         Some(Plan {
             predicate: Predicate::Numbers((first.op == Op::Gt) ^ (first.b == 1)),
             counter,
-            line,
+            line: prototype.adjust_line(line),
         })
     }
     pub(in crate::vm::tables) fn try_bulk_sort(
@@ -172,17 +166,14 @@ impl Vm {
         comparator: Value,
         error_line: &mut Option<u32>,
     ) -> Result<bool, Error> {
-        if !self.sort_fast_context() || !self.numeric_sort_gc_ready() {
+        if !self.sort_fast_context() || !self.gc_checkpoint_idle() {
             return Ok(false);
         }
         let Some(mut plan) = self.bulk_sort_plan(comparator) else {
             return Ok(false);
         };
         let numbers = matches!(plan.predicate, Predicate::Numbers(_));
-        if self.tables[slot_index(table.0)]
-            .scalar_sort_values(len, numbers)
-            .is_none()
-        {
+        if !self.tables[slot_index(table.0)].can_sort_scalars(len, numbers) {
             return Ok(false);
         }
         if len > 1 {
@@ -196,31 +187,42 @@ impl Vm {
                 self.check_c_call()?;
             }
             self.check_calls()?;
-            if !self.numeric_sort_gc_ready() {
+            if !self.gc_checkpoint_idle() {
                 return Ok(false);
             }
         }
         let before = self.raw_index(table, 0);
         let after = self.raw_index(table, len as i64 + 1);
-        let values = self.tables[slot_index(table.0)]
-            .scalar_sort_values(len, numbers)
-            .expect("validated primitive array");
         let mut compared = false;
-        let result = crate::table::sort::scalar(values, after, before, |left, right| {
-            compared = true;
-            if let Some(counter) = &mut plan.counter {
-                counter.step();
-            }
-            match plan.predicate {
-                Predicate::Always(value) => value,
-                Predicate::Numbers(reverse) => {
-                    let (Value::Number(left), Value::Number(right)) = (left, right) else {
-                        unreachable!("strict numeric predicate stays within its numeric array");
-                    };
-                    if reverse { left > right } else { left < right }
-                }
-            }
-        });
+        let result = if matches!(plan.predicate, Predicate::Always(false)) && plan.counter.is_none()
+        {
+            compared = len > 1;
+            self.tables[slot_index(table.0)].sort_scalars(len, after, before, true, |_, _| false)
+        } else {
+            self.tables[slot_index(table.0)].sort_scalars(
+                len,
+                after,
+                before,
+                false,
+                |left, right| {
+                    compared = true;
+                    if let Some(counter) = &mut plan.counter {
+                        counter.step();
+                    }
+                    match plan.predicate {
+                        Predicate::Always(value) => value,
+                        Predicate::Numbers(reverse) => {
+                            let (Value::Number(left), Value::Number(right)) = (left, right) else {
+                                unreachable!(
+                                    "strict numeric predicate stays within its numeric array"
+                                );
+                            };
+                            if reverse { left > right } else { left < right }
+                        }
+                    }
+                },
+            )
+        };
         if compared {
             *error_line = Some(plan.line);
         }

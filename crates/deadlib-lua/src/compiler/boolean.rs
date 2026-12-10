@@ -3,51 +3,129 @@ use super::*;
 
 /// Resolve shared unconditional jumps once, including cycles in empty loops.
 /// Boolean LOADBOOL skips remain adjacent to their two materializers.
-pub(super) fn thread_jumps(code: &mut [Emission]) -> Result<(), Error> {
-    if !code.iter().any(|i| i.op == Op::Jump && i.b == 0) {
-        return Ok(());
-    }
-    const NEW: u32 = u32::MAX;
-    const VISITING: u32 = u32::MAX - 1;
-    let mut targets = fallible::repeat(NEW, code.len())?;
-    let mut path = Vec::new();
-    for pc in 0..code.len() {
-        if code[pc].op != Op::Jump || code[pc].b != 0 || targets[pc] != NEW {
+pub(super) fn thread_jumps(code: &mut [Emission]) {
+    let plain = |i: &Emission| i.op == Op::Jump && i.b == 0;
+    let Some(first) = code.iter().position(plain) else {
+        return;
+    };
+    const NO_LINK: u32 = u32::MAX;
+    const VISITING: u16 = u16::MAX;
+    const RESOLVED: u16 = u16::MAX - 1;
+    for pc in first..code.len() {
+        if !plain(&code[pc]) {
             continue;
         }
-        let mut target = pc;
-        while let Some(i) = code.get(target) {
-            if i.op != Op::Jump || i.b != 0 || targets[target] != NEW {
+        let mut target = pc as u32;
+        let mut back = NO_LINK;
+        // While walking a chain, each jump's target becomes the link back to
+        // the preceding jump. The marker also detects a cycle in this walk.
+        while let Some(i) = code.get_mut(target as usize) {
+            if !plain(i) {
                 break;
             }
-            targets[target] = VISITING;
-            path.try_push(target)?;
-            target = i.c as usize;
+            let next = i.c;
+            i.c = back;
+            i.b = VISITING;
+            back = target;
+            target = next;
         }
-        let destination = match targets.get(target) {
-            Some(&resolved) if resolved < VISITING => resolved,
-            _ => target as u32,
-        };
-        for step in path.drain(..) {
-            targets[step] = destination;
+        let destination = code
+            .get(target as usize)
+            .filter(|i| i.op == Op::Jump && i.b == RESOLVED)
+            .map_or(target, |i| i.c);
+        while back != NO_LINK {
+            let i = &mut code[back as usize];
+            back = i.c;
+            i.c = destination;
+            i.b = RESOLVED;
         }
     }
-    for i in code {
-        if matches!(i.op, Op::Jump | Op::JumpFalse | Op::JumpTrue)
+    for pc in 0..code.len() {
+        let i = code[pc];
+        if i.op == Op::Jump && i.b == RESOLVED {
+            // Every plain jump already holds its resolved target.
+            code[pc].b = 0;
+        } else if matches!(i.op, Op::Jump | Op::JumpFalse | Op::JumpTrue)
             && i.b != BOOLEAN_SKIP
-            && let Some(&target) = targets.get(i.c as usize)
-            && target < VISITING
+            && let Some(target) = code.get(i.c as usize)
+            && target.op == Op::Jump
+            && matches!(target.b, 0 | RESOLVED)
         {
-            i.c = target;
+            code[pc].c = target.c;
         }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn jump_threading_preserves_cycles_and_boolean_skips() {
+    let mut code = [
+        (Op::JumpFalse, 0, 4),
+        (Op::Load, 0, 0),
+        (Op::Jump, 0, 3),
+        (Op::Jump, 0, 2),
+        (Op::Jump, 0, 2),
+        (Op::Jump, BOOLEAN_SKIP, 4),
+        (Op::Jump, direct::HOOK_JUMP, 8),
+        (Op::ForLoop, 0, 4),
+        (Op::Jump, 0, 9),
+        (Op::Return, 0, 0),
+    ]
+    .map(|(op, b, c)| Emission {
+        instruction: Instruction { op, a: 0, b, c },
+        metadata: MetadataPool::default().encode(1, 1, 0).unwrap(),
+    });
+    thread_jumps(&mut code);
+    assert_eq!(code.map(|i| i.c), [2, 0, 2, 2, 2, 4, 9, 4, 9, 0]);
+    assert_eq!(
+        code.map(|i| i.b),
+        [0, 0, 0, 0, 0, BOOLEAN_SKIP, direct::HOOK_JUMP, 0, 0, 0]
+    );
+    assert!(
+        code.iter()
+            .all(|i| MetadataPool::default().line(i.metadata) == 1
+                && MetadataPool::default().hook(i.metadata) == 1)
+    );
 }
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct List {
     head: u32,
     tail: u32,
+}
+impl List {
+    pub(super) fn join(&mut self, code: &mut [Emission], right: Self) {
+        if right.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.head = right.head;
+        } else {
+            code[self.tail as usize - 1].c = right.head;
+        }
+        self.tail = right.tail;
+    }
+
+    pub(super) fn is_empty(self) -> bool {
+        self.head == 0
+    }
+
+    pub(super) fn take(&mut self, code: &[Emission]) -> Option<usize> {
+        let pc = self.head.checked_sub(1)? as usize;
+        self.head = code[pc].c;
+        Some(pc)
+    }
+
+    pub(super) fn push(&mut self, code: &mut [Emission], pc: usize) {
+        let link = pc as u32 + 1;
+        if self.tail != 0 {
+            code[self.tail as usize - 1].c = link;
+        } else {
+            self.head = link;
+        }
+        self.tail = link;
+        code[pc].c = 0;
+    }
 }
 #[derive(Clone, Copy)]
 enum Value {
@@ -74,27 +152,12 @@ impl Default for Boolean {
         }
     }
 }
-impl Compiler<'_> {
-    fn list_push(&mut self, list: &mut List, pc: usize) {
-        let link = pc as u32 + 1;
-        if list.tail != 0 {
-            self.function.code[list.tail as usize - 1].c = link;
-        } else {
-            list.head = link;
-        }
-        list.tail = link;
-        self.function.code[pc].c = 0;
+impl Compiler<'_, '_> {
+    pub(super) fn list_push(&mut self, list: &mut List, pc: usize) {
+        list.push(&mut self.function.code, pc);
     }
-    fn list_join(&mut self, left: &mut List, right: List) {
-        if right.head == 0 {
-            return;
-        }
-        if left.tail != 0 {
-            self.function.code[left.tail as usize - 1].c = right.head;
-        } else {
-            left.head = right.head;
-        }
-        left.tail = right.tail;
+    pub(super) fn list_join(&mut self, left: &mut List, right: List) {
+        left.join(&mut self.function.code, right);
     }
     pub(super) fn list_patch(&mut self, mut list: List, target: usize) {
         while list.head != 0 {
@@ -105,8 +168,8 @@ impl Compiler<'_> {
     }
     fn pop_boolean_code(&mut self) -> Instruction {
         let removed = self.function.code.pop().unwrap();
-        self.function.hook_visible -= usize::from(removed.hook != 0);
-        self.function.debug_lines.pop();
+        self.function.hook_visible -=
+            usize::from(self.function.line_pairs.hook(removed.metadata) != 0);
         removed.instruction
     }
     pub(super) fn boolean_node(&mut self, id: ExprId, work: u8) -> Result<(), Error> {
@@ -116,7 +179,7 @@ impl Compiler<'_> {
                 self.tasks.try_push(Task::BooleanLeft(inner, work))?;
                 self.tasks.try_push(Task::BooleanNode(left, work))?;
             }
-            Expr::Unary(Kind::Not, child) => {
+            Expr::Unary(Kind::Not, child, ..) => {
                 self.tasks.try_push(Task::BooleanNot(inner, work))?;
                 self.tasks.try_push(Task::BooleanNode(child, work))?;
             }
@@ -197,8 +260,8 @@ impl Compiler<'_> {
                 match &self.ast.exprs[id].0 {
                     Expr::Nil => self.load(work, Constant::Nil)?,
                     Expr::Boolean(v) => self.load(work, Constant::Boolean(*v))?,
-                    Expr::String(v) => self.load_string(work, v)?,
-                    _ => self.load(work, Constant::Number(self.folded[id].unwrap()))?,
+                    Expr::String(v) => self.load_string(work, v.view(self.ast))?,
+                    _ => self.load(work, Constant::Number(self.ast.literal_number(id).unwrap()))?,
                 }
                 (work, false, false)
             }
@@ -221,7 +284,7 @@ impl Compiler<'_> {
                     let instruction = self.pop_boolean_code();
                     (instruction.b as u8, true, false)
                 } else {
-                    self.discharge_line(value.origin, line, LineUse::Condition);
+                    self.discharge_line(value.origin, line, LineUse::Condition)?;
                     (reg, false, false)
                 }
             }
@@ -237,7 +300,7 @@ impl Compiler<'_> {
             0,
         )?;
         if comparison {
-            self.debug_line(0);
+            self.debug_line(0)?;
         }
         self.list_push(
             if wanted {
@@ -250,7 +313,7 @@ impl Compiler<'_> {
         Ok(())
     }
     pub(super) fn boolean_left(&mut self, id: ExprId, work: u8) -> Result<(), Error> {
-        let Expr::Binary(op, _, right, line) = self.ast.exprs[id].0 else {
+        let Expr::Binary(op, _, right, line, ..) = self.ast.exprs[id].0 else {
             unreachable!("boolean logical node")
         };
         let mut value = self.boolean;
@@ -311,8 +374,7 @@ impl Compiler<'_> {
                     self.function.code[pc].a = dst;
                     self.live_register(u16::from(dst));
                     let after = self.live_map()?;
-                    self.function.code[pc].live =
-                        (self.function.code[pc].live & 0xffff) | (u32::from(after) << 16);
+                    self.function.set_after_map(pc, after)?;
                 }
                 _ => unreachable!("negated boolean result"),
             }
@@ -326,7 +388,7 @@ impl Compiler<'_> {
             let no = self.function.code.len();
             self.load(dst, Constant::Boolean(false))?;
             let skip = self.emit(Op::Jump, 0, BOOLEAN_SKIP, 0)?;
-            self.debug_line(0);
+            self.debug_line(0)?;
             let yes = self.function.code.len();
             self.load(dst, Constant::Boolean(true))?;
             self.patch(skip);

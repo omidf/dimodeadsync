@@ -27,6 +27,7 @@ mod chunk51;
 mod compiler;
 mod error;
 mod format;
+mod hash;
 mod lexer;
 mod locale;
 #[allow(unsafe_code)]
@@ -52,7 +53,8 @@ pub use vm::{
     GcOperation, HeapStats, HostCall, HostFunction, HostThreadState, IndexResolver, IndexView,
     MemoryUsage, NativeBuiltinBody, NativeCallStatus, NativeDebugFrame, NativeDebugInfo,
     NativeDebugString, NativeHook, NativeHookEvent, NativeHookInfo, NativeLoadStatus, NativeStack,
-    NativeThreadStack, NativeThreadStatus, Root, Vm,
+    NativeThreadStack, NativeThreadStatus, NumberFields, Root, TripletFieldResolver,
+    TripletResolver, Vm,
 };
 
 /// Compile Lua 5.1 source or a native chunk into verified, VM-independent bytecode.
@@ -78,5 +80,5 @@ pub fn compile_named(source: &[u8], name: &[u8]) -> Result<Program, Error> {
     if source.first() == Some(&27) {
         return chunk51::compile(source, name, 0);
     }
-    compiler::compile(parser::parse(source)?, name)
+    compiler::compile(parser::parse(source)?, source, name)
 }

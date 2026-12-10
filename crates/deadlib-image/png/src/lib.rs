@@ -1,8 +1,7 @@
 //! Independent PNG codec. See the coverage document for verified capabilities.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod apng;
-mod checksum;
 mod codec;
 mod composite;
 mod metadata;
@@ -13,7 +12,8 @@ pub mod zlib;
 
 pub use codec::{
     AncillaryChunk, AnimationPolicy, ChunkPosition, DecodeOptions, EncodeOptions, Filter, Limits,
-    PalettePolicy, Png, Transparency, decode, decode_with_options, encode,
+    MetadataPolicy, PalettePolicy, Png, Transparency, decode, decode_with_options, encode,
+    read_header,
 };
 
 pub use apng::{Animation, BlendOp, DisposeOp, Frame, FrameControl};
@@ -22,9 +22,9 @@ pub use deadlib_image::{ColorType, Image, Samples};
 pub use metadata::{LANGUAGE_SUBTAG_REGISTRY_DATE, Metadata};
 pub use stream::{
     DecodeEvent, DecodeProgress, DecodeStatus, ImageInfo, ImageKind, Row, RowSamples,
-    StreamDecoder, decode_reader,
+    StreamDecoder, decode_default_reader, decode_reader,
 };
-pub use stream::{EncodeStats, encode_writer};
+pub use stream::{EncodeStats, encode_rgba8_writer, encode_writer};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -54,6 +54,20 @@ impl std::error::Error for Error {}
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error.to_string())
+    }
+}
+
+impl From<deadlib_compress::Error> for Error {
+    #[inline]
+    fn from(error: deadlib_compress::Error) -> Self {
+        use deadlib_compress::Error as CompressError;
+        match error {
+            CompressError::Truncated => Self::Truncated,
+            CompressError::Invalid(reason) => Self::Invalid(reason),
+            CompressError::Checksum => Self::Checksum,
+            CompressError::LimitExceeded => Self::LimitExceeded,
+            CompressError::Allocation => Self::Allocation,
+        }
     }
 }
 

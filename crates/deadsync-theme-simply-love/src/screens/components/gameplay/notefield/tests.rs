@@ -1,11 +1,9 @@
 use super::{
-    JudgmentSpriteMetadata, ResolvedComboMilestoneAssets, ResolvedJudgmentAssets,
-    combo_milestone_assets, error_bar_trim_max_window_ix, gameplay_notefield_plan,
-    hold_explosion_enabled, judgment_frame_size, prewarm_actor_resources,
+    ResolvedComboMilestoneAssets, ResolvedJudgmentAssets,
+    combo_milestone_assets, gameplay_notefield_plan,
 };
 use crate::notefield_style::notefield_style;
-use crate::screens::gameplay::GameplayNoteskinAssets;
-use deadlib_present::actors::{ActorResourceArena, SpriteSource};
+use deadlib_present::actors::SpriteSource;
 use deadsync_assets::noteskin::load_itg_skin;
 use deadsync_core::note::NoteType;
 use deadsync_gameplay::{ActiveHold, hold_explosion_active, hold_head_render_flags};
@@ -13,17 +11,13 @@ use deadsync_notefield::{error_bar_boundaries_s, offset_center};
 use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteskinSlot, Quantization, Style};
 use deadsync_profile as profile_data;
 use deadsync_rules::timing;
-use std::sync::Arc;
 
 #[test]
-fn song_plan_preserves_profile_derived_notefield_behavior() {
+fn song_plan_preserves_profile_derived_hud_appearance() {
     crate::tests::init_paths();
     let mut profile = profile_data::Profile::default();
-    profile.note_field_offset_x = 99;
-    profile.note_field_offset_y = -99;
     profile.judgment_offset_x = profile_data::HUD_OFFSET_MAX + 10;
     profile.combo_offset_y = profile_data::HUD_OFFSET_MIN - 10;
-    profile.measure_lines = profile_data::MeasureLines::Eighth;
     profile.hide_combo = true;
     profile.combo_font = profile_data::ComboFont::Unprofessional;
     profile.error_bar_active_mask =
@@ -38,7 +32,6 @@ fn song_plan_preserves_profile_derived_notefield_behavior() {
     );
 
     assert_eq!(plan.hud_style, notefield_style());
-    assert_eq!(plan.options.notefield_offset, [50.0, -50.0]);
     assert_eq!(
         plan.options.judgment_offset[0],
         profile_data::HUD_OFFSET_MAX as f32
@@ -47,21 +40,13 @@ fn song_plan_preserves_profile_derived_notefield_behavior() {
         plan.options.combo_offset[1],
         profile_data::HUD_OFFSET_MIN as f32
     );
-    assert_eq!(
-        plan.options.frame_features.measure_line_mode,
-        deadsync_notefield::MeasureLineMode::Eighth
-    );
-    assert!(!plan.options.frame_features.combo_visible);
+    assert!(!plan.options.combo_visible);
     assert!(plan.options.error_bar_modes.colorful);
-    assert!(plan.options.frame_features.error_bar_text);
+    assert!(plan.options.error_bar_text);
     assert!(plan.options.text_error_bar_centered);
     assert_eq!(plan.options.blue_fantastic_window_s, 0.012_345);
     assert_eq!(plan.small_combo_font, "combo_unprofessional");
     assert_eq!(plan.combo_font, Some("combo_unprofessional"));
-    assert_eq!(
-        plan.tap_explosion_noteskin_visible,
-        !profile.tap_explosion_noteskin_hidden()
-    );
 }
 
 #[test]
@@ -120,77 +105,6 @@ fn combo_milestone_sizes_refresh_only_when_visual_sources_change() {
     assert_eq!(refreshed, [[99.0, 101.0]; 4]);
 }
 
-#[test]
-fn cached_judgment_metadata_refreshes_only_when_registry_generation_changes() {
-    crate::tests::init_paths();
-    let cached = ResolvedJudgmentAssets::from_profile(&profile_data::Profile::default());
-    let first = JudgmentSpriteMetadata {
-        frame_size: [128.0, 64.0],
-        frame_cols: 2,
-        frame_rows: 7,
-    };
-    let refreshed = JudgmentSpriteMetadata {
-        frame_size: [256.0, 128.0],
-        frame_cols: 4,
-        frame_rows: 8,
-    };
-
-    assert_eq!(
-        cached.judgment_sprite_metadata_for_generation(10, |_| first),
-        Some(first)
-    );
-    assert_eq!(
-        cached.judgment_sprite_metadata_for_generation(10, |_| {
-            panic!("same registry generation must reuse cached metadata")
-        }),
-        Some(first)
-    );
-    assert_eq!(
-        cached.judgment_sprite_metadata_for_generation(11, |_| refreshed),
-        Some(refreshed)
-    );
-}
-
-fn note_slot_base_size<S: NoteskinSlot>(slot: &S, scale: f32) -> [f32; 2] {
-    if let Some(model) = slot.model() {
-        let size = model.size();
-        if size[0] > f32::EPSILON && size[1] > f32::EPSILON {
-            return [size[0] * scale, size[1] * scale];
-        }
-    }
-    let logical = slot.logical_size();
-    [logical[0] * scale, logical[1] * scale]
-}
-
-#[test]
-fn actor_resource_prewarm_covers_every_noteskin_slot() {
-    crate::tests::init_paths();
-    let style = Style {
-        num_cols: 4,
-        num_players: 1,
-    };
-    let noteskin = Arc::new(
-        load_itg_skin(&style, "default").expect("dance/default should load from assets/noteskins"),
-    );
-    let assets = GameplayNoteskinAssets {
-        noteskin: [Some(Arc::clone(&noteskin)), None],
-        mine_noteskin: [Some(Arc::clone(&noteskin)), None],
-        receptor_noteskin: [Some(Arc::clone(&noteskin)), None],
-        tap_explosion_noteskin: [Some(Arc::clone(&noteskin)), None],
-    };
-    let profiles = std::array::from_fn(|_| profile_data::Profile::default());
-    let arena = ActorResourceArena::default();
-
-    prewarm_actor_resources(&arena, &assets, &profiles, 1);
-    let warmed = arena.stats();
-    noteskin.for_each_slot(|slot| {
-        let _ = slot.actor_texture_source(&arena, &deadlib_assets::METADATA_TEXTURE_CONTEXT);
-    });
-
-    assert!(warmed.textures > 0);
-    assert_eq!(arena.stats().texture_misses, warmed.texture_misses);
-    assert_eq!(arena.stats().texture_saturated, 0);
-}
 
 #[test]
 fn hold_head_render_flags_keep_early_hit_inactive_before_receptor() {
@@ -255,29 +169,6 @@ fn hold_explosion_requires_live_hold_state() {
     assert!(!hold_explosion_active(Some(&exhausted), 100.0, 100.0));
     assert!(!hold_explosion_active(Some(&let_go), 100.0, 100.0));
     assert!(!hold_explosion_active(None, 100.0, 100.0));
-}
-
-#[test]
-fn hold_explosion_option_uses_holding_mask() {
-    crate::tests::init_paths();
-    let enabled = profile_data::Profile::default();
-    assert!(hold_explosion_enabled(&enabled));
-
-    let mut disabled = profile_data::Profile::default();
-    disabled
-        .tap_explosion_active_mask
-        .remove(profile_data::TapExplosionMask::HOLDING);
-
-    assert!(!hold_explosion_enabled(&disabled));
-
-    disabled
-        .tap_explosion_active_mask
-        .insert(profile_data::TapExplosionMask::HOLDING);
-    disabled
-        .tap_explosion_active_mask
-        .remove(profile_data::TapExplosionMask::HELD);
-
-    assert!(hold_explosion_enabled(&disabled));
 }
 
 #[test]
@@ -360,24 +251,15 @@ fn average_error_bar_keeps_its_hud_layer() {
     assert_eq!(notefield_style().error_bar.average_z, 88);
 }
 
-#[test]
-fn judgment_frame_size_uses_logical_atlas_frame_dims() {
-    crate::tests::init_paths();
-    let censored = "judgements/Test Censored 1x7 (doubleres).png";
-    let tight_censored = "judgements/Test Censored Tight 1x7 (doubleres).png";
-    let love = "judgements/Test Love 2x7 (doubleres).png";
-    deadlib_assets::register_texture_dims(censored, 600, 1400);
-    deadlib_assets::register_texture_dims(tight_censored, 600, 1050);
-    deadlib_assets::register_texture_dims(love, 880, 1036);
-
-    assert_eq!(judgment_frame_size(censored), [300.0, 100.0]);
-    assert_eq!(judgment_frame_size(tight_censored), [300.0, 75.0]);
-    assert_eq!(judgment_frame_size(love), [220.0, 74.0]);
-
-    let visible_art_h = 68.0 / 2.0;
-    let original_drawn_art_h = visible_art_h * judgment_frame_size(censored)[1] / 100.0;
-    let tight_drawn_art_h = visible_art_h * judgment_frame_size(tight_censored)[1] / 75.0;
-    assert_eq!(original_drawn_art_h, tight_drawn_art_h);
+fn note_slot_base_size<S: NoteskinSlot>(slot: &S, scale: f32) -> [f32; 2] {
+    if let Some(model) = slot.model() {
+        let size = model.size();
+        if size[0] > f32::EPSILON && size[1] > f32::EPSILON {
+            return [size[0] * scale, size[1] * scale];
+        }
+    }
+    let logical = slot.logical_size();
+    [logical[0] * scale, logical[1] * scale]
 }
 
 #[test]
@@ -388,7 +270,7 @@ fn error_bar_boundaries_use_10ms_blue_fantastic_window() {
         windows,
         Some(timing::FA_PLUS_W010_MS / 1000.0),
         true,
-        error_bar_trim_max_window_ix(profile_data::ErrorBarTrim::Fantastic),
+        deadsync_gameplay::gameplay_error_bar_trim_max_window_ix(deadsync_gameplay::GameplayErrorBarTrim::Fantastic),
     );
 
     assert_eq!(len, 2);

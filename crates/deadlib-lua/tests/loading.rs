@@ -8,6 +8,457 @@ enum Scalar {
 }
 
 #[test]
+fn host_source_compilation_keeps_programs_alive_across_workspace_reuse() {
+    let mut compiler = Vm::new();
+    let first = compiler
+        .compile_source(
+            b"local x = 40; return function() return x + 1 end",
+            b"=first",
+        )
+        .unwrap();
+    let error = compiler
+        .compile_source(b"local = 2", b"=invalid")
+        .unwrap_err();
+    assert_eq!(error.kind(), deadlib_lua::ErrorKind::Syntax);
+    let second = compiler
+        .compile_source(
+            b"local x = 40; return function() return x + 2 end",
+            b"=second",
+        )
+        .unwrap();
+    drop(compiler);
+
+    let mut vm = Vm::new();
+    for (program, expected) in [(first, 41.0), (second, 42.0)] {
+        let callback = vm.execute(&program).unwrap()[0];
+        assert_eq!(vm.call(callback, &[]).unwrap(), [Value::Number(expected)]);
+    }
+}
+
+#[test]
+fn repeated_leaf_bodies_preserve_lines_captures_and_token_boundaries() {
+    let program = compile(
+        br#"
+        local pad = '\n--' .. string.rep('.', 2200)
+        local source = [=[
+local unused = false and function(x) return x + 12345 - 12345 end
+local first = function(x) return x + 12345 - 12345 end
+local second = function(x) return x + 12345 - 12345 end
+local global = function(x) return x + fallback_value end
+local captured
+do
+    local fallback_value = 41
+    captured = function(x) return x + fallback_value end
+end
+fallback_value = 20
+return first, second, global, captured
+]=] .. pad
+        local function streamed(text)
+            local offset = 1
+            return load(function()
+                if offset > #text then return end
+                local part = text:sub(offset, offset + 6)
+                offset = offset + 7
+                return part
+            end, '@leaves')
+        end
+        local load_all = assert(loadstring(source, '@leaves'))
+        assert(string.dump(load_all) == string.dump(assert(streamed(source))))
+        local first, second, global, captured = load_all()
+        assert(first ~= second and first(42) == 42 and second(42) == 42)
+        assert(debug.getinfo(first, 'S').linedefined == 2)
+        assert(debug.getinfo(second, 'S').linedefined == 3)
+        assert(global(22) == 42 and captured(1) == 42)
+
+        local malformed = 'local a = function(x) return x + 12345 - 12345 end\n'
+            .. 'local b = function(x) return x + 12345 - 12345 end_open' .. pad
+        local direct, first_error = loadstring(malformed, '@leaves')
+        local reader, second_error = streamed(malformed)
+        assert(not direct and not reader and first_error == second_error)
+        return 42
+    "#,
+    )
+    .unwrap();
+    assert_eq!(Vm::new().execute(&program).unwrap(), [Value::Number(42.0)]);
+}
+
+#[test]
+fn shared_multiline_callbacks_report_their_own_error_and_hook_lines() {
+    let program = compile(
+        br#"
+        local source = [=[
+local a = function(t)
+    local nested = t.child
+    return nested.answer
+end
+local b = function(t)
+    local nested = t.child
+    return nested.answer
+end
+return a, b
+]=]
+        local first, second = assert(loadstring(source .. '\n--' .. string.rep('.', 2300), '@shared-errors'))()
+        assert(first ~= second)
+        assert(debug.getinfo(first, 'SL').activelines[3])
+        assert(debug.getinfo(second, 'SL').activelines[7])
+        local ok, err = pcall(first, {})
+        assert(not ok and string.find(err, 'shared-errors:3:', 1, true))
+        local ok, err = pcall(second, {})
+        assert(not ok and string.find(err, 'shared-errors:7:', 1, true))
+
+        local lines = {}
+        debug.sethook(function(kind, line)
+            if debug.getinfo(2, 'f').func == second then
+                assert(kind == 'line' and (line == 6 or line == 7))
+                lines[line] = true
+            end
+        end, 'l')
+        local result = second({child = {answer = 42}})
+        debug.sethook()
+        assert(lines[6] and lines[7])
+        return result
+    "#,
+    )
+    .unwrap();
+    assert_eq!(Vm::new().execute(&program).unwrap(), [Value::Number(42.0)]);
+}
+
+#[test]
+fn readers_keep_parser_tables_that_cross_a_chunk_boundary() {
+    let program = compile(
+        br#"
+        local pieces = {
+            "local function closed() return 41 end\nlocal function open(x) local value = 'kept';\n",
+            "local function also_closed() return 1 end\nreturn x + also_closed() end\nreturn open(closed())\n",
+        }
+        local call, retained, prototype = 0
+        local compiled = assert(load(function()
+            call = call + 1
+            if call == 2 then
+                local _, root = debug.getlocal(2, 4)
+                local _, nested = debug.getlocal(2, 6)
+                local _, proto = debug.getlocal(2, 7)
+                assert(type(root) == 'table' and root.closed == true and root.open == true)
+                assert(type(nested) == 'table' and nested.kept == 0 and type(proto) == 'proto')
+                nested.tag = 71
+                retained, prototype = nested, proto
+                collectgarbage()
+                assert(retained.kept == 0 and retained.tag == 71)
+            elseif call == 3 then
+                assert(debug.getlocal(2, 6) == nil)
+                collectgarbage()
+                assert(type(prototype) == 'proto' and retained.tag == 71)
+            end
+            return pieces[call]
+        end))
+        assert(call == 3)
+        return compiled()
+"#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Number(42.0)]);
+    }
+}
+
+#[test]
+fn reader_roots_keep_source_and_escaped_text_through_reentry() {
+    let program = compile(
+        br#"
+        local pieces = {
+            "local scalar = 19; local long_reader_identifier = 'prefix\\000suffix';\n",
+            "local result = long_reader_identifier;\nreturn result\n",
+        }
+        local cooked = "prefix\000suffix"
+        local call, root = 0
+        local compiled = assert(load(function()
+            call = call + 1
+            if call == 2 then
+                local _, constants = debug.getlocal(2, 4)
+                root = constants
+                assert(root.long_reader_identifier == true and root[19] == 0 and root[cooked] == 1)
+                root.long_reader_identifier = nil
+                root[cooked] = 97
+                local nested_source = "return 42"
+                local nested = assert(load(function()
+                    local block = nested_source
+                    nested_source = nil
+                    return block
+                end))
+                assert(nested() == 42)
+                collectgarbage()
+            elseif call == 3 then
+                local _, constants = debug.getlocal(2, 4)
+                assert(constants == root and root.long_reader_identifier == true)
+                assert(root[cooked] == 97)
+            end
+            return pieces[call]
+        end))
+        return call == 3 and compiled() == cooked
+"#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Boolean(true)]);
+    }
+}
+
+#[test]
+fn fragmented_scalar_readers_call_every_chunk_without_publishing_roots() {
+    let program = compile(
+        br#"
+        local payload = "return 7, 11, 'result'"
+        local offset = 1
+        local first = assert(load(function()
+            if offset > #payload then return nil end
+            local block = payload:sub(offset, offset + 3)
+            offset = offset + 4
+            return block
+        end))
+        assert(offset == 1 + 4 * math.ceil(#payload / 4))
+        local a, b, c = first()
+        assert(a == 7 and b == 11 and c == "result")
+
+        local chunks = {"return ", "42"}
+        local index = 0
+        local second = assert(load(function()
+            index = index + 1
+            return chunks[index]
+        end))
+        assert(index == 3)
+        return second()
+"#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Number(42.0)]);
+        assert_eq!(vm.heap_stats().parser_prototypes, 0);
+    }
+}
+
+#[test]
+fn reader_frame_metadata_needs_no_parser_temporaries() {
+    let program = compile(
+        br#"
+        local source = "local kept = 42; return kept"
+        local offset = 1
+        local fn = assert(load(function()
+            assert(debug.getinfo(2, "f"))
+            assert(debug.getinfo(load, "Su"))
+            if offset > #source then return end
+            local part = source:sub(offset, offset + 7)
+            offset = offset + 8
+            return part
+        end))
+        assert(offset == 1 + 8 * math.ceil(#source / 8))
+        return fn()
+        "#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Number(42.0)]);
+        assert_eq!(vm.heap_stats().parser_prototypes, 0);
+    }
+}
+
+#[test]
+fn replaced_metadata_helpers_can_observe_parser_temporaries() {
+    let program = compile(
+        br#"
+        local builtin_info, builtin_assert = debug.getinfo, assert
+        local seen = 0
+        local function observe()
+            local _, constants = debug.getlocal(4, 4)
+            if type(constants) == "table" and constants.kept == true then
+                seen = seen + 1
+            end
+        end
+        local function run()
+            local source = "local kept = 42; \n return kept"
+            local offset = 1
+            local fn = builtin_assert(load(function()
+                assert(debug.getinfo(1, "f"))
+                if offset > #source then return end
+                local part = source:sub(offset, offset + 16)
+                offset = offset + 17
+                return part
+            end))
+            return fn()
+        end
+        debug.getinfo = function() observe(); return builtin_info(2, "f") end
+        builtin_assert(run() == 42 and seen > 0)
+        debug.getinfo = builtin_info
+        seen = 0
+        assert = function(value) observe(); return builtin_assert(value) end
+        builtin_assert(run() == 42 and seen > 0)
+        return true
+        "#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Boolean(true)]);
+        assert!(vm.heap_stats().parser_prototypes > 0);
+    }
+}
+
+#[test]
+fn sliced_readers_accept_the_actual_source_at_eof() {
+    let program = compile(
+        br#"
+        local function read(source, chunks)
+            local calls = 0
+            local fn, err = load(function()
+                calls = calls + 1
+                if calls == 1 then return source:sub(1, 8) end
+                return chunks[calls]
+            end, "=fragment")
+            return fn, err, calls
+        end
+
+        local fn, err, calls = read("return (42)", {[2] = "42)"})
+        assert(fn and not err and calls == 3 and fn() == 42)
+        fn, err, calls = read("return (42)", {[2] = "51)"})
+        assert(fn and not err and calls == 3 and fn() == 51)
+        fn, err, calls = read("return (42)", {[2] = "42)", [3] = " + 1"})
+        assert(fn and not err and calls == 4 and fn() == 43)
+        fn, err, calls = read("return (bad !!!", {[2] = "42)"})
+        assert(fn and not err and calls == 3 and fn() == 42)
+        fn, err, calls = read("return (42)", {[2] = "!  ", [3] = "42)"})
+        assert(not fn and type(err) == "string" and calls == 2, tostring(err))
+        fn, err, calls = read("return (42)", {})
+        assert(not fn and type(err) == "string" and calls == 2)
+        fn, err, calls = read("return (42)", {[2] = "", [3] = "42)"})
+        assert(not fn and type(err) == "string" and calls == 2)
+        return true
+"#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Boolean(true)]);
+        assert_eq!(vm.heap_stats().parser_prototypes, 0);
+    }
+}
+
+#[test]
+fn later_reader_branches_and_replaced_string_methods_can_observe_roots() {
+    let program = compile(
+        br#"
+        local chunks = { "local kept = 20; ", "return kept + 22" }
+        local index = 0
+        local function observe(level)
+            local _, constants = debug.getlocal(level, 4)
+            assert(type(constants) == "table" and constants.kept == true)
+        end
+        local first = assert(load(function()
+            index = index + 1
+            if index == 2 then observe(3) end
+            return chunks[index]
+        end))
+        assert(first() == 42 and index == 3)
+
+        local sub = string.sub
+        string.sub = function(s, a, b)
+            if a > 1 then observe(4) end
+            return sub(s, a, b)
+        end
+        local payload = "local kept = 20; return kept + 22"
+        local offset = 1
+        local second = assert(load(function()
+            if offset > #payload then return nil end
+            local block = payload:sub(offset, offset + 18)
+            offset = offset + 19
+            return block
+        end))
+        string.sub = sub
+        return second()
+"#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Number(42.0)]);
+        assert!(vm.heap_stats().parser_prototypes > 0);
+    }
+}
+
+#[test]
+fn inherited_error_handler_can_observe_roots_after_a_bad_read() {
+    let program = compile(
+        br#"
+        local observed = false
+        local chunks = {"local kept = 20; ", true}
+        local index = 0
+        local function read()
+            index = index + 1
+            return chunks[index]
+        end
+        local ok, result, message = xpcall(function()
+            local f, err = load(read)
+            return f, err
+        end, function()
+            for level = 2, 8 do
+                local info = debug.getinfo(level, "f")
+                if not info then break end
+                if info.func == load then
+                    local _, constants = debug.getlocal(level, 4)
+                    observed = type(constants) == "table" and constants.kept == true
+                    break
+                end
+            end
+            return "reader error"
+        end)
+        return ok and result == nil and message == "reader error" and observed and index == 2
+"#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Boolean(true)]);
+    }
+}
+
+#[test]
+fn one_chunk_reader_can_finish_without_publishing_parser_roots() {
+    let program = compile(
+        br#"
+        local source = 'return 42'
+        return assert(load(function()
+            local payload = source
+            source = nil
+            return payload
+        end))
+        "#,
+    )
+    .unwrap();
+    let mut vm = Vm::new();
+    let function = vm.execute(&program).unwrap()[0];
+    assert_eq!(vm.heap_stats().parser_prototypes, 0);
+    assert_eq!(vm.call(function, &[]).unwrap(), [Value::Number(42.0)]);
+}
+
+#[test]
+fn one_chunk_reader_publishes_roots_when_file_finalizers_can_call_lua() {
+    let program = compile(
+        br#"
+        local env = debug.getfenv(io.stdout)
+        local close = env.__close
+        env.__close = function() end
+        local emitted = false
+        local compiled = assert(load(function()
+            if emitted then return nil end
+            emitted = true
+            return 'return 42'
+        end))
+        env.__close = close
+        return compiled
+        "#,
+    )
+    .unwrap();
+    let mut vm = Vm::new();
+    let function = vm.execute(&program).unwrap()[0];
+    assert!(vm.heap_stats().parser_prototypes > 0);
+    assert_eq!(vm.call(function, &[]).unwrap(), [Value::Number(42.0)]);
+}
+
+#[test]
 fn lua_readers_expose_and_retain_real_parser_tables_through_eof_and_return_hooks() {
     compare(br#"
 local out={};local loadfn=load

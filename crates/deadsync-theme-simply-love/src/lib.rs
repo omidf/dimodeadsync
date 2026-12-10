@@ -3,6 +3,7 @@ pub(crate) use deadlib_present::rgba_const;
 pub mod color;
 mod effects;
 pub mod fonts;
+pub mod holiday;
 pub mod i18n;
 mod i18n_runtime;
 pub mod notefield_style;
@@ -35,18 +36,60 @@ pub use effects::{
     SimplyLoveSyncKernel, SimplyLoveSyncKernelTarget, SimplyLoveSyncOwner, SimplyLoveSyncPlotView,
     SimplyLoveSyncRequest, SimplyLoveSyncResult, SimplyLoveSyncSongResult,
     SimplyLoveSyncStreamEvent, SimplyLoveSyncTarget, SimplyLoveTournamentConfigRequest,
-    SimplyLoveUpdaterRequest, resolve_effect_route,
+    SimplyLoveUpdaterRequest, effect_for_gameplay_exit, gameplay_action_for_effect,
+    resolve_effect_route,
 };
 
 pub struct SimplyLoveTheme;
 
+impl deadsync_theme::stage::StagePresentation<deadlib_present::actors::Actor> for SimplyLoveTheme {
+    fn push_loading(
+        &self,
+        actors: &mut Vec<deadlib_present::actors::Actor>,
+        view: deadsync_theme::stage::StageLoadingView<'_>,
+    ) {
+        screens::components::shared::song_lua_loading::push(
+            actors, view.title.clone(), view.progress, view.color_index,
+        );
+    }
+}
+
+impl SimplyLoveTheme {
+    pub fn resolve_song_lua_screen(name: Option<&str>) -> Result<screens::Screen, String> {
+        screens::gameplay::song_lua_transition_screen(name)
+    }
+}
+
 impl deadsync_theme::Theme for SimplyLoveTheme {
-    type Screen = screens::SimplyLoveScreen;
+    type Screen = screens::Screen;
     type RuntimeRequest = SimplyLoveRuntimeRequest;
+
+    fn session_screen_support() -> deadsync_core::session_flow::SessionNavigationPolicy {
+        deadsync_core::session_flow::SessionNavigationPolicy {
+            show_select_color: true,
+            ..Default::default()
+        }
+    }
 
     #[inline(always)]
     fn screen_id(screen: Self::Screen) -> deadsync_theme::ThemeScreenId {
-        screen.id()
+        screens::screen_id(screen)
+    }
+}
+
+impl deadsync_theme::color::ThemeJudgmentPalette for SimplyLoveTheme {
+    const JUDGMENT_PRESET: deadsync_theme::color::JudgmentPalettePreset = color::JUDGMENT_PRESET;
+}
+
+impl deadsync_theme::ThemeResources for SimplyLoveTheme {
+    const SOUNDS: deadsync_theme::ThemeSounds = deadsync_theme::ThemeSounds {
+        effects: SFX_PATHS,
+        cues: &resources::UI_CUES,
+    };
+
+    fn asset_manifest()
+    -> deadsync_theme::ThemeAssetManifest<impl Iterator<Item = deadlib_assets::TextureAssetSpec>> {
+        asset_manifest()
     }
 }
 
@@ -93,6 +136,7 @@ pub fn asset_manifest()
     deadsync_theme::ThemeAssetManifest {
         fonts: &resources::FONT_ASSETS,
         textures: resources::initial_texture_assets(),
+        embedded_pngs: &[],
         texture_needs_repeat_sampler: resources::texture_needs_repeat_sampler,
     }
 }
@@ -135,15 +179,18 @@ mod tests {
                 dirs.pad_config_path(),
             )
             .expect("initialize fixture profiles");
-            deadsync_simfile::app_runtime::init_paths(deadsync_simfile::app_runtime::ScanPaths {
-                song_cache: dirs.song_cache_dir(),
-                extra_songs: Vec::new(),
-                extra_courses: Vec::new(),
-                autogen_courses: dirs.courses_dir(),
-                song_movies: Vec::new(),
-                random_movies: Vec::new(),
-                bg_animations: Vec::new(),
-            })
+            deadsync_simfile::app_runtime::init_paths(
+                deadsync_simfile::app_runtime::ScanPaths {
+                    song_cache: dirs.song_cache_dir(),
+                    extra_songs: Vec::new(),
+                    extra_courses: Vec::new(),
+                    autogen_courses: dirs.courses_dir(),
+                    song_movies: Vec::new(),
+                    random_movies: Vec::new(),
+                    bg_animations: Vec::new(),
+                },
+                |_| Ok(0.0),
+            )
             .expect("initialize fixture scanning");
         });
     }

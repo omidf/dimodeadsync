@@ -3,13 +3,13 @@ use deadlib_assets::{
     prepare_required_font_textures,
 };
 use deadlib_present::font::Font;
-use deadlib_render::Backend;
-use log::debug;
+use deadlib_render_core::TextureBackend;
+use deadlib_log::debug;
 use std::path::Path;
 
-fn upload_font_textures(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+fn upload_font_textures<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     font: &Font,
     required_textures: &[std::path::PathBuf],
 ) -> Result<(), deadlib_assets::AssetError> {
@@ -25,15 +25,25 @@ fn upload_font_textures(
     Ok(())
 }
 
-pub fn load_font_from_ini_path(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn load_font_from_ini_path<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     name: &'static str,
     ini_path: &Path,
 ) -> Result<(), deadlib_assets::AssetError> {
     if assets.has_font(name) {
         return Ok(());
     }
+    load_font_at_renderer_startup(assets, backend, name, ini_path)
+}
+
+/// Registers a font and uploads its pages on startup or renderer replacement.
+pub fn load_font_at_renderer_startup<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
+    name: &'static str,
+    ini_path: &Path,
+) -> Result<(), deadlib_assets::AssetError> {
     let dirs = crate::paths();
     let deadlib_present::font::FontLoadData {
         font,
@@ -45,9 +55,9 @@ pub fn load_font_from_ini_path(
     Ok(())
 }
 
-pub fn load_initial_fonts(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn load_initial_fonts<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     fonts: &'static [deadlib_assets::FontAssetSpec],
 ) -> Result<(), deadlib_assets::AssetError> {
     let dirs = crate::paths();

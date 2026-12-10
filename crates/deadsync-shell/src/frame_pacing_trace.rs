@@ -3,8 +3,13 @@ use deadlib_render_core::{
     ClockDomainTrace, DRAW_STORAGE_NAMES, DRAW_STORAGE_SLOTS, DrawStats, DrawStorageStats,
     PresentModeTrace,
 };
-use serde::Serialize;
 use std::time::{Duration, Instant};
+
+mod raw;
+mod wire;
+pub(crate) use raw::write_frames;
+pub(crate) use wire::GameplayPacingReport;
+use wire::{NamedPhaseTail, PhaseTail, StorageSlotReport};
 
 const LOG_INTERVAL: Duration = Duration::from_secs(5);
 const REDRAW_DELIVERY_SLOW_US: u32 = 1_000;
@@ -157,98 +162,6 @@ impl Phase {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-struct PhaseTail {
-    #[serde(rename = "p50_us")]
-    p50: u32,
-    #[serde(rename = "p95_us")]
-    p95: u32,
-    #[serde(rename = "p99_us")]
-    p99: u32,
-    #[serde(rename = "worst_us")]
-    worst: u32,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct NamedPhaseTail {
-    phase: &'static str,
-    #[serde(flatten)]
-    tail: PhaseTail,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct StorageSlotReport {
-    name: String,
-    high_capacity: u32,
-    growth_events: u32,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct GameplayPacingReport {
-    pub frames: u32,
-    pub chain_frames: u32,
-    pub other_frames: u32,
-    pub frame_avg_us: f64,
-    pub frame_max_us: u32,
-    pub redraw_late_avg_us: f64,
-    pub redraw_late_max_us: u32,
-    pub redraw_delivery_avg_us: f64,
-    pub redraw_delivery_max_us: u32,
-    pub redraw_delivery_over_1ms: u32,
-    pub redraw_delivery_over_2ms: u32,
-    pub draw_avg_us: f64,
-    pub draw_max_us: u32,
-    pub present_avg_us: f64,
-    pub present_max_us: u32,
-    pub present_over_1ms: u32,
-    pub present_over_3ms: u32,
-    pub sort_fallback_frames: u32,
-    pub sprite_gather_frames: u32,
-    pub sprites_gathered: u64,
-    pub sprite_runs_before: u64,
-    pub sprite_runs_after: u64,
-    pub tail_capped_samples: u32,
-    pub phase_tails: Vec<NamedPhaseTail>,
-    pub total_growth_events: u32,
-    pub storage: Vec<StorageSlotReport>,
-    pub display_error_last_us: i32,
-    pub display_error_abs_avg_us: f64,
-    pub display_error_abs_max_us: u32,
-    pub display_catching_up_frames: u32,
-    pub present_mode: String,
-    pub present_display_clock: String,
-    pub present_host_clock: String,
-    pub present_host_mapped_frames: u32,
-    pub present_inflight_avg: f64,
-    pub present_inflight_max: u8,
-    pub present_image_wait_frames: u32,
-    pub present_back_pressure_frames: u32,
-    pub present_queue_idle_frames: u32,
-    pub present_suboptimal_frames: u32,
-    pub present_refresh_ns: u64,
-    pub present_interval_avg_ns: f64,
-    pub present_interval_max_ns: u64,
-    pub present_margin_avg_ns: f64,
-    pub present_margin_max_ns: u64,
-    pub present_calibration_error_avg_ns: f64,
-    pub present_calibration_error_max_ns: u64,
-    pub audio_backend: String,
-    pub audio_requested_output_mode: String,
-    pub audio_fallback_from_native: bool,
-    pub audio_clock: String,
-    pub audio_timing_quality: String,
-    pub audio_sample_rate_hz: u32,
-    pub audio_device_period_ns: u64,
-    pub audio_stream_latency_ns: u64,
-    pub audio_buffer_frames: u32,
-    pub audio_padding_frames: u32,
-    pub audio_queued_frames: u32,
-    pub audio_estimated_output_delay_ns: u64,
-    pub audio_sanity_failures: u64,
-    pub audio_clock_fallbacks: u64,
-    pub audio_underruns: u64,
-}
-
 impl std::fmt::Display for PhaseTail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}/{}/{}", self.p50, self.p95, self.p99, self.worst)
@@ -317,6 +230,7 @@ impl PhaseHist {
 
 pub struct GameplayPacingTrace {
     capture_frames: Option<u32>,
+    raw_frames: Vec<raw::FrameTiming>,
     started_at: Instant,
     frames: u32,
     chain_frames: u32,
@@ -335,6 +249,7 @@ pub struct GameplayPacingTrace {
     present_max_us: u32,
     present_over_1ms: u32,
     present_over_3ms: u32,
+    present_deferred_frames: u32,
     draw_setup_sum_us: u64,
     draw_prepare_sum_us: u64,
     draw_upload_sum_us: u64,
@@ -382,6 +297,7 @@ impl GameplayPacingTrace {
     const fn with_phase_storage(now: Instant, phase_hists: Box<[PhaseHist]>) -> Self {
         Self {
             capture_frames: None,
+            raw_frames: Vec::new(),
             started_at: now,
             frames: 0,
             chain_frames: 0,
@@ -400,6 +316,7 @@ impl GameplayPacingTrace {
             present_max_us: 0,
             present_over_1ms: 0,
             present_over_3ms: 0,
+            present_deferred_frames: 0,
             draw_setup_sum_us: 0,
             draw_prepare_sum_us: 0,
             draw_upload_sum_us: 0,
@@ -460,6 +377,11 @@ impl GameplayPacingTrace {
         self.reset(now);
         self.storage.seed(warmed_storage);
         self.capture_frames = Some(frames);
+        self.raw_frames = Vec::with_capacity(frames as usize);
+    }
+
+    pub(crate) fn raw_frames(&self) -> &[raw::FrameTiming] {
+        &self.raw_frames
     }
 
     #[inline(always)]
@@ -486,7 +408,7 @@ impl GameplayPacingTrace {
         display_catching_up: bool,
     ) -> Option<GameplayPacingReport> {
         self.record_frame_if_enabled(
-            self.capture_active() || log::log_enabled!(log::Level::Trace),
+            self.capture_active() || deadlib_log::log_enabled!(deadlib_log::Level::Trace),
             now,
             gameplay,
             frame_seconds,
@@ -566,6 +488,7 @@ impl GameplayPacingTrace {
         self.present_max_us = self.present_max_us.max(draw_stats.present_us);
         self.present_over_1ms += u32::from(draw_stats.present_us >= PRESENT_SLOW_US);
         self.present_over_3ms += u32::from(draw_stats.present_us >= PRESENT_SPIKE_US);
+        self.present_deferred_frames += u32::from(draw_stats.present_deferred);
         self.draw_setup_sum_us = self
             .draw_setup_sum_us
             .saturating_add(u64::from(draw_stats.backend_setup_us));
@@ -653,15 +576,25 @@ impl GameplayPacingTrace {
             self.present_margin_max_ns = self.present_margin_max_ns.max(present.present_margin_ns);
             self.present_margin_samples = self.present_margin_samples.saturating_add(1);
         }
-        if self
-            .capture_frames
-            .is_some_and(|capture_frames| self.frames >= capture_frames)
-        {
-            let report = self.report();
-            self.reset(now);
-            return Some(report);
-        }
-        if self.capture_frames.is_none() && now.duration_since(self.started_at) >= LOG_INTERVAL {
+        if let Some(capture_frames) = self.capture_frames {
+            self.raw_frames.push(raw::FrameTiming::new(
+                dt_us,
+                pre_redraw_gap_us,
+                request_to_redraw_us,
+                phases,
+                draw_us,
+                draw_stats,
+                self.display_error_last_us,
+                display_catching_up,
+            ));
+            if self.frames >= capture_frames {
+                let report = self.report();
+                let raw_frames = std::mem::take(&mut self.raw_frames);
+                self.reset(now);
+                self.raw_frames = raw_frames;
+                return Some(report);
+            }
+        } else if now.duration_since(self.started_at) >= LOG_INTERVAL {
             self.log_and_reset(now);
         }
         None
@@ -690,8 +623,8 @@ impl GameplayPacingTrace {
             .phase_hists
             .iter()
             .fold(0u32, |sum, hist| sum.saturating_add(hist.capped));
-        log::trace!(
-            "Gameplay frame pacing: frames={} req=[chain:{} other:{}] dt_ms=[avg:{:.3} max:{:.3}] redraw_ms=[late_avg:{:.3} late_max:{:.3} deliver_avg:{:.3} deliver_max:{:.3} >=1ms:{} >=2ms:{}] draw_ms=[avg:{:.3} max:{:.3}] present_ms=[avg:{:.3} max:{:.3} >=1ms:{} >=3ms:{}] draw_cpu_ms=[setup_avg:{:.3} prep_avg:{:.3} upload_avg:{:.3} record_avg:{:.3}] sort_fallbacks={} sprite_gather=[frames:{} sprites:{} runs:{}->{}] tails_us=[order:p50/p95/p99/worst samples:{} capped:{} frame:{} maintenance:{} actor:{} build:{} compose:{} sort:{} asset_upload:{} draw:{} setup:{} prep:{} backend_upload:{} record:{}] cpu_storage=[order:capacity/growth_events total_growth_events:{} {}] display_dbg=[err_last_ms:{:+.3} abs_avg_ms:{:.3} abs_max_ms:{:.3} catch:{} catch_last:{}] present_dbg=[mode:{} display:{} host:{} mapped:{} inflight_avg:{:.2} inflight_max:{} image_wait:{} back_pressure:{} queue_idle:{} subopt:{} interval_ms_avg:{:.3} interval_ms_max:{:.3} margin_ms_avg:{:.3} margin_ms_max:{:.3} cal_ms_avg:{:.3} cal_ms_max:{:.3}] audio_dbg=[path:{} req:{} fallback:{} clock:{} qual:{} sf:{} cf:{} rate:{} buf:{} pad:{} q:{} tick_ms:{:.3} span_ms:{:.3} out_ms:{:.3} underruns:{}]",
+        deadlib_log::trace!(
+            "Gameplay frame pacing: frames={} req=[chain:{} other:{}] dt_ms=[avg:{:.3} max:{:.3}] redraw_ms=[late_avg:{:.3} late_max:{:.3} deliver_avg:{:.3} deliver_max:{:.3} >=1ms:{} >=2ms:{}] draw_ms=[avg:{:.3} max:{:.3}] present_ms=[avg:{:.3} max:{:.3} >=1ms:{} >=3ms:{} deferred:{}] draw_cpu_ms=[setup_avg:{:.3} prep_avg:{:.3} upload_avg:{:.3} record_avg:{:.3}] sort_fallbacks={} sprite_gather=[frames:{} sprites:{} runs:{}->{}] tails_us=[order:p50/p95/p99/worst samples:{} capped:{} frame:{} maintenance:{} actor:{} build:{} compose:{} sort:{} asset_upload:{} draw:{} setup:{} prep:{} backend_upload:{} record:{}] cpu_storage=[order:capacity/growth_events total_growth_events:{} {}] display_dbg=[err_last_ms:{:+.3} abs_avg_ms:{:.3} abs_max_ms:{:.3} catch:{} catch_last:{}] present_dbg=[mode:{} display:{} host:{} mapped:{} inflight_avg:{:.2} inflight_max:{} image_wait:{} back_pressure:{} queue_idle:{} subopt:{} interval_ms_avg:{:.3} interval_ms_max:{:.3} margin_ms_avg:{:.3} margin_ms_max:{:.3} cal_ms_avg:{:.3} cal_ms_max:{:.3}] audio_dbg=[path:{} req:{} fallback:{} clock:{} qual:{} sf:{} cf:{} rate:{} buf:{} pad:{} q:{} tick_ms:{:.3} span_ms:{:.3} out_ms:{:.3} underruns:{}]",
             frames,
             self.chain_frames,
             self.other_frames,
@@ -709,6 +642,7 @@ impl GameplayPacingTrace {
             f64::from(self.present_max_us) / 1000.0,
             self.present_over_1ms,
             self.present_over_3ms,
+            self.present_deferred_frames,
             ms(self.draw_setup_sum_us),
             ms(self.draw_prepare_sum_us),
             ms(self.draw_upload_sum_us),
@@ -836,6 +770,7 @@ impl GameplayPacingTrace {
             present_max_us: self.present_max_us,
             present_over_1ms: self.present_over_1ms,
             present_over_3ms: self.present_over_3ms,
+            present_deferred_frames: self.present_deferred_frames,
             sort_fallback_frames: self.sort_fallback_frames,
             sprite_gather_frames: self.sprite_gather_frames,
             sprites_gathered: self.sprites_gathered,
@@ -1043,6 +978,7 @@ mod tests {
         let now = Instant::now();
         let mut trace = GameplayPacingTrace::new(now);
         trace.start_capture(now, 2, GameplayStorageSample::default());
+        let raw_capacity = trace.raw_frames.capacity();
 
         let first = trace.record_frame_if_enabled(
             true,
@@ -1082,6 +1018,8 @@ mod tests {
         assert_eq!(report.other_frames, 1);
         assert_eq!(report.frame_avg_us, 15_000.0);
         assert!(!trace.capture_active());
+        assert_eq!(trace.raw_frames().len(), 2);
+        assert_eq!(trace.raw_frames.capacity(), raw_capacity);
     }
 
     #[test]

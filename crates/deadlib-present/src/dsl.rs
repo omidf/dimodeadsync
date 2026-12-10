@@ -2,8 +2,8 @@ use crate::actors::{Actor, IntoTextureKey, SizeSpec, SpriteSource, TextAlign, Te
 use crate::texture::TextureContext;
 use crate::{anim, font, runtime};
 use deadlib_render_core::BlendMode;
-use glam::Mat4 as Matrix4;
-use smallvec::SmallVec;
+use deadlib_math::Mat4 as Matrix4;
+use deadlib_collection::SmallVec;
 
 #[doc(hidden)]
 pub type TweenSteps = SmallVec<[anim::Step; 4]>;
@@ -1328,6 +1328,12 @@ impl SpriteBuilder {
 
         let sid = runtime::site_id(site_base, self.tween_salt);
         let state = runtime::materialize_lazy(sid, init, build_steps);
+        self.apply_tween_state(&state);
+        self.build_with_native_dims(site_base, None)
+    }
+
+    /// Copies a sampled tween into a sprite before building its draw actor.
+    pub fn apply_tween_state(&mut self, state: &anim::TweenState) {
         self.x = state.x;
         self.y = state.y;
         self.w = state.w;
@@ -1352,7 +1358,6 @@ impl SpriteBuilder {
         self.cb = state.crop_b;
         self.sx = state.scale[0];
         self.sy = state.scale[1];
-        self.build_with_native_dims(site_base, None)
     }
 
     #[inline(always)]
@@ -1377,6 +1382,10 @@ impl SpriteBuilder {
             self.sy = -self.sy;
         }
 
+        // Zero dimensions also request native size/aspect in the compositor.
+        // A zero zoom must remain collapsed, including its glow pass.
+        self.vis &= self.sx != 0.0 && self.sy != 0.0;
+
         let scale_carry = if self.w != 0.0 || self.h != 0.0 {
             self.w *= self.sx;
             self.h *= self.sy;
@@ -1391,6 +1400,7 @@ impl SpriteBuilder {
 
         Actor::Sprite {
             align: [self.hx, self.vy],
+            vertex_color_encoding: Default::default(),
             offset: [self.x, self.y],
             world_z: 0.0,
             size: [SizeSpec::Px(self.w), SizeSpec::Px(self.h)],
@@ -1910,6 +1920,7 @@ impl TextBuilder {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: self.blend,
             shadow_len: [self.shx, self.shy],
@@ -2200,6 +2211,29 @@ mod tests {
         };
 
         assert_eq!(scale, [0.5, 0.25]);
+    }
+
+    #[test]
+    fn sprite_zero_zoom_does_not_restore_native_dimensions() {
+        let metrics = crate::space::Metrics::centered(640.0, 480.0);
+        let fonts = crate::font::FontMap::default();
+        for zoom in [[1.0, 1.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]] {
+            let mut sprite = SpriteBuilder::static_texture("banner");
+            sprite.size(160.0, 60.0);
+            sprite.xy(320.0, 240.0);
+            sprite.zoomx(zoom[0]);
+            sprite.zoomy(zoom[1]);
+            sprite.glow([1.0, 1.0, 1.0, 0.5]);
+            let frame = crate::compose::build_screen_with_texture_context(
+                &[sprite.build(0)],
+                [0.0; 4],
+                &metrics,
+                &fonts,
+                0.0,
+                &TestTextureContext,
+            );
+            assert_eq!(frame.ops.is_empty(), zoom.contains(&0.0), "zoom {zoom:?}");
+        }
     }
 
     #[test]

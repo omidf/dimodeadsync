@@ -8,8 +8,8 @@
 //! that aren't present in the library can't be resolved (we have no hash for
 //! them) and are reported as skipped.
 
-use hashbrown::{Equivalent, HashMap};
-use rustc_hash::FxBuildHasher;
+use deadlib_collection::{Equivalent, HashMap};
+use deadlib_hash::FxBuildHasher;
 use std::hash::{Hash, Hasher};
 
 use deadsync_chart::{SongData, SongPack};
@@ -47,9 +47,27 @@ impl Equivalent<SongKey<'_>> for SongKeyRef<'_> {
 
 fn hash_ascii_case_insensitive<H: Hasher>(value: &str, state: &mut H) {
     value.len().hash(state);
-    for byte in value.bytes() {
+    // Hash eight bytes at a time; the key is in-process only, and both the
+    // owned and borrowed views use the same case-insensitive representation.
+    let (words, tail) = value.as_bytes().as_chunks::<8>();
+    for word in words {
+        // Per-byte unsigned range test without cross-lane carries.
+        ascii_lower_word(u64::from_le_bytes(*word)).hash(state);
+    }
+    for &byte in tail {
         byte.to_ascii_lowercase().hash(state);
     }
+}
+
+#[inline]
+fn ascii_lower_word(raw: u64) -> u64 {
+    let low = raw & 0x7f7f_7f7f_7f7f_7f7f;
+    let uppercase = (low.wrapping_add(0x3f3f_3f3f_3f3f_3f3f)
+        & !low.wrapping_add(0x2525_2525_2525_2525)
+        & !raw
+        & 0x8080_8080_8080_8080)
+        >> 2;
+    raw | uppercase
 }
 
 /// Builds a fast lookup over the scanned song library and resolves `ITGmania`
@@ -74,8 +92,11 @@ impl<'a> ChartResolver<'a> {
     /// Builds the resolver from the scanned packs.
     #[must_use]
     pub fn build(packs: &'a [SongPack]) -> Self {
+        let capacity = resolver_entry_capacity(packs);
+        // The built index is read-only during imports; reserve probe space
+        // independently of record storage in the initial allocation.
         let mut by_song =
-            HashMap::with_capacity_and_hasher(resolver_entry_capacity(packs), FxBuildHasher);
+            HashMap::with_capacity_and_index(capacity, capacity.saturating_mul(2), FxBuildHasher);
         for pack in packs {
             for pack_key in pack_keys(pack) {
                 for song in &pack.songs {
@@ -306,6 +327,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: Vec::new(),
@@ -325,6 +347,20 @@ mod tests {
             directory: PathBuf::from(directory),
             banner_path: None,
             songs,
+        }
+    }
+
+    #[test]
+    fn packed_ascii_case_fold_preserves_every_byte_in_every_lane() {
+        for byte in 0..=255u8 {
+            for lane in 0..8 {
+                let mut input = [b'A', b'Z', 0xff, 0x80, b'@', b'[', b'a', b'z'];
+                input[lane] = byte;
+                assert_eq!(
+                    ascii_lower_word(u64::from_le_bytes(input)).to_le_bytes(),
+                    input.map(|b| b.to_ascii_lowercase())
+                );
+            }
         }
     }
 
@@ -473,6 +509,7 @@ mod tests {
 
     fn chart(diff: &str, desc: &str, name: &str, hash: &str) -> deadsync_chart::ChartData {
         deadsync_chart::ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".into(),
             difficulty: diff.into(),
             description: desc.into(),

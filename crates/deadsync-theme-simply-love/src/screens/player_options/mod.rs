@@ -9,13 +9,15 @@ use crate::screens::components::shared::screen_bar::{
 use crate::screens::components::shared::{transitions, visual_style_bg};
 use crate::screens::input as screen_input;
 use crate::views::{PlayerOptionsInitView, PlayerOptionsPolicyView};
-use deadlib_assets::AssetManager;
+use deadlib_assets::AssetView;
 use deadlib_present::actors::Actor;
 use deadlib_present::space::{
     screen_center_x, screen_center_y, screen_height, screen_width, widescale,
 };
 use deadsync_assets::noteskin::{self, NUM_QUANTIZATIONS, NoteAnimPart, Noteskin, SpriteSlot};
-use deadsync_chart::{ChartData, STANDARD_DIFFICULTY_COUNT, SongData};
+use deadsync_chart::{ChartData, SongData};
+use deadsync_profile_gameplay::stage_charts::stage_difficulty_indices;
+use deadsync_profile_gameplay::stage_options::PlayerOptionsView;
 use deadsync_input::{InputEvent, VirtualAction};
 use deadsync_profile as profile_data;
 use deadsync_theme::AudioRequest;
@@ -31,6 +33,7 @@ mod constants;
 mod inline_nav;
 mod input;
 mod layout;
+mod mount;
 mod noteskins;
 mod pack_options;
 mod pane;
@@ -81,38 +84,21 @@ pub use profile::{
     SpeedMod, SpeedModType, apply_no_cmod_alternative, convert_speed_mod_to_type,
     effective_scroll_speed_with_alt, no_cmod_alt_speed_mod_type, scroll_speed_for_mod,
 };
-pub use render::{get_actors, push_actors};
+pub use layout::set_viewport;
+pub use render::{get_actors, push_actors, push_actors_with_layout};
 pub use row::{FixedStepchart, RowId};
 pub use state::State;
+pub use deadsync_theme::player_options::{
+    HeartRateDeviceView, HeartRateDevicesView, HeartRateReadingView, NoteskinPreviewPriority,
+    NoteskinPreviewRequest,
+};
 
-pub fn prepare_presentation(state: &mut State, asset_manager: &AssetManager) {
+pub fn prepare_presentation(state: &mut State, asset_manager: &dyn AssetView) {
     prepare_row_titles(state);
     prepare_speed_values(state, asset_manager);
     prepare_speed_headers(state, asset_manager);
     prepare_music_rate_text(state);
     prepare_choice_layouts(state, asset_manager);
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeartRateDeviceView {
-    pub id: String,
-    pub label: String,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HeartRateReadingView {
-    pub configured: bool,
-    pub connected: bool,
-    pub bpm: Option<u16>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HeartRateDevicesView {
-    pub supported: bool,
-    pub scanning: bool,
-    pub devices: Vec<HeartRateDeviceView>,
-    pub error: Option<String>,
-    pub readings: [HeartRateReadingView; PLAYER_SLOTS],
 }
 
 const CHANGE_VALUE_SFX: &str = "assets/sounds/change_value.ogg";
@@ -221,7 +207,7 @@ pub fn init(
         noteskin_catalog,
         smx_gif_catalog,
         heart_rate_devices,
-        init_view,
+        init_view.into(),
     )
 }
 
@@ -248,24 +234,21 @@ pub fn init_for_gameplay(
         noteskin_catalog,
         smx_gif_catalog,
         heart_rate_devices,
-        init_view,
+        init_view.into(),
     )
 }
 
-/// Prepare the focused selection before other visible icons and nearby choices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum NoteskinPreviewPriority {
-    Focused,
-    Visible,
-    Nearby,
-}
-
-/// A preview's runtime identity and required component bits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NoteskinPreviewRequest {
-    pub name: Arc<str>,
-    pub parts: u16,
-    pub priority: NoteskinPreviewPriority,
+#[must_use]
+pub fn stage_options(state: &State) -> deadsync_profile_gameplay::stage_options::StageOptions {
+    deadsync_profile_gameplay::stage_options::StageOptions {
+        play_style: state.play_style(),
+        chart_steps_index: state.chart_steps_index,
+        music_rate: state.music_rate,
+        player_options: state.player_options.clone(),
+        scroll_speeds: state.speed_mod.each_ref().map(scroll_speed_for_mod),
+        judgment_palette_ids: state.judgment_palette_ids.clone(),
+        heart_rate_device_ids: state.heart_rate_device_ids.clone(),
+    }
 }
 
 /// Reuse the shell's scratch buffer for the demand recorded by the last frame.
@@ -347,9 +330,9 @@ fn init_state(
     noteskin_catalog: NoteskinCatalogView,
     smx_gif_catalog: SmxGifCatalogView,
     heart_rate_devices: HeartRateDevicesView,
-    init_view: PlayerOptionsInitView,
+    init_view: PlayerOptionsView,
 ) -> State {
-    let PlayerOptionsInitView {
+    let PlayerOptionsView {
         policy,
         play_style,
         player_side,
@@ -380,8 +363,8 @@ fn init_state(
     for options in &mut player_options {
         profile_data::migrate_noteskin_parts(options);
     }
-    let active = active_players(play_style, player_side, joined);
-    let persisted_player_idx = persisted_player_idx(play_style, player_side);
+    let active = deadsync_profile_gameplay::stage_options::player_options_active_sides(play_style, player_side, joined);
+    let persisted_player_idx = deadsync_profile_gameplay::stage_options::player_options_primary_slot(play_style, player_side);
     let cols_per_player = play_style.cols_per_player();
     let (heart_rate_choices, heart_rate_choice_ids) = if policy.heart_rate_monitors {
         heart_rate_choices(&heart_rate_devices, &heart_rate_device_ids)
@@ -391,15 +374,8 @@ fn init_state(
 
     let speed_mod_p1 = SpeedMod::from(player_options[P1].scroll_speed);
     let speed_mod_p2 = SpeedMod::from(player_options[P2].scroll_speed);
-    let chart_difficulty_index: [usize; PLAYER_SLOTS] = std::array::from_fn(|player_idx| {
-        let steps_idx = chart_steps_index[player_idx];
-        let mut diff_idx =
-            preferred_difficulty_index[player_idx].min(STANDARD_DIFFICULTY_COUNT.saturating_sub(1));
-        if steps_idx < STANDARD_DIFFICULTY_COUNT {
-            diff_idx = steps_idx;
-        }
-        diff_idx
-    });
+    let chart_difficulty_index =
+        stage_difficulty_indices(chart_steps_index, preferred_difficulty_index);
 
     let noteskin_names = noteskin_catalog.names;
     let mut pack_menu = pack_options::PackMenu::new(&noteskin::pack_catalog());
@@ -535,6 +511,7 @@ fn init_state(
         active,
         [p1_masks, p2_masks],
         policy,
+        layout::DEFAULT_VIEWPORT,
     );
     let mut panes = [
         PaneState::new(main_row_map),
@@ -554,6 +531,7 @@ fn init_state(
         chart_steps_index,
         chart_difficulty_index,
         panes,
+        viewport: layout::DEFAULT_VIEWPORT,
         option_masks: [p1_masks, p2_masks],
         active_color_index,
         speed_mod: [speed_mod_p1, speed_mod_p2],
@@ -751,62 +729,6 @@ pub fn pad_light_brightness_preview(state: &State) -> [Option<u8>; PLAYER_SLOTS]
 }
 
 #[inline(always)]
-const fn active_players(
-    play_style: profile_data::PlayStyle,
-    side: profile_data::PlayerSide,
-    joined: [bool; PLAYER_SLOTS],
-) -> [bool; PLAYER_SLOTS] {
-    let joined_count = joined[P1] as usize + joined[P2] as usize;
-    match play_style {
-        profile_data::PlayStyle::Versus | profile_data::PlayStyle::PumpVersus
-        | profile_data::PlayStyle::Couple
-        | profile_data::PlayStyle::PumpCouple
-        | profile_data::PlayStyle::Routine
-        | profile_data::PlayStyle::PumpRoutine => {
-            if joined_count > 0 {
-                joined
-            } else {
-                [true, true]
-            }
-        }
-        profile_data::PlayStyle::Single
-        | profile_data::PlayStyle::Double
-        | profile_data::PlayStyle::PumpSingle
-        | profile_data::PlayStyle::PumpDouble => {
-            if joined_count == 1 {
-                joined
-            } else {
-                match side {
-                    profile_data::PlayerSide::P1 => [true, false],
-                    profile_data::PlayerSide::P2 => [false, true],
-                }
-            }
-        }
-    }
-}
-
-#[inline(always)]
 const fn pane_uses_arcade_next_row(pane: OptionsPane) -> bool {
     !matches!(pane, OptionsPane::Main)
-}
-
-#[inline(always)]
-const fn persisted_player_idx(
-    play_style: profile_data::PlayStyle,
-    side: profile_data::PlayerSide,
-) -> usize {
-    match play_style {
-        profile_data::PlayStyle::Versus | profile_data::PlayStyle::PumpVersus
-        | profile_data::PlayStyle::Couple
-        | profile_data::PlayStyle::PumpCouple
-        | profile_data::PlayStyle::Routine
-        | profile_data::PlayStyle::PumpRoutine => P1,
-        profile_data::PlayStyle::Single
-        | profile_data::PlayStyle::Double
-        | profile_data::PlayStyle::PumpSingle
-        | profile_data::PlayStyle::PumpDouble => match side {
-            profile_data::PlayerSide::P1 => P1,
-            profile_data::PlayerSide::P2 => P2,
-        },
-    }
 }

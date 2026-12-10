@@ -3,15 +3,29 @@
 use crate::{
     Error, ErrorKind, FunctionId, ParserPrototypeId, Program, StringId, TableId, ThreadId,
     UserdataId, Value,
-    bytecode::{COMPARE_BRANCH, Constant, OPEN, OPEN_ARGS, Op, ProgramData, Upvalue},
+    bytecode::{
+        COMPARE_BRANCH, ChunkName, Constant, OPEN, OPEN_ARGS, Op, ProgramData, ProgramOwner,
+        Prototype, SharedChunkName, Upvalue,
+    },
     locale::parse_number,
     table::Table,
 };
+// Keep the full 64-bit identity, but place its discriminator in the frame's
+// existing padding rather than paying for an independently aligned enum.
+macro_rules! frame {
+    (function: $kind:expr, $($fields:tt)*) => {{
+        let (function_id, native) = $kind.parts();
+        Frame { function_id, native, $($fields)* }
+    }};
+}
+
 #[cfg(test)]
 mod binding_tests;
 mod console;
 mod debug;
 mod errors;
+mod forwarding;
+mod fresh_triplet;
 mod gc;
 mod hooks;
 mod host;
@@ -24,23 +38,34 @@ mod memory_limit;
 mod meta;
 mod native;
 mod native_fast;
+mod numeric_leaf;
 mod os;
 mod package;
+mod radix_selector;
 mod reductions;
+mod return_argument;
+mod run;
 mod simple;
 mod standalone;
 mod strings;
+mod table_literals;
+mod table_search;
 mod tables;
 mod threads;
 mod traces;
 mod userdata;
 use crate::arena::{Arena, index as slot_index};
-use crate::memory::{Buffer, Memory};
+use crate::memory::{
+    Buffer, Memory, Shared,
+    capture_pool::{CapturePool, Captures},
+    short_strings::{ShortString, ShortStrings},
+};
 pub use gc::{GcOperation, HeapStats, Root};
 pub use host::{
     HostCall, HostFunction, HostThreadState, IndexResolver, IndexView, NativeBuiltinBody,
     NativeCallStatus, NativeDebugFrame, NativeDebugInfo, NativeDebugString, NativeHook,
     NativeHookEvent, NativeHookInfo, NativeLoadStatus, NativeStack, NativeThreadStack,
+    NumberFields, TripletFieldResolver, TripletResolver,
 };
 pub use memory_limit::MemoryUsage;
 use native::format_number;
@@ -59,9 +84,21 @@ fn lua_integer(number: f64) -> i64 {
 
 /// Stable Lua string storage, including the C API's trailing zero byte.
 #[derive(Debug)]
-struct ByteString(Buffer<u8>);
+struct ByteString {
+    storage: StringStorage,
+    hash: usize,
+}
+
+#[derive(Debug)]
+enum StringStorage {
+    Owned(Buffer<u8>),
+    Packed(Shared<[u8]>),
+    SharedName(SharedChunkName),
+    Short(ShortString),
+}
+
 impl ByteString {
-    fn try_new(bytes: &[u8], memory: Memory) -> Result<Self, Error> {
+    fn try_new(bytes: &[u8], hash: usize, memory: Memory) -> Result<Self, Error> {
         let size = bytes.len().checked_add(1).ok_or_else(Error::memory)?;
         let mut storage = Buffer::new_in(memory);
         storage
@@ -71,19 +108,50 @@ impl ByteString {
         storage.push(0);
         // Keep the vector: shrinking an overallocated buffer to a boxed slice
         // must not introduce an infallible reallocation on this failure path.
-        Ok(Self(storage))
+        Ok(Self {
+            storage: StringStorage::Owned(storage),
+            hash,
+        })
     }
+    #[cold]
+    fn share_chunk_name(&mut self) -> Result<(), Error> {
+        if let StringStorage::Owned(bytes) = &mut self.storage {
+            let mut shared =
+                SharedChunkName::try_new_in(Buffer::new_in(Memory::default()), Memory::default())?;
+            *shared.get_mut().expect("new shared allocation") = std::mem::take(bytes);
+            self.storage = StringStorage::SharedName(shared);
+        }
+        Ok(())
+    }
+
+    fn chunk_name(&self) -> ChunkName<'_> {
+        match &self.storage {
+            StringStorage::SharedName(bytes) => ChunkName::Shared(bytes),
+            _ => ChunkName::Bytes(self),
+        }
+    }
+
     fn c_bytes(&self) -> &[u8] {
-        &self.0
+        match &self.storage {
+            StringStorage::Owned(storage) => storage,
+            StringStorage::Packed(storage) => storage,
+            StringStorage::SharedName(storage) => storage,
+            StringStorage::Short(storage) => storage.c_bytes(),
+        }
     }
     fn storage_bytes(&self) -> usize {
-        self.0.capacity()
+        match &self.storage {
+            StringStorage::Owned(storage) => storage.capacity(),
+            StringStorage::SharedName(storage) => storage.capacity(),
+            StringStorage::Packed(_) | StringStorage::Short(_) => 0,
+        }
     }
 }
 impl std::ops::Deref for ByteString {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.0[..self.0.len() - 1]
+        let bytes = self.c_bytes();
+        &bytes[..bytes.len() - 1]
     }
 }
 impl AsRef<[u8]> for ByteString {
@@ -95,129 +163,154 @@ impl AsRef<[u8]> for ByteString {
 #[derive(Debug, Default)]
 struct Strings {
     bytes: Arena<ByteString>,
+    reclaimed_epoch: u64,
     buckets: Buffer<u32>,
+    payload_bytes: usize,
+    // The owner list charges shared payloads once and releases empty blocks
+    // during sweep. Each interned string retains its own terminated view.
+    packed: Buffer<Shared<Buffer<u8>>>,
+    packed_bytes: usize,
+    short: ShortStrings,
 }
 
 impl Strings {
+    const REPEATED_HASH_MIN: usize = 4096;
+
+    // Arena slots are one-based in buckets. Use the remaining bits for a hash
+    // tag until the arena's high-water mark requires the entire word.
+    const BUCKET_INDEX_MASK: u32 = (1 << if cfg!(test) { 10 } else { 24 }) - 1;
+
     fn new_in(memory: Memory) -> Self {
         Self {
             bytes: Arena::new_in(memory.clone()),
-            buckets: Buffer::new_in(memory),
+            reclaimed_epoch: 0,
+            buckets: Buffer::new_in(memory.clone()),
+            payload_bytes: 0,
+            packed: Buffer::new_in(memory.clone()),
+            packed_bytes: 0,
+            short: ShortStrings::new_in(memory),
         }
     }
     fn hash(bytes: &[u8]) -> usize {
-        const A: u64 = 0x9e3779b185ebca87;
-        const B: u64 = 0xc2b2ae3d27d4eb4f;
-        fn word(bytes: &[u8]) -> u64 {
-            u64::from_le_bytes(bytes[..8].try_into().unwrap())
+        if bytes.len() >= Self::REPEATED_HASH_MIN && Self::is_repetition(bytes, bytes[0]) {
+            return Self::repeated_hash(bytes[0], bytes.len());
         }
-        fn tail(bytes: &[u8]) -> u64 {
-            let n = bytes.len();
-            if n >= 4 {
-                u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
-                    | (u64::from(u32::from_le_bytes(bytes[n - 4..].try_into().unwrap())) << 32)
-            } else if n != 0 {
-                u64::from(bytes[0])
-                    | (u64::from(bytes[n / 2]) << 8)
-                    | (u64::from(bytes[n - 1]) << 16)
-            } else {
-                0
-            }
+        crate::hash::hash_bytes(bytes) as usize
+    }
+
+    #[inline]
+    fn is_repetition(bytes: &[u8], byte: u8) -> bool {
+        let Some((&first, _)) = bytes.split_first() else {
+            return true;
+        };
+        // Check a few positions before testing the full blocks.
+        if first != byte || bytes[bytes.len() - 1] != byte || bytes[bytes.len() / 2] != byte {
+            return false;
         }
-        let mut h = (bytes.len() as u64).wrapping_mul(A) ^ B;
-        if bytes.len() <= 16 {
-            h ^= if bytes.len() >= 8 {
-                word(bytes).wrapping_mul(A)
-                    ^ word(&bytes[bytes.len() - 8..])
-                        .rotate_left(27)
-                        .wrapping_mul(B)
-            } else {
-                tail(bytes).wrapping_mul(B)
-            };
-        } else {
-            // Four independent lanes consume every byte; equality still checks
-            // the complete slice. Loads copy bytes safely, including unaligned input.
-            let mut lanes = [A, B, !A, !B];
-            let (blocks, rest) = bytes.as_chunks::<32>();
-            for block in blocks {
-                for (lane, bytes) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
-                    *lane = (*lane ^ u64::from_le_bytes(*bytes))
-                        .rotate_left(29)
-                        .wrapping_mul(A);
-                }
-            }
-            h ^= lanes[0].wrapping_add(lanes[1].rotate_left(13))
-                ^ lanes[2]
-                    .rotate_left(31)
-                    .wrapping_add(lanes[3].rotate_left(47));
-            let (words, rest) = rest.as_chunks::<8>();
-            for bytes in words {
-                h = (h ^ u64::from_le_bytes(*bytes))
-                    .rotate_left(27)
-                    .wrapping_mul(B);
-            }
-            h ^= tail(rest).wrapping_mul(A);
-        }
-        h ^= h >> 29;
-        h = h.wrapping_mul(0x165667b19e3779f9);
-        (h ^ (h >> 31)) as usize
+        let (blocks, tail) = bytes.as_chunks::<32>();
+        let repeated = [byte; 32];
+        blocks.iter().all(|block| *block == repeated) && tail.iter().all(|&value| value == byte)
+    }
+
+    fn repeated_hash(byte: u8, len: usize) -> usize {
+        debug_assert!(len >= Self::REPEATED_HASH_MIN);
+        let mut key = [byte; 9];
+        key[..8].copy_from_slice(&(len as u64).to_le_bytes());
+        crate::hash::hash_bytes(&key) as usize
     }
     fn find(&self, bytes: &[u8]) -> Option<StringId> {
-        self.find_hashed(bytes, Self::hash(bytes))
+        self.probe(bytes, Self::hash(bytes)).ok()
     }
-    fn find_hashed(&self, bytes: &[u8], hash: usize) -> Option<StringId> {
+    // Return the vacant bucket as well as hits so insertion can reuse the probe.
+    fn probe(&self, bytes: &[u8], hash: usize) -> Result<StringId, usize> {
+        self.probe_with(hash, |candidate| candidate == bytes)
+    }
+
+    #[inline]
+    fn probe_with(&self, hash: usize, matches: impl Fn(&[u8]) -> bool) -> Result<StringId, usize> {
         if self.buckets.is_empty() {
-            return None;
+            return Err(0);
         }
-        let mut slot = hash & (self.buckets.len() - 1);
-        while self.buckets[slot] != 0 {
-            let id = self.buckets[slot] - 1;
-            if self.bytes[id as usize].as_ref() == bytes {
-                return self.bytes.key(id as usize).map(StringId);
+        let mask = self.buckets.len() - 1;
+        let index_mask = self.bucket_index_mask();
+        let tag = hash as u32 & !index_mask;
+        let mut slot = hash & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == 0 {
+                return Err(slot);
             }
-            slot = (slot + 1) & (self.buckets.len() - 1);
-        }
-        None
-    }
-    fn try_add(&mut self, bytes: ByteString, hash: usize) -> Result<StringId, Error> {
-        let mut replacement = None;
-        if (self.bytes.live_len() + 1) * 4 >= self.buckets.len() * 3 {
-            let size = self
-                .buckets
-                .len()
-                .checked_mul(2)
-                .ok_or_else(Error::memory)?
-                .max(16);
-            let mut buckets = Buffer::new_in(self.bytes.memory().clone());
-            buckets
-                .try_reserve_exact(size)
-                .map_err(|_| Error::memory())?;
-            buckets.resize(size, 0);
-            for (id, text) in self.bytes.entries() {
-                let mut slot = Self::hash(text) & (buckets.len() - 1);
-                while buckets[slot] != 0 {
-                    slot = (slot + 1) & (buckets.len() - 1);
+            if entry & !index_mask == tag {
+                let index = (entry & index_mask) as usize - 1;
+                let candidate = &self.bytes[index];
+                if candidate.hash == hash && matches(candidate) {
+                    return Ok(StringId(
+                        self.bytes.key(index).expect("live interned string"),
+                    ));
                 }
-                buckets[slot] = id as u32 + 1;
             }
-            replacement = Some(buckets);
+            slot = (slot + 1) & mask;
         }
+    }
+    fn bucket_index_mask(&self) -> u32 {
+        if self.bytes.len() <= Self::BUCKET_INDEX_MASK as usize {
+            Self::BUCKET_INDEX_MASK
+        } else {
+            u32::MAX
+        }
+    }
+    fn place_bucket(buckets: &mut [u32], index: usize, hash: usize, index_mask: u32) {
+        let mask = buckets.len() - 1;
+        let mut slot = hash & mask;
+        while buckets[slot] != 0 {
+            slot = (slot + 1) & mask;
+        }
+        buckets[slot] = (index as u32 + 1) | (hash as u32 & !index_mask);
+    }
+    fn try_add(&mut self, bytes: ByteString, vacant: usize) -> Result<StringId, Error> {
+        let len = self.buckets.len();
+        if (self.bytes.live_len() + 1) * 4 >= len * 3 {
+            return self.try_add_growing(bytes);
+        }
+        let hash = bytes.hash;
+        let old_index_mask = self.bucket_index_mask();
+        let id = self.try_insert_bytes(bytes)?;
+        let index_mask = self.bucket_index_mask();
+        if index_mask != old_index_mask {
+            // Widen the index even if only the arena needed to grow.
+            for entry in &mut *self.buckets {
+                *entry &= old_index_mask;
+            }
+        }
+        self.buckets[vacant] = (slot_index(id.0) as u32 + 1) | (hash as u32 & !index_mask);
+        Ok(id)
+    }
+
+    #[cold]
+    fn try_add_growing(&mut self, bytes: ByteString) -> Result<StringId, Error> {
+        let len = self.buckets.len();
+        let size = len.checked_mul(2).ok_or_else(Error::memory)?.max(16);
+        let capacity = self.buckets.capacity();
+        self.buckets.try_reserve_exact(size - len)?;
+        self.bytes
+            .note_alloc((self.buckets.capacity() - capacity) * size_of::<u32>());
+
+        // Keep the old bucket count and entries valid until insertion succeeds.
+        let id = self.try_insert_bytes(bytes)?;
+        let index_mask = self.bucket_index_mask();
+        self.buckets.fill(0);
+        self.buckets.resize(size, 0);
+        for (index, text) in self.bytes.entries() {
+            Self::place_bucket(&mut self.buckets, index, text.hash, index_mask);
+        }
+        Ok(id)
+    }
+
+    fn try_insert_bytes(&mut self, bytes: ByteString) -> Result<StringId, Error> {
         let storage = bytes.storage_bytes();
-        // Publish neither the hash index nor the string until every allocation
-        // has succeeded. Arena accounting includes partially reserved buffers.
-        let id = self.bytes.try_insert(bytes)?;
-        if let Some(buckets) = replacement {
-            let growth =
-                buckets.capacity().saturating_sub(self.buckets.capacity()) * size_of::<u32>();
-            self.bytes.note_alloc(growth);
-            self.buckets = buckets;
-        }
-        let mut slot = hash & (self.buckets.len() - 1);
-        while self.buckets[slot] != 0 {
-            slot = (slot + 1) & (self.buckets.len() - 1);
-        }
+        let id = self.bytes.try_insert_compact(bytes)?;
         self.bytes.note_alloc(storage);
-        self.buckets[slot] = slot_index(id) as u32 + 1;
+        self.payload_bytes += storage;
         Ok(StringId(id))
     }
     #[cfg(test)]
@@ -226,29 +319,222 @@ impl Strings {
     }
     fn try_intern(&mut self, bytes: &[u8]) -> Result<StringId, Error> {
         let hash = Self::hash(bytes);
-        if let Some(id) = self.find_hashed(bytes, hash) {
-            self.bytes.preserve_new_reference(id.0);
-            Ok(id)
-        } else {
-            self.try_add(
-                ByteString::try_new(bytes, self.bytes.memory().clone())?,
-                hash,
-            )
+        match self.probe(bytes, hash) {
+            Ok(id) => {
+                self.bytes.preserve_new_reference(id.0);
+                Ok(id)
+            }
+            Err(vacant) => {
+                let (string, growth) = Self::copy_bytes(&self.bytes, &mut self.short, bytes, hash)?;
+                self.bytes.note_alloc(growth);
+                self.try_add(string, vacant)
+            }
         }
+    }
+    fn copy_bytes(
+        arena: &Arena<ByteString>,
+        short: &mut ShortStrings,
+        bytes: &[u8],
+        hash: usize,
+    ) -> Result<(ByteString, usize), Error> {
+        // Once the string table is warm, short strings can share a page.
+        // Small bare states avoid reserving a page up front.
+        if arena.memory().uses_global_allocator()
+            && arena.live_len() >= 32
+            && ShortStrings::fits(bytes)
+        {
+            let (storage, growth) = short.insert(bytes)?;
+            Ok((
+                ByteString {
+                    storage: StringStorage::Short(storage),
+                    hash,
+                },
+                growth,
+            ))
+        } else {
+            Ok((ByteString::try_new(bytes, hash, arena.memory().clone())?, 0))
+        }
+    }
+
+    fn try_intern_owned(&mut self, bytes: Buffer<u8>) -> Result<StringId, Error> {
+        let hash = Self::hash(&bytes);
+        self.try_intern_owned_hashed(bytes, hash)
+    }
+
+    fn try_intern_owned_hashed(
+        &mut self,
+        bytes: Buffer<u8>,
+        hash: usize,
+    ) -> Result<StringId, Error> {
+        match self.probe(&bytes, hash) {
+            Ok(id) => {
+                self.bytes.preserve_new_reference(id.0);
+                Ok(id)
+            }
+            Err(vacant) => self.try_add_owned(bytes, hash, vacant),
+        }
+    }
+
+    fn try_add_owned(
+        &mut self,
+        mut bytes: Buffer<u8>,
+        hash: usize,
+        vacant: usize,
+    ) -> Result<StringId, Error> {
+        debug_assert!(bytes.capacity() > bytes.len());
+        bytes.push(0);
+        self.try_add(
+            ByteString {
+                storage: StringStorage::Owned(bytes),
+                hash,
+            },
+            vacant,
+        )
+    }
+
+    #[cold]
+    fn try_join_large(
+        &mut self,
+        size: usize,
+        ids: impl Iterator<Item = StringId> + Clone,
+    ) -> Result<StringId, Error> {
+        debug_assert!(size >= Self::REPEATED_HASH_MIN);
+        let parts = ids.map(|id| self.bytes.get(id.0).map_or(&[][..], ByteString::as_ref));
+        let first = *parts
+            .clone()
+            .find_map(|part| part.first())
+            .expect("nonempty join");
+        let hash = if parts.clone().all(|part| Self::is_repetition(part, first)) {
+            Self::repeated_hash(first, size)
+        } else {
+            crate::hash::hash_long_parts(size, parts.clone()) as usize
+        };
+        let vacant = match self.probe_with(hash, |candidate| {
+            candidate.len() == size
+                && parts
+                    .clone()
+                    .try_fold(candidate, |rest, part| rest.strip_prefix(part))
+                    .is_some()
+        }) {
+            Ok(id) => {
+                self.bytes.preserve_new_reference(id.0);
+                return Ok(id);
+            }
+            Err(vacant) => vacant,
+        };
+        let capacity = size.checked_add(1).ok_or_else(Error::memory)?;
+        let mut bytes = Buffer::new_in(self.bytes.memory().clone());
+        bytes.try_reserve_exact(capacity)?;
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
+        self.try_add_owned(bytes, hash, vacant)
     }
     fn substring(
         &mut self,
         id: StringId,
         range: std::ops::Range<usize>,
     ) -> Result<StringId, Error> {
-        let bytes = &self.bytes[slot_index(id.0)][range];
-        let hash = Self::hash(bytes);
-        if let Some(id) = self.find_hashed(bytes, hash) {
-            self.bytes.preserve_new_reference(id.0);
-            return Ok(id);
+        let slot = slot_index(id.0);
+        let source = &self.bytes[slot];
+        let bytes = &source[range];
+        if bytes.len() == source.len() {
+            let key = self.bytes.key(slot).expect("live Lua string slot");
+            self.bytes.preserve_new_reference(key);
+            return Ok(StringId(key));
         }
-        let owned = ByteString::try_new(bytes, self.bytes.memory().clone())?;
-        self.try_add(owned, hash)
+        let hash = Self::hash(bytes);
+        match self.probe(bytes, hash) {
+            Ok(id) => {
+                self.bytes.preserve_new_reference(id.0);
+                Ok(id)
+            }
+            Err(vacant) => {
+                let (string, growth) = Self::copy_bytes(&self.bytes, &mut self.short, bytes, hash)?;
+                self.bytes.note_alloc(growth);
+                self.try_add(string, vacant)
+            }
+        }
+    }
+
+    fn pack_substrings(
+        &mut self,
+        source: StringId,
+        first: i64,
+        step: i64,
+        width: usize,
+        count: usize,
+        growth: usize,
+    ) -> Option<Shared<Buffer<u8>>> {
+        let bytes = &self.bytes[slot_index(source.0)];
+        let size = (width + 1) * count;
+        // Prefer ordinary lookups when this span is already interned or is
+        // near a collection boundary. Account for the exact charge below.
+        if size + size_of::<ByteString>() * count + 256 > growth
+            || self
+                .find(&bytes[first as usize..first as usize + width])
+                .is_some()
+        {
+            return None;
+        }
+        let before = self.packed.capacity();
+        self.packed.try_reserve(1).ok()?;
+        self.bytes
+            .note_alloc((self.packed.capacity() - before) * size_of::<Shared<Buffer<u8>>>());
+        let mut data = Buffer::new_in(self.bytes.memory().clone());
+        data.try_reserve_exact(size).ok()?;
+        let bytes = &self.bytes[slot_index(source.0)];
+        let mut at = first;
+        for _ in 0..count {
+            data.extend_from_slice(&bytes[at as usize..at as usize + width]);
+            data.push(0);
+            at += step;
+        }
+        let block = Shared::try_new_in(data, self.bytes.memory().clone()).ok()?;
+        let bytes = block.capacity() + block.heap_bytes();
+        self.packed_bytes += bytes;
+        self.bytes.note_alloc(bytes);
+        self.packed.push(block.clone());
+        Some(block)
+    }
+
+    fn intern_packed(
+        &mut self,
+        block: &Shared<Buffer<u8>>,
+        start: usize,
+        width: usize,
+    ) -> Result<StringId, Error> {
+        let end = start + width;
+        let bytes = &block[start..end];
+        let hash = Self::hash(bytes);
+        match self.probe(bytes, hash) {
+            Ok(id) => {
+                self.bytes.preserve_new_reference(id.0);
+                Ok(id)
+            }
+            Err(vacant) => self.try_add(
+                ByteString {
+                    storage: StringStorage::Packed(
+                        block.clone().project(|data| &data[start..=end]),
+                    ),
+                    hash,
+                },
+                vacant,
+            ),
+        }
+    }
+
+    fn sweep_packed(&mut self) {
+        self.short.sweep();
+        let retained = &mut self.packed_bytes;
+        self.packed.retain(|block| {
+            if block.is_sole_owner() {
+                *retained -= block.capacity() + block.heap_bytes();
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -341,10 +627,9 @@ impl StaticStrings {
 
 #[derive(Debug)]
 struct LoadedProgram {
-    data: crate::memory::Shared<ProgramData>,
-    owner: crate::memory::Shared<std::sync::atomic::AtomicUsize>,
+    data: ProgramOwner,
     _budget: crate::memory::Reservation,
-    constants: Buffer<Buffer<Value>>,
+    constants: Buffer<Value>,
     upvalue_names: Buffer<Buffer<StringId>>,
     debug_strings: Buffer<StringId>,
     // Non-owning prototype map. Each live closure traces only its own subtree.
@@ -352,11 +637,18 @@ struct LoadedProgram {
     entry: FunctionId,
 }
 
+impl LoadedProgram {
+    #[inline]
+    fn bound_constants(&self, prototype: usize) -> &[Value] {
+        &self.constants[self.data.prototypes[prototype].bound_constant_range()]
+    }
+}
+
 #[derive(Debug)]
 struct Closure {
     program: usize,
     prototype: usize,
-    upvalues: Buffer<u32>,
+    upvalues: Captures,
     env: TableId,
 }
 
@@ -461,10 +753,20 @@ enum FrameKind {
     Lua(FunctionId),
     Native(u64),
 }
+impl FrameKind {
+    #[inline]
+    fn parts(self) -> (u64, bool) {
+        match self {
+            Self::Lua(id) => (id.0, false),
+            Self::Native(id) => (id, true),
+        }
+    }
+}
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Frame {
-    function: FrameKind,
+    function_id: u64,
+    native: bool,
     pc: u32,
     base: usize,
     stack_start: usize,
@@ -478,8 +780,22 @@ struct Frame {
     c_level_bias: u16,
 }
 impl Frame {
+    #[inline]
+    fn function(&self) -> FrameKind {
+        if self.native {
+            FrameKind::Native(self.function_id)
+        } else {
+            FrameKind::Lua(FunctionId(self.function_id))
+        }
+    }
+
+    #[inline]
+    fn set_function(&mut self, kind: FrameKind) {
+        (self.function_id, self.native) = kind.parts();
+    }
+
     fn is_call(self) -> bool {
-        !matches!(self.function, FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
+        !matches!(self.function(), FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
     }
     fn pc(self) -> usize {
         self.pc as usize
@@ -498,7 +814,7 @@ fn frame_wanted(wanted: u32) -> u16 {
     }
 }
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Frame>() == 72);
+const _: () = assert!(std::mem::size_of::<Frame>() == 64);
 
 /// A Lua state with persistent globals and reusable contiguous register storage.
 ///
@@ -510,12 +826,21 @@ pub struct Vm {
     registers: Buffer<Value>,
     programs: Arena<LoadedProgram>,
     functions: Arena<Closure>,
+    capture_pool: CapturePool,
+    // Heap payload of tables, userdata, closures, and program objects.
+    object_payload_bytes: usize,
+    allocation_debt: crate::arena::AllocationDebt,
     upvalues: Arena<Cell>,
     open_upvalues: Buffer<u32>,
+    // Upper bound on the highest open register plus one. Rotate it with
+    // the open-cell list. Closing cells on a parked, unmarked stack can
+    // leave the bound conservative until its next ordinary close.
+    open_upvalue_limit: usize,
     frames: Buffer<Frame>,
     call_slots: u16,
     strings: Strings,
     tables: Arena<Table>,
+    recycled_hashes: crate::table::RecycledHashes,
     globals: TableId,
     registry: TableId,
     top: usize,
@@ -534,12 +859,14 @@ pub struct Vm {
     pattern_work: crate::pattern::Work,
     // Parser and code generator storage reused by unbudgeted source loads.
     compile_spare: loads::Spare,
+    array_reduction: reductions::while_numeric::ArrayReduction,
     pattern_locale: u64,
     native_closures: Arena<threads::NativeClosure>,
     builtin_envs: Buffer<Option<TableId>>,
     substitutions: Buffer<strings::Substitution>,
     sorts: Buffer<tables::Sort>,
     buffers: Buffer<Buffer<u8>>,
+    plain_format: Option<(StringId, Option<strings::PlainFormat>)>,
     threads: Arena<threads::Thread>,
     main: ThreadId,
     initial_globals: TableId,
@@ -562,6 +889,7 @@ pub struct Vm {
     // Embedding-owned state borrowed by host callbacks; never traced.
     host_state: Option<Box<dyn std::any::Any + Send + Sync>>,
     static_strings: StaticStrings,
+    field_hints: [[u32; 2]; simple::FIELD_HINTS],
 }
 
 impl Default for Vm {
@@ -648,12 +976,17 @@ impl Vm {
             registers: Buffer::new_in(memory.clone()),
             programs: Arena::new_in(memory.clone()),
             functions: Arena::identified_in(memory.clone()),
+            capture_pool: CapturePool::new(memory.clone()),
+            object_payload_bytes: 0,
+            allocation_debt: crate::arena::AllocationDebt::new(memory.clone())?,
             upvalues: Arena::new_in(memory.clone()),
             open_upvalues: Buffer::new_in(memory.clone()),
+            open_upvalue_limit: 0,
             frames: Buffer::new_in(memory.clone()),
             call_slots: 8,
             strings: Strings::new_in(memory.clone()),
             tables,
+            recycled_hashes: crate::table::RecycledHashes::default(),
             globals,
             registry,
             top: 0,
@@ -670,12 +1003,14 @@ impl Vm {
             patterns: crate::pattern::Cache::new_in(memory.clone()),
             pattern_work: crate::pattern::Work::new_in(memory.clone()),
             compile_spare: loads::Spare::default(),
+            array_reduction: reductions::while_numeric::ArrayReduction::new_in(memory.clone()),
             pattern_locale: crate::locale::revision(),
             native_closures: Arena::identified_in(memory.clone()),
             builtin_envs,
             substitutions: Buffer::new_in(memory.clone()),
             sorts: Buffer::new_in(memory.clone()),
             buffers: Buffer::new_in(memory.clone()),
+            plain_format: None,
             threads,
             thread: main,
             main,
@@ -699,7 +1034,18 @@ impl Vm {
             sort_line: None,
             host_state: None,
             static_strings: StaticStrings::new_in(memory),
+            field_hints: [[0; 2]; simple::FIELD_HINTS],
         };
+        vm.strings.bytes.track_allocations(&vm.allocation_debt);
+        vm.tables.track_allocations(&vm.allocation_debt);
+        vm.functions.track_allocations(&vm.allocation_debt);
+        vm.upvalues.track_allocations(&vm.allocation_debt);
+        vm.threads.track_allocations(&vm.allocation_debt);
+        vm.native_closures.track_allocations(&vm.allocation_debt);
+        vm.programs.track_allocations(&vm.allocation_debt);
+        vm.userdata.track_allocations(&vm.allocation_debt);
+        vm.parser_prototypes.track_allocations(&vm.allocation_debt);
+        vm.io.files.track_allocations(&vm.allocation_debt);
         vm.memory_error = vm.strings.try_intern(b"not enough memory")?;
         for (slot, name) in vm.meta_names.iter_mut().zip(META_NAMES) {
             *slot = vm.strings.try_intern(name)?;
@@ -1119,37 +1465,32 @@ impl Vm {
     }
 
     fn raw_set(&mut self, id: TableId, key: Value, value: Value) -> Result<(), Error> {
-        // Scalar overwrites of existing array slots or string-keyed hash
-        // entries cannot allocate or add a GC edge. Metamethods are resolved
-        // by the caller before reaching this raw write.
+        // Scalar writes to reserved storage add no collector edges. Existing
+        // live string keys are already reachable. The caller resolved metamethods.
         let table = &mut self.tables[slot_index(id.0)];
         let replaced = match key {
             Value::String(name) => table.set_existing_string_scalar(name, value),
-            _ => table.set_existing_array_scalar(key, value),
+            _ => table.set_scalar_in_place(key, value),
         };
         if replaced {
             return Ok(());
         }
         Table::validate_set_key(key).map_err(|error| self.operand_error(error))?;
+        self.raw_set_valid_key(id, key, value)
+    }
+
+    fn raw_set_valid_key(&mut self, id: TableId, key: Value, value: Value) -> Result<(), Error> {
         self.reserve_gc_table_write(id, key, value)?;
-        let string_hash = if self.lua51_table_order {
-            match key {
-                Value::String(id) => Some(Table::native_string_hash(
-                    &self.strings.bytes[slot_index(id.0)],
-                )),
-                _ => None,
-            }
-        } else {
-            None
-        };
         let table = &mut self.tables[slot_index(id.0)];
         let before = table.heap_bytes();
-        let result = table.set_hashed(key, value, string_hash);
-        let growth = table.heap_bytes().saturating_sub(before);
-        if growth != 0 {
-            self.tables.note_alloc(growth);
-            self.gc.pending = true;
-        }
+        let result = table.set_with_recycled_hash(
+            key,
+            value,
+            |id| Table::native_string_hash(&self.strings.bytes[slot_index(id.0)]),
+            &mut self.recycled_hashes,
+        );
+        let after = table.heap_bytes();
+        self.note_table_resize(before, after);
         if let Err(error) = result {
             return Err(if error.kind() == ErrorKind::Memory {
                 self.memory_failure()
@@ -1159,6 +1500,15 @@ impl Vm {
         }
         self.gc_table_write(id, key, value);
         Ok(())
+    }
+    #[inline]
+    fn note_table_resize(&mut self, before: usize, after: usize) {
+        if before != after {
+            self.object_payload_bytes = self.object_payload_bytes - before + after;
+            let growth = after.saturating_sub(before);
+            self.tables.note_alloc(growth);
+            self.gc.pending |= growth != 0;
+        }
     }
     fn memory_failure(&self) -> Error {
         Error::memory().with_value(Value::String(self.memory_error))
@@ -1175,15 +1525,31 @@ impl Vm {
     #[inline(never)]
     fn grow_registers(&mut self, len: usize) -> Result<(), Error> {
         let before = self.registers.capacity();
-        self.registers
-            .try_reserve(len.saturating_sub(self.registers.len()))
-            .map_err(|_| self.memory_failure())?;
+        let result =
+            if (256..1024).contains(&before) && self.registers.memory().uses_global_allocator() {
+                // Medium register windows are often shared by several nested
+                // Lua frames. A 1.5x class reduces unused reserved values while
+                // preserving geometric growth and the requested minimum.
+                let next = len.max(before + before / 2);
+                self.registers
+                    .try_reserve_exact(next.saturating_sub(self.registers.len()))
+            } else {
+                self.registers
+                    .try_reserve(len.saturating_sub(self.registers.len()))
+            };
+        result.map_err(|_| self.memory_failure())?;
         self.gc_note_control((self.registers.capacity() - before) * std::mem::size_of::<Value>());
         Ok(())
     }
     #[inline]
     fn resize_registers(&mut self, len: usize) {
-        self.hooks.preserve_popped(&self.registers, len);
+        let current = self.registers.len();
+        if len <= current {
+            if len < current {
+                self.truncate_registers(len);
+            }
+            return;
+        }
         let before = self.registers.capacity();
         self.registers.resize(len, Value::Nil);
         if self.registers.capacity() != before {
@@ -1222,28 +1588,68 @@ impl Vm {
         self.try_table_with_capacity(0, 0)
     }
     fn try_table_with_capacity(&mut self, array: usize, records: usize) -> Result<TableId, Error> {
-        let create = if self.lua51_table_order {
-            Table::with_native51_capacity
+        self.try_allocate_table(array, records, true)
+    }
+
+    // The host builds these with only scalars or other fresh dense arrays,
+    // without collection checkpoints or Lua reentry during construction.
+    fn try_allocate_dense_table(&mut self, array: usize) -> Result<TableId, Error> {
+        self.try_allocate_table(array, 0, false)
+    }
+
+    fn try_allocate_number_array(&mut self, numbers: &[f64]) -> Result<TableId, Error> {
+        let memory = self.tables.memory();
+        if self.lua51_table_order
+            && memory.allocator().is_none()
+            && let Some(table) = Table::with_shared_number_array(numbers, memory)
+        {
+            return self.try_insert_table(table, false);
+        }
+        let table = self.try_allocate_dense_table(numbers.len())?;
+        self.tables[slot_index(table.0)].initialize_number_array(numbers);
+        Ok(table)
+    }
+
+    #[inline]
+    fn try_allocate_table(
+        &mut self,
+        array: usize,
+        records: usize,
+        needs_trace: bool,
+    ) -> Result<TableId, Error> {
+        let memory = self.tables.memory().clone();
+        let table = if self.lua51_table_order {
+            Table::with_native51_capacity(array, records, memory)
         } else {
-            Table::with_capacity_in
-        };
-        let table = create(array, records, self.tables.memory().clone()).map_err(|error| {
+            Table::with_recycled_capacity(array, records, memory, &mut self.recycled_hashes)
+        }
+        .map_err(|error| {
             if error.kind() == ErrorKind::Memory {
                 self.memory_failure()
             } else {
                 error
             }
         })?;
-        self.reserve_gc_new_value()?;
+        self.try_insert_table(table, needs_trace)
+    }
+    fn try_insert_table(&mut self, table: Table, needs_trace: bool) -> Result<TableId, Error> {
+        if needs_trace {
+            self.reserve_gc_new_value()?;
+        }
         let bytes = table.heap_bytes();
         let id = TableId(
             self.tables
                 .try_insert(table)
                 .map_err(|_| self.memory_failure())?,
         );
+        self.object_payload_bytes += bytes;
         self.tables.note_alloc(bytes);
         self.gc.pending |= bytes != 0;
-        self.gc_new_value(Value::Table(id));
+        if needs_trace {
+            self.gc_new_value(Value::Table(id));
+        } else {
+            self.gc_mark_new_dense_table(id);
+        }
         Ok(id)
     }
     fn new_record_table(&mut self, capacity: usize) -> Result<TableId, Error> {
@@ -1293,16 +1699,14 @@ impl Vm {
                 self.gc_new_value(Value::Function(old_entry));
                 return Ok(old_entry);
             }
-            self.functions.try_reserve(1)?;
+            self.functions.try_reserve_medium(1)?;
             let upvalues = self.entry_upvalues(program)?;
-            self.functions
-                .note_alloc(upvalues.capacity() * size_of::<u32>());
-            let entry = FunctionId(self.functions.insert(Closure {
+            let entry = self.insert_closure(Closure {
                 program: index,
                 prototype: program.data.entry as usize,
                 upvalues,
                 env: self.globals,
-            }));
+            });
             self.programs[index].entry = entry;
             self.gc_new_value(Value::Function(entry));
             return Ok(entry);
@@ -1310,43 +1714,114 @@ impl Vm {
         self.bind_new_program(program)
     }
 
+    fn load_fresh_prebuilt(
+        &mut self,
+        program: &Program,
+        bound: &[Value],
+    ) -> Result<FunctionId, Error> {
+        self.bind_prebuilt_program(program, bound)
+            .map_err(|_| self.memory_failure())
+    }
+
+    fn bind_prebuilt_program(
+        &mut self,
+        program: &Program,
+        bound: &[Value],
+    ) -> Result<FunctionId, Error> {
+        debug_assert_eq!(bound.len(), program.data.bound_constant_count);
+        let memory = self.programs.memory().clone();
+        let budget = memory.reserve_external(|| program.heap_bytes())?;
+        let mut constants = self
+            .compile_spare
+            .bindings
+            .take(&program.data, &memory)
+            .unwrap_or_else(|| Buffer::new_in(memory.clone()));
+        constants.try_reserve_exact(bound.len())?;
+        constants.extend_from_slice(bound);
+        let mut upvalue_names = Buffer::new_in(memory.clone());
+        let has_names = program
+            .data
+            .prototypes
+            .iter()
+            .any(|prototype| !prototype.debug.upvalue_names().is_empty());
+        if has_names {
+            upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
+            for prototype in &program.data.prototypes {
+                let defined_names = prototype.debug.upvalue_names();
+                let mut names = Buffer::new_in(memory.clone());
+                names.try_reserve_exact(defined_names.len())?;
+                for name in defined_names {
+                    let Value::String(id) = self.try_intern(prototype.debug.name(name))? else {
+                        unreachable!()
+                    };
+                    names.push(id);
+                }
+                upvalue_names.push(names);
+            }
+        }
+        self.publish_loaded_program(program, memory, budget, constants, upvalue_names)
+    }
+
     fn bind_new_program(&mut self, program: &Program) -> Result<FunctionId, Error> {
         let memory = self.programs.memory().clone();
         let budget = memory.reserve_external(|| program.heap_bytes())?;
-        let mut constants = Buffer::new_in(memory.clone());
+        let mut constants = self
+            .compile_spare
+            .bindings
+            .take(&program.data, &memory)
+            .unwrap_or_else(|| Buffer::new_in(memory.clone()));
+        constants.try_reserve_exact(program.data.bound_constant_count)?;
+        // An empty name table represents a program without any named captures.
         let mut upvalue_names = Buffer::new_in(memory.clone());
-        constants.try_reserve_exact(program.data.prototypes.len())?;
-        upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
-        for prototype in &program.data.prototypes {
-            let mut values = Buffer::new_in(memory.clone());
-            values.try_reserve_exact(prototype.constants.len())?;
-            for k in &prototype.constants {
-                values.push(match k {
-                    Constant::Nil => Value::Nil,
-                    Constant::Boolean(v) => Value::Boolean(*v),
-                    Constant::Number(v) => Value::Number(*v),
-                    Constant::String(s) => self.try_intern(s)?,
-                });
-            }
-            constants.push(values);
-            let count = prototype
-                .debug
-                .native
-                .as_ref()
-                .map_or(prototype.debug.upvalues.len(), |native| native.wire.names);
-            let mut names = Buffer::new_in(memory.clone());
-            names.try_reserve_exact(count)?;
-            for name in &prototype.debug.upvalues[..count] {
-                let Value::String(id) = self.try_intern(name)? else {
-                    unreachable!()
-                };
-                names.push(id);
-            }
-            upvalue_names.push(names);
+        let has_names = program
+            .data
+            .prototypes
+            .iter()
+            .any(|prototype| !prototype.debug.upvalue_names().is_empty());
+        if has_names {
+            upvalue_names.try_reserve_exact(program.data.prototypes.len())?;
         }
+        for (index, prototype) in program.data.prototypes.iter().enumerate() {
+            if !prototype
+                .shared_owner()
+                .is_some_and(|owner| owner as usize != index)
+            {
+                let values = prototype.constants();
+                if values.len() >= 4096 && memory.uses_global_allocator() {
+                    self.bind_large_constant_pool(prototype, &mut constants)?;
+                } else {
+                    for k in values {
+                        constants.push(self.bind_constant(k, prototype)?);
+                    }
+                }
+            }
+            if has_names {
+                let defined_names = prototype.debug.upvalue_names();
+                let mut names = Buffer::new_in(memory.clone());
+                names.try_reserve_exact(defined_names.len())?;
+                for name in defined_names {
+                    let Value::String(id) = self.try_intern(prototype.debug.name(name))? else {
+                        unreachable!()
+                    };
+                    names.push(id);
+                }
+                upvalue_names.push(names);
+            }
+        }
+        debug_assert_eq!(constants.len(), program.data.bound_constant_count);
+        self.publish_loaded_program(program, memory, budget, constants, upvalue_names)
+    }
+
+    fn publish_loaded_program(
+        &mut self,
+        program: &Program,
+        memory: Memory,
+        budget: crate::memory::Reservation,
+        constants: Buffer<Value>,
+        upvalue_names: Buffer<Buffer<StringId>>,
+    ) -> Result<FunctionId, Error> {
         let loaded = LoadedProgram {
             data: program.data.clone(),
-            owner: program.lifetime.clone(),
             _budget: budget,
             constants,
             upvalue_names,
@@ -1357,30 +1832,178 @@ impl Vm {
         // All fallible work precedes publishing a program, closure or cell.
         // No collection or callback occurs between these reserved insertions.
         self.programs.try_reserve(1)?;
-        self.functions.try_reserve(1)?;
+        self.functions.try_reserve_medium(1)?;
         let upvalues = self.entry_upvalues(program)?;
         let bytes = gc::program_bytes(&loaded);
         let index = slot_index(self.programs.insert(loaded));
         self.programs.note_alloc(bytes);
-        self.functions
-            .note_alloc(upvalues.capacity() * size_of::<u32>());
-        let entry = FunctionId(self.functions.insert(Closure {
+        self.object_payload_bytes += bytes;
+        let entry = self.insert_closure(Closure {
             program: index,
             prototype: program.data.entry as usize,
             upvalues,
             env: self.globals,
-        }));
+        });
         self.programs[index].entry = entry;
         self.gc_new_value(Value::Function(entry));
         Ok(entry)
     }
 
-    fn entry_upvalues(&mut self, program: &Program) -> Result<Buffer<u32>, Error> {
+    #[inline]
+    fn bind_constant(
+        &mut self,
+        constant: &Constant,
+        prototype: &Prototype,
+    ) -> Result<Value, Error> {
+        Ok(match constant {
+            Constant::Nil => Value::Nil,
+            Constant::Boolean(v) => Value::Boolean(*v),
+            Constant::Number(v) => Value::Number(*v),
+            Constant::String(_) | Constant::PooledString { .. } | Constant::SharedString(_) => self
+                .bind_constant_string(
+                    constant
+                        .string(prototype.constant_strings())
+                        .expect("verified constant string"),
+                )?,
+        })
+    }
+
+    #[cold]
+    fn bind_large_constant_pool(
+        &mut self,
+        prototype: &Prototype,
+        constants: &mut Buffer<Value>,
+    ) -> Result<(), Error> {
+        let values = prototype.constants();
+        for (offset, constant) in values.iter().enumerate() {
+            if values.len() - offset <= self.strings.bytes.len()
+                && !self.strings.bytes.has_insertion_space()
+                && let Some(text) = constant.string(prototype.constant_strings())
+            {
+                self.reserve_constant_string_tail(text, &values[offset..])?;
+            }
+            constants.push(self.bind_constant(constant, prototype)?);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn reserve_constant_string_tail(
+        &mut self,
+        text: &[u8],
+        remaining: &[Constant],
+    ) -> Result<(), Error> {
+        if self.strings.find(text).is_none() {
+            let strings = remaining
+                .iter()
+                .filter(|value| {
+                    matches!(
+                        value,
+                        Constant::String(_)
+                            | Constant::PooledString { .. }
+                            | Constant::SharedString(_)
+                    )
+                })
+                .count();
+            // Leave room for strings interned after binding so the first
+            // subsequent insertion does not immediately double the arena.
+            const GRANULARITY: usize = 256;
+            let additional = strings.next_multiple_of(GRANULARITY) + GRANULARITY;
+            if additional < self.strings.bytes.len() {
+                self.strings.bytes.try_reserve_exact(additional)?;
+            }
+        }
+        Ok(())
+    }
+
+    // The short-call decoders only inspect immutable code. No cached
+    // FunctionId or repeated decoder probe is needed for ordinary closures.
+    #[cfg(target_pointer_width = "64")]
+    fn ordinary_call(prototype: &Prototype) -> bool {
+        if prototype.compat_arg {
+            return true;
+        }
+        let code = prototype.code();
+        if !prototype.vararg {
+            if code.iter().take(3).any(|i| i.op == Op::Return) {
+                return false;
+            }
+            if prototype.upvalues.is_empty()
+                && prototype.registers <= 16
+                && code.len() <= 32
+                && code.iter().any(|i| i.op == Op::GetGlobal)
+                && code.iter().any(|i| i.op == Op::SetGlobal)
+            {
+                return false;
+            }
+        }
+        if prototype.registers > 32 {
+            return true;
+        }
+        if prototype.vararg {
+            // The forwarding decoders both reject an instruction outside
+            // their union on a compulsory straight-line prefix. Stop before
+            // any branch/return/relay: a later instruction might not execute.
+            // The fixed-return and numeric-leaf decoders reject varargs
+            // outright, so these closures can enter the normal frame directly.
+            for i in code.iter().take(12) {
+                match i.op {
+                    Op::Return | Op::TailCall | Op::Jump | Op::JumpTrue | Op::JumpFalse => {
+                        return false;
+                    }
+                    Op::Move if i.c == 0 => {}
+                    Op::Load if i.b == 0 => {}
+                    Op::GetUpvalue
+                    | Op::Vararg
+                    | Op::Close
+                    | Op::Neg
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Mod
+                    | Op::Pow => {}
+                    _ => return true,
+                }
+            }
+            return false;
+        }
+        !code
+            .iter()
+            .take(12)
+            .find(|i| !matches!(i.op, Op::Move | Op::Load | Op::GetUpvalue))
+            .is_some_and(|i| i.op == Op::TailCall)
+    }
+
+    fn insert_closure(&mut self, closure: Closure) -> FunctionId {
+        #[cfg(target_pointer_width = "64")]
+        let closure = {
+            let mut closure = closure;
+            let prototype = &self.programs[closure.program].data.prototypes[closure.prototype];
+            closure.upvalues.ordinary_call = Self::ordinary_call(prototype);
+            closure
+        };
+        let bytes = closure.upvalues.heap_bytes();
+        self.functions.note_alloc(bytes);
+        let id = FunctionId(self.functions.insert(closure));
+        self.object_payload_bytes += bytes;
+        id
+    }
+
+    #[inline(never)]
+    fn take_captures(&mut self, count: usize) -> Result<Captures, Error> {
+        let before = self.capture_pool.heap_bytes();
+        let captures = self.capture_pool.take(count);
+        self.functions
+            .note_alloc(self.capture_pool.heap_bytes() - before);
+        captures.map_err(|_| self.memory_failure())
+    }
+
+    fn entry_upvalues(&mut self, program: &Program) -> Result<Captures, Error> {
         let count = program.data.prototypes[program.data.entry as usize]
             .upvalues
             .len();
-        let mut upvalues = Buffer::new_in(self.functions.memory().clone());
-        upvalues.try_reserve_exact(count)?;
+        let mut upvalues = self.take_captures(count)?;
         self.upvalues.try_reserve(count)?;
         self.reserve_gc_new_values(count + 1)?;
         for _ in 0..count {
@@ -1412,24 +2035,71 @@ impl Vm {
                 .map_err(|_| self.memory_failure())?,
         ) as u32;
         self.open_upvalues.push(id);
+        self.open_upvalue_limit = self.open_upvalue_limit.max(register + 1);
         self.gc_new_cell(id as usize);
         Ok(id)
     }
 
     fn close_upvalues(&mut self, base: usize) {
+        if base >= self.open_upvalue_limit {
+            return;
+        }
+        let mut limit = 0;
         let mut i = 0;
         while i < self.open_upvalues.len() {
             let id = self.open_upvalues[i] as usize;
-            if let Cell::Open(_, r) = self.upvalues[id]
-                && r >= base
-            {
-                self.upvalues[id] = Cell::Closed(self.registers[r]);
-                self.gc_close_cell(id, self.registers[r]);
-                self.open_upvalues.swap_remove(i);
-                continue;
+            if let Cell::Open(_, r) = self.upvalues[id] {
+                if r >= base {
+                    self.upvalues[id] = Cell::Closed(self.registers[r]);
+                    self.gc_close_cell(id, self.registers[r]);
+                    self.open_upvalues.swap_remove(i);
+                    continue;
+                }
+                limit = limit.max(r + 1);
             }
             i += 1;
         }
+        self.open_upvalue_limit = limit;
+    }
+
+    // Construct the old Lua 5.1 `arg` table once, preserving the exact
+    // ordinary numeric insertion extent. A hole followed by another live
+    // value retains ordinary hash placement and migration. Native table
+    // ordering, custom allocators and memory budgets use the original path.
+    #[cold]
+    #[inline(never)]
+    fn compatibility_arguments(&mut self, start: usize, count: usize) -> Result<TableId, Error> {
+        let prefix = if !self.lua51_table_order && self.tables.memory().uses_global_allocator() {
+            let values = &self.registers[start..start + count];
+            let extent = values
+                .iter()
+                .rposition(|value| *value != Value::Nil)
+                .map_or(0, |i| i + 1);
+            values[..extent]
+                .iter()
+                .all(|value| *value != Value::Nil)
+                .then_some(extent)
+        } else {
+            None
+        };
+        let table = if let Some(extent) = prefix {
+            let table = Table::with_argument_prefix(&self.registers[start..start + extent])
+                .map_err(|_| self.memory_failure())?;
+            self.try_insert_table(table, true)?
+        } else {
+            let table = self.try_new_table()?;
+            for i in 0..count {
+                self.raw_set(
+                    table,
+                    Value::Number((i + 1) as f64),
+                    self.registers[start + i],
+                )?;
+            }
+            table
+        };
+        let key = self.try_intern(b"n")?;
+        self.raw_set(table, key, Value::Number(count as f64))?;
+        Ok(table)
     }
 
     fn push_frame(
@@ -1450,48 +2120,63 @@ impl Vm {
         );
         let base = self.registers.len();
         self.reserve_registers(base + registers)?;
-        self.resize_registers(base + registers);
-        self.registers
-            .copy_within(call + 1..call + 1 + count.min(params), base);
+        let fixed = call + 1..call + 1 + count.min(params);
+        // Small fixed prefixes can be copied directly from the caller while
+        // initializing the callee's window. Only the tail still needs nils.
+        match fixed.len() {
+            0 => self.registers.resize(base + registers, Value::Nil),
+            1 => {
+                let argument = self.registers[fixed.start];
+                self.registers.push(argument);
+                self.registers.resize(base + registers, Value::Nil);
+            }
+            2 => {
+                let arguments = [self.registers[fixed.start], self.registers[fixed.start + 1]];
+                self.registers.extend_from_slice(&arguments);
+                self.registers.resize(base + registers, Value::Nil);
+            }
+            32.. => {
+                self.registers.extend_from_within(fixed.clone());
+                self.registers.resize(base + registers, Value::Nil);
+            }
+            _ => {
+                self.registers.resize(base + registers, Value::Nil);
+                self.registers.copy_within(fixed.clone(), base);
+            }
+        }
         // lua_pcall keeps a stack-slot reference, including when that slot is
         // passed as a parameter. Follow moved fixed arguments; vararg entry
         // clears their original slots as Lua 5.1 adjust_varargs does.
-        let fixed = call + 1..call + 1 + count.min(params);
-        if vararg {
-            self.discard_native_error_function_slots(fixed);
-        } else {
-            self.relocate_native_error_functions(fixed, base);
-            self.discard_native_error_function_slots(
-                call + 1 + count.min(params)..call + 1 + count,
-            );
+        let vararg_start = fixed.end;
+        if self.native_protected {
+            if vararg {
+                self.discard_native_error_function_slots(fixed);
+            } else {
+                self.relocate_native_error_functions(fixed, base);
+                self.discard_native_error_function_slots(vararg_start..call + 1 + count);
+            }
         }
         if self
             .frames
             .last()
-            .is_some_and(|frame| matches!(frame.function, FrameKind::Native(CONT_HOST_META)))
+            .is_some_and(|frame| matches!(frame.function(), FrameKind::Native(CONT_HOST_META)))
         {
             // Native API operands remain in the visible C window. Their
             // private metamethod argument copies stop owning roots after
             // entering Lua; vararg extras remain in the callee's vararg area.
-            let copied = if vararg { count.min(params) } else { count };
-            self.registers[call + 1..call + 1 + copied].fill(Value::Nil);
+            let end = if vararg {
+                vararg_start
+            } else {
+                call + 1 + count
+            };
+            self.registers[call + 1..end].fill(Value::Nil);
         }
         let vararg_count = count.saturating_sub(params);
-        let vararg_start = call + 1 + count.min(params);
         if compat_arg {
-            let t = self.try_new_table()?;
-            for i in 0..vararg_count {
-                self.raw_set(
-                    t,
-                    Value::Number((i + 1) as f64),
-                    self.registers[vararg_start + i],
-                )?;
-            }
-            let n = self.try_intern(b"n")?;
-            self.raw_set(t, n, Value::Number(vararg_count as f64))?;
+            let t = self.compatibility_arguments(vararg_start, vararg_count)?;
             self.registers[base + params] = Value::Table(t);
         }
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Lua(function),
             pc: 0,
             base,
@@ -1522,36 +2207,32 @@ impl Vm {
         let base = frame.stack_start + extras;
         let end = base + registers;
         let scratch = self.registers.len().max(end);
+        // Keep the same register capacity and collector accounting as frame setup.
         self.reserve_registers(scratch + count)?;
         self.close_upvalues(frame.base);
-        self.resize_registers(scratch + count);
-        self.registers
-            .copy_within(call + 1..call + 1 + count, scratch);
-        self.registers[frame.stack_start..end].fill(Value::Nil);
-        self.registers
-            .copy_within(scratch..scratch + count.min(params), base);
-        self.registers.copy_within(
-            scratch + count.min(params)..scratch + count,
-            frame.stack_start,
-        );
+        let arguments = call + 1..call + 1 + count;
+        if self.hooks.popped.is_empty() {
+            self.registers.resize(scratch, Value::Nil);
+        } else {
+            // A suspended host hook can observe the old scratch slots when popped.
+            self.registers.resize(scratch + count, Value::Nil);
+            self.registers.copy_within(arguments.clone(), scratch);
+        }
+        let argument_end = frame.stack_start + count;
+        self.registers.copy_within(arguments, frame.stack_start);
+        if extras != 0 {
+            self.registers[frame.stack_start..argument_end].rotate_right(extras);
+        }
+        self.registers[argument_end..end].fill(Value::Nil);
         self.truncate_registers(end);
         if compat_arg {
-            let t = self.try_new_table()?;
-            for i in 0..extras {
-                self.raw_set(
-                    t,
-                    Value::Number((i + 1) as f64),
-                    self.registers[frame.stack_start + i],
-                )?;
-            }
-            let n = self.try_intern(b"n")?;
-            self.raw_set(t, n, Value::Number(extras as f64))?;
+            let t = self.compatibility_arguments(frame.stack_start, extras)?;
             self.registers[base + params] = Value::Table(t);
         }
         *self
             .frames
             .last_mut()
-            .expect("tail call has an active frame") = Frame {
+            .expect("tail call has an active frame") = frame! {
             function: FrameKind::Lua(function),
             pc: 0,
             base,
@@ -1582,19 +2263,37 @@ impl Vm {
         }
         self.finish_frame(frame, source, count)
     }
+    #[inline]
     fn finish_frame(
         &mut self,
         frame: Frame,
         source: usize,
         count: usize,
     ) -> Result<Option<usize>, Error> {
+        self.finish_frame_storage(frame, source, count)
+            .map_err(|()| self.memory_failure())
+    }
+    // Frame completion cannot call out and has only the fixed memory error.
+    // Keep other reservation callers unchanged; only this hot return path
+    // carries the compact failure across its function boundary.
+    fn finish_frame_storage(
+        &mut self,
+        frame: Frame,
+        source: usize,
+        count: usize,
+    ) -> Result<Option<usize>, ()> {
         let wanted = if frame.wanted == FRAME_OPEN {
             count
         } else {
             frame.wanted as usize
         };
-        if self.frames.len() > 1 {
-            self.reserve_registers(frame.stack_start.max(frame.result + wanted))?;
+        let top = frame.result + wanted;
+        let end = frame.stack_start.max(top);
+        if self.frames.len() > 1
+            && end > self.registers.capacity()
+            && self.grow_registers(end).is_err()
+        {
+            return Err(());
         }
         if frame.is_call() {
             self.relocate_native_error_functions(
@@ -1620,19 +2319,26 @@ impl Vm {
         // An API call on a suspended state can truncate the spare storage of
         // its pending Lua caller. A resumed native yield must restore that
         // caller's register window, as luaD_poscall restores ci->top.
-        self.resize_registers(
-            self.registers
-                .len()
-                .max(frame.stack_start)
-                .max(frame.result + wanted),
-        );
+        if self.registers.len() < end {
+            self.registers.resize(end, Value::Nil);
+        }
         let copied = count.min(wanted);
-        self.registers
-            .copy_within(source..source + copied, frame.result);
-        self.registers[frame.result + copied..frame.result + wanted].fill(Value::Nil);
-        self.registers
-            .truncate(frame.stack_start.max(frame.result + wanted));
-        self.top = frame.result + wanted;
+        match copied {
+            0 => {}
+            1 => self.registers[frame.result] = self.registers[source],
+            2 => {
+                let values = [self.registers[source], self.registers[source + 1]];
+                self.registers[frame.result..frame.result + 2].copy_from_slice(&values);
+            }
+            _ => self
+                .registers
+                .copy_within(source..source + copied, frame.result),
+        }
+        if copied < wanted {
+            self.registers[frame.result + copied..top].fill(Value::Nil);
+        }
+        self.registers.truncate(end);
+        self.top = top;
         self.frames.pop();
         Ok(None)
     }
@@ -1687,13 +2393,11 @@ impl Vm {
         self.registers.clear();
         self.resize_registers(registers);
         if compat_arg {
-            let arg = self.try_new_table()?;
-            let n = self.try_intern(b"n")?;
-            self.raw_set(arg, n, Value::Number(0.0))?;
+            let arg = self.compatibility_arguments(0, 0)?;
             self.registers[params] = Value::Table(arg);
         }
         self.frames.clear();
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Lua(function),
             pc: 0,
             base: 0,
@@ -1881,532 +2585,110 @@ impl Vm {
         Ok(())
     }
 
-    fn run(&mut self, error_line: &mut u32) -> Result<usize, Error> {
-        // The executing program's code, retained across frame transitions:
-        // calls and returns within one program keep it without touching its
-        // atomic reference count.
-        let mut held: Option<crate::memory::Shared<ProgramData>> = None;
-        'frames: loop {
-            self.maybe_gc()?;
-            let frame_index = self.frames.len() - 1;
-            if self.hooks.enter.is_some() && self.hook_entry(frame_index)? {
-                continue;
-            }
-            if self.hooks.tail.is_some() {
-                self.merge_hook_tail(frame_index)?;
-            }
-            let frame_index = self.frames.len() - 1;
-            let frame = self.frames[frame_index];
-            let function = match frame.function {
-                FrameKind::Native(id) => {
-                    self.charge()?;
-                    let id = self.body_code(self.thread, frame_index).unwrap_or(id);
-                    let previous = self.active_native.replace(frame_index);
-                    let result = self
-                        .step_native(id, frame)
-                        .map_err(|error| self.attach_error_value(error, 1));
-                    self.active_native = previous;
-                    if let Some(line) = self.sort_line.take() {
-                        *error_line = line;
-                    }
-                    if let Some(count) = result? {
-                        return Ok(count);
-                    }
-                    if self.suspend_native_body(frame_index) {
-                        return Ok(0);
-                    }
-                    if let Some(count) = self.apply_transition(error_line)? {
-                        return Ok(count);
-                    }
-                    continue;
-                }
-                FrameKind::Lua(id) => id,
-            };
-            let closure = &self.functions[slot_index(function.0)];
-            let (program_index, proto_index, env) =
-                (closure.program, closure.prototype, closure.env);
-            // Hold immutable code independently of VM-vector growth during native calls.
-            // Shared ownership changes only when a frame runs another program.
-            let current = &self.programs[program_index].data;
-            if !held
-                .as_ref()
-                .is_some_and(|data| crate::memory::Shared::ptr_eq(data, current))
-            {
-                held = Some(current.clone());
-            }
-            let data = held.as_ref().expect("executing program");
-            let prototype = &data.prototypes[proto_index];
-            let mut pc = frame.pc();
-            let base = frame.base;
-            loop {
-                // With no hook or instruction limit counting instructions,
-                // runs of simple ones execute without frame bookkeeping.
-                if self.hooks.mask & (hooks::LINE | hooks::COUNT) == 0 && self.budget.is_none() {
-                    let mut cx = simple::Context {
-                        registers: &mut self.registers,
-                        constants: &self.programs[program_index].constants[proto_index],
-                        tables: &mut self.tables,
-                        strings: &self.strings.bytes,
-                        upvalue_ids: &self.functions[slot_index(function.0)].upvalues,
-                        upvalues: &self.upvalues,
-                        threads: &self.threads,
-                        thread: self.thread,
-                        code: &prototype.code,
-                        env,
-                        base,
-                        gc_pending: self.gc.pending,
-                        closed: self.open_upvalues.is_empty(),
-                        index_name: self.meta_names[Meta::Index as usize],
-                        // A hook would observe the handler call a resolver skips.
-                        resolvers: (self.hooks.mask == 0).then_some(simple::Resolvers {
-                            natives: &self.native_closures,
-                            strings: &self.strings.bytes,
-                        }),
-                    };
-                    while let Some(next) = simple::step(&mut cx, pc) {
-                        pc = next;
-                    }
-                }
-                if self.hooks.mask & (hooks::LINE | hooks::COUNT) != 0
-                    && self.hook_instruction(frame_index, pc, prototype.debug.hook_lines[pc])?
-                {
-                    continue 'frames;
-                }
-                self.charge()?;
-                let i = prototype.code[pc];
-                *error_line = prototype.lines[pc];
-                pc += 1;
-                let a = base + usize::from(i.a);
-                let b = base + usize::from(i.b);
-                let c = i.c as usize;
-                self.frames[frame_index].pc = pc as u32;
-                if matches!(i.op, Op::Call | Op::CallIter | Op::TailCall | Op::Return)
-                    || i.op == Op::Vararg && i.c == OPEN
-                    || i.op == Op::SetList && i.b == OPEN_ARGS
-                {
-                    if self
-                        .hooks
-                        .resumed_top
-                        .is_some_and(|(owner, _)| owner == frame_index)
-                    {
-                        self.hooks.resumed_top = None;
-                    }
-                    if self.hooks.yield_owner == Some(frame_index) {
-                        self.hooks.yield_owner = None;
-                    }
-                }
-                match i.op {
-                    Op::Load => {
-                        // Initial nil slots were cleared on frame entry. A call
-                        // hook can already have replaced them before execution.
-                        if i.b == 0 {
-                            self.registers[a] =
-                                self.programs[program_index].constants[proto_index][c];
-                        }
-                    }
-                    Op::Move if i.c == OPEN => {
-                        let count = self.top.checked_sub(b).ok_or_else(|| {
-                            Error::new(ErrorKind::Runtime, 0, "invalid open result range")
-                        })?;
-                        self.resize_registers(self.registers.len().max(a + count));
-                        self.registers.copy_within(b..b + count, a);
-                        self.top = a + count;
-                    }
-                    Op::Move => self.registers[a] = self.registers[b],
-                    Op::Bool => {
-                        self.registers[a] = if c == 0 {
-                            self.registers[b]
-                        } else {
-                            Value::Boolean(!self.registers[b].is_truthy())
-                        }
-                    }
-                    Op::GetGlobal => self.get_table(
-                        Value::Table(env),
-                        self.programs[program_index].constants[proto_index][c],
-                        a,
-                    )?,
-                    Op::SetGlobal => {
-                        let key = self.programs[program_index].constants[proto_index][c];
-                        let value = self.registers[a];
-                        if !matches!(key, Value::String(name)
-                            if self.tables[slot_index(env.0)].set_existing_string_scalar(name, value))
-                        {
-                            self.set_table(Value::Table(env), key, value)?;
-                        }
-                    }
-                    Op::NewTable => {
-                        let id = if self.lua51_table_order {
-                            let size = |hint: u32| -> Result<usize, Error> {
-                                if hint < 8 {
-                                    return Ok(hint as usize);
-                                }
-                                1usize
-                                    .checked_shl((hint >> 3) - 1)
-                                    .and_then(|scale| scale.checked_mul((hint & 7) as usize + 8))
-                                    .filter(|&size| size <= 1 << 26)
-                                    .ok_or_else(|| Error::runtime_static("table overflow"))
-                            };
-                            self.try_table_with_capacity(size(u32::from(i.b))?, size(i.c)?)?
-                        } else {
-                            self.try_new_table()?
-                        };
-                        self.registers[a] = Value::Table(id);
-                        self.maybe_gc()?;
-                    }
-                    Op::SetList => {
-                        let count = if i.b == OPEN_ARGS {
-                            self.top - a - 1
-                        } else {
-                            usize::from(i.b)
-                        };
-                        let table = self.registers[a];
-                        self.table(table)?;
-                        let Value::Table(id) = table else {
-                            unreachable!("validated table")
-                        };
-                        // Lua 5.1 SETLIST reserves the complete list range
-                        // before storing fields, including holes and trailing nil.
-                        let end = c
-                            .checked_add(count)
-                            .and_then(|end| end.checked_sub(1))
-                            .ok_or_else(|| self.memory_failure())?;
-                        let target = &mut self.tables[slot_index(id.0)];
-                        let before = target.heap_bytes();
-                        let result = target.grow_list_array(end);
-                        let growth = target.heap_bytes().saturating_sub(before);
-                        if growth != 0 {
-                            self.tables.note_alloc(growth);
-                            self.gc.pending = true;
-                        }
-                        result.map_err(|_| self.memory_failure())?;
-                        if end <= u32::MAX as usize {
-                            for offset in 0..count {
-                                let value = self.registers[a + 1 + offset];
-                                let index = c + offset - 1;
-                                if matches!(
-                                    value,
-                                    Value::Nil | Value::Boolean(_) | Value::Number(_)
-                                ) {
-                                    self.tables[slot_index(id.0)].set_grown_list(index, value);
-                                } else {
-                                    let key = Value::Number((index + 1) as f64);
-                                    self.reserve_gc_table_write(id, key, value)?;
-                                    self.tables[slot_index(id.0)].set_grown_list(index, value);
-                                    self.gc_table_write(id, key, value);
-                                }
-                            }
-                        } else {
-                            for offset in 0..count {
-                                let value = self.registers[a + 1 + offset];
-                                self.raw_set(id, Value::Number((c + offset) as f64), value)?;
-                            }
-                        }
-                        if self.gc.pending {
-                            self.maybe_gc()?;
-                        }
-                    }
-                    Op::Closure => {
-                        let target = if i.b == 0 {
-                            c
-                        } else {
-                            self.programs[program_index].data.prototypes[proto_index].bindings[c]
-                                .prototype as usize
-                        };
-                        let len = self.programs[program_index].data.prototypes[target]
-                            .upvalues
-                            .len();
-                        let mut upvalues = Buffer::new_in(self.functions.memory().clone());
-                        upvalues
-                            .try_reserve_exact(len)
-                            .map_err(|_| self.memory_failure())?;
-                        self.functions
-                            .try_reserve(1)
-                            .map_err(|_| self.memory_failure())?;
-                        for index in 0..len {
-                            let capture = if i.b == 0 {
-                                self.programs[program_index].data.prototypes[target].upvalues[index]
-                            } else {
-                                self.programs[program_index].data.prototypes[proto_index].bindings
-                                    [c]
-                                    .upvalues[index]
-                            };
-                            upvalues.push(match capture {
-                                Upvalue::Local(r) => {
-                                    self.capture_register(base + usize::from(r))?
-                                }
-                                Upvalue::Outer(u) => {
-                                    self.functions[slot_index(function.0)].upvalues[usize::from(u)]
-                                }
-                            });
-                        }
-                        self.reserve_gc_new_value()?;
-                        self.functions
-                            .note_alloc(upvalues.capacity() * size_of::<u32>());
-                        let id = FunctionId(self.functions.insert(Closure {
-                            program: program_index,
-                            prototype: target,
-                            upvalues,
-                            env,
-                        }));
-                        self.registers[a] = Value::Function(id);
-                        self.gc_new_value(Value::Function(id));
-                        self.maybe_gc()?;
-                    }
-                    Op::GetUpvalue => {
-                        let id = self.functions[slot_index(function.0)].upvalues[c] as usize;
-                        self.registers[a] = self.cell_value(id);
-                    }
-                    Op::SetUpvalue => {
-                        let id = self.functions[slot_index(function.0)].upvalues[c] as usize;
-                        self.set_cell(id, self.registers[a])?;
-                    }
-                    Op::Close => self.close_upvalues(a),
-                    Op::Vararg => {
-                        let wanted = if i.c == OPEN { frame.argc() } else { c };
-                        let copied = wanted.min(frame.argc());
-                        self.resize_registers(self.registers.len().max(a + wanted));
-                        self.registers
-                            .copy_within(frame.vararg_start..frame.vararg_start + copied, a);
-                        self.registers[a + copied..a + wanted].fill(Value::Nil);
-                        self.top = a + wanted;
-                    }
-                    Op::GetTable => {
-                        let target = self.registers[b];
-                        let key = self.operand_value(base, program_index, proto_index, i.c);
-                        if let Value::Table(id) = target
-                            && self.tables[slot_index(id.0)].metatable().is_none()
-                        {
-                            self.registers[a] = self.tables[slot_index(id.0)].get(key);
-                        } else {
-                            self.get_table(target, key, a)?;
-                        }
-                    }
-                    Op::SetTable => {
-                        let target = self.registers[a];
-                        let key =
-                            self.operand_value(base, program_index, proto_index, u32::from(i.b));
-                        let value = self.operand_value(base, program_index, proto_index, i.c);
-                        if let Value::Table(id) = target
-                            && self.tables[slot_index(id.0)].metatable().is_none()
-                        {
-                            self.raw_set(id, key, value)?;
-                        } else {
-                            self.set_table(target, key, value)?;
-                        }
-                        if self.gc.pending && self.frames.len() == frame_index + 1 {
-                            self.maybe_gc()?;
-                        }
-                    }
-                    Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Pow => {
-                        let left =
-                            self.operand_value(base, program_index, proto_index, u32::from(i.b));
-                        let right = self.operand_value(base, program_index, proto_index, i.c);
-                        if let (Value::Number(x), Value::Number(y)) = (left, right) {
-                            self.registers[a] = Value::Number(Self::number_op(i.op, x, y));
-                        } else {
-                            self.arithmetic(i.op, left, right, a)?;
-                        }
-                    }
-                    Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-                        let left =
-                            self.operand_value(base, program_index, proto_index, u32::from(i.b));
-                        let right = self.operand_value(base, program_index, proto_index, i.c);
-                        if let (Value::Number(x), Value::Number(y)) = (left, right) {
-                            self.registers[a] = Value::Boolean(match i.op {
-                                Op::Eq => x == y,
-                                Op::Ne => x != y,
-                                Op::Lt => x < y,
-                                Op::Le => x <= y,
-                                Op::Gt => x > y,
-                                Op::Ge => x >= y,
-                                _ => unreachable!("numeric comparison opcode"),
-                            });
-                        } else {
-                            self.compare(i.op, left, right, a)?;
-                        }
-                        if self.frames.len() == frame_index + 1
-                            && self.hooks.mask & (hooks::LINE | hooks::COUNT) == 0
-                            && let Some(next) = prototype.code.get(pc)
-                        {
-                            match next.op {
-                                Op::Bool => {
-                                    self.registers[base + usize::from(next.a)] = if next.c == 0 {
-                                        self.registers[a]
-                                    } else {
-                                        Value::Boolean(!self.registers[a].is_truthy())
-                                    };
-                                    pc += 1;
-                                }
-                                Op::JumpFalse | Op::JumpTrue if next.b == COMPARE_BRANCH => {
-                                    if self.registers[a].is_truthy() == (next.op == Op::JumpTrue) {
-                                        pc = next.c as usize;
-                                    } else {
-                                        pc += 1;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Op::Concat => {
-                        self.concatenate(self.registers[b], self.registers[base + c], a)?;
-                        if self.frames.len() == frame_index + 1 {
-                            self.maybe_gc()?;
-                        }
-                    }
-                    Op::ConcatRange => {
-                        self.concat_range(a, b, base + c)?;
-                        if self.frames.len() == frame_index + 1 {
-                            self.maybe_gc()?;
-                        }
-                    }
-                    Op::Neg => {
-                        if let Value::Number(x) = self.registers[b] {
-                            self.registers[a] = Value::Number(-x);
-                        } else {
-                            self.arithmetic(Op::Neg, self.registers[b], self.registers[b], a)?;
-                        }
-                    }
-                    Op::Not => self.registers[a] = Value::Boolean(!self.registers[b].is_truthy()),
-                    Op::Len => self.length(self.registers[b], a)?,
-                    Op::Jump => pc = c,
-                    Op::JumpFalse => {
-                        if !self.registers[a].is_truthy() {
-                            pc = c;
-                        }
-                    }
-                    Op::JumpTrue => {
-                        if self.registers[a].is_truthy() {
-                            pc = c;
-                        }
-                    }
-                    Op::ForPrep => {
-                        let start = self.number(self.registers[a]).ok_or_else(|| {
-                            Error::new(
-                                ErrorKind::Runtime,
-                                0,
-                                "'for' initial value must be a number",
-                            )
-                        })?;
-                        let limit = self.number(self.registers[a + 1]).ok_or_else(|| {
-                            Error::new(ErrorKind::Runtime, 0, "'for' limit must be a number")
-                        })?;
-                        let step = self.number(self.registers[a + 2]).ok_or_else(|| {
-                            Error::new(ErrorKind::Runtime, 0, "'for' step must be a number")
-                        })?;
-                        self.registers[a] = Value::Number(start - step);
-                        self.registers[a + 1] = Value::Number(limit);
-                        self.registers[a + 2] = Value::Number(step);
-                        if self.hooks.mask & (hooks::LINE | hooks::COUNT) == 0
-                            // A skipped Close must not capture an intermediate
-                            // register value in an existing open upvalue.
-                            && !self.open_upvalues.iter().any(|&id| {
-                                matches!(self.upvalues[id as usize], Cell::Open(_, r) if r >= base)
-                            })
-                            && let Some(skipped) = reductions::sum_loop(
-                                &mut self.registers,
-                                base,
-                                usize::from(i.a),
-                                c,
-                                &prototype.code,
-                                self.budget.map(|_| self.remaining),
-                            )
-                            && self.budget.is_some()
-                        {
-                            self.remaining -= skipped;
-                        }
-                        pc = c;
-                    }
-                    Op::ForLoop => {
-                        let (Value::Number(index), Value::Number(limit), Value::Number(step)) = (
-                            self.registers[a],
-                            self.registers[a + 1],
-                            self.registers[a + 2],
-                        ) else {
-                            return Err(Error::new(
-                                ErrorKind::Runtime,
-                                0,
-                                "invalid numeric for state",
-                            ));
-                        };
-                        let next = index + step;
-                        if if step > 0.0 {
-                            next <= limit
-                        } else {
-                            next >= limit
-                        } {
-                            self.registers[a] = Value::Number(next);
-                            self.registers[a + 3] = Value::Number(next);
-                            pc = c;
-                        }
-                    }
-                    Op::Call | Op::TailCall | Op::CallIter => {
-                        let count = if i.b == OPEN_ARGS {
-                            self.top.checked_sub(a + 1).ok_or_else(|| {
-                                Error::new(ErrorKind::Runtime, 0, "invalid open argument range")
-                            })?
-                        } else {
-                            usize::from(i.b)
-                        };
-                        self.frames[frame_index].pc = pc as u32;
-                        if i.op == Op::CallIter
-                            && (usize::from(frame.barriers)
-                                + usize::from(self.threads[slot_index(self.thread.0)].depth)
-                                >= 197
-                                || self.threads[slot_index(self.thread.0)].native_bias != 0
-                                || !self.loads.is_empty())
-                        {
-                            self.check_iterator_call()?;
-                        }
-                        let actual = self.start_lua_call(
-                            a,
-                            count,
-                            if i.op == Op::TailCall { OPEN } else { i.c },
-                            i.op == Op::TailCall,
-                        )?;
-                        let Some(actual) = actual else {
-                            if i.op == Op::CallIter {
-                                self.frames.last_mut().expect("scheduled iterator").barriers += 1;
-                            }
-                            continue 'frames;
-                        };
-                        if i.op == Op::TailCall {
-                            if let Some(count) = self.return_frame(frame, a, actual)? {
-                                return Ok(count);
-                            }
-                            continue 'frames;
-                        }
-                        self.finish_call(a, actual, i.c);
-                        continue 'frames;
-                    }
-                    Op::Return => {
-                        let count = if i.c == OPEN {
-                            self.top.checked_sub(a).ok_or_else(|| {
-                                Error::new(ErrorKind::Runtime, 0, "invalid open return range")
-                            })?
-                        } else {
-                            c
-                        };
-                        if let Some(count) = self.return_frame(frame, a, count)? {
-                            return Ok(count);
-                        }
-                        continue 'frames;
-                    }
-                }
-                self.frames[frame_index].pc = pc as u32;
-                if self.frames.len() != frame_index + 1 {
-                    continue 'frames;
-                }
-            }
+    /// Continue an already restarted fixed self-tail call. Restrict the run
+    /// to simple instructions and leave any host resolver to ordinary dispatch.
+    #[inline(never)]
+    fn run_simple_tail_chain(
+        &mut self,
+        frame: &mut Frame,
+        prototype: &crate::bytecode::Prototype,
+        function: FunctionId,
+        stop_before_for_loop: Option<usize>,
+    ) -> usize {
+        if !self.sort_fast_context() {
+            return 0;
         }
+        let params = usize::from(prototype.params);
+        let max_args = params.min(self.registers.capacity() - self.registers.len());
+        let closure = &self.functions[slot_index(function.0)];
+        let can_change_field_liveness = self.gc_can_change_field_liveness();
+        let mut context = simple::Context {
+            registers: &mut self.registers,
+            constants: &self.programs[closure.program].constants[prototype.bound_constant_range()],
+            field_hints: &mut self.field_hints,
+            tables: &mut self.tables,
+            strings: &self.strings.bytes,
+            upvalue_ids: &closure.upvalues,
+            upvalues: &self.upvalues,
+            threads: &self.threads,
+            thread: self.thread,
+            code: prototype.code(),
+            stop_before_for_loop,
+            ignored_numeric_while: None,
+            env: closure.env,
+            base: frame.base,
+            gc_pending: false,
+            can_change_field_liveness,
+            open_upvalue_limit: 0,
+            index_name: self.meta_names[Meta::Index as usize],
+            resolvers: None,
+            string_metatable: self.type_metatables[meta::STRING_METATABLE_SLOT],
+        };
+        let (next, tail_calls) =
+            simple::run_fixed_self_tails(&mut context, function, params, max_args);
+        frame.tail_calls = frame.tail_calls.saturating_add(tail_calls);
+        self.frames.last_mut().expect("active Lua frame").tail_calls = frame.tail_calls;
+        next
     }
 
     #[inline]
-    fn operand_value(&self, base: usize, program: usize, prototype: usize, operand: u32) -> Value {
+    fn restart_fixed_tail(
+        &mut self,
+        frame_index: usize,
+        frame: &mut Frame,
+        arguments: usize,
+        count: usize,
+        end: usize,
+    ) -> bool {
+        let base = frame.base;
+        let len = self.registers.len();
+        if base != frame.stack_start
+            || len < end
+            || len + count > self.registers.capacity()
+            || self.frames.len() == self.frames.capacity()
+            || self.frames.len() + 1 >= usize::from(self.call_slots)
+            || !self.open_upvalues.is_empty()
+            || self.hooks.mask != 0
+            || !self.hooks.popped.is_empty()
+            || self.hooks.enter.is_some()
+            || self.hooks.tail.is_some()
+            || self.frame_gc_due()
+        {
+            return false;
+        }
+
+        // The fixed self-call can reuse its prototype, environment and register
+        // window. Publish a new logical activation before dispatching its code.
+        simple::reload_fixed_tail_registers(&mut self.registers[..end], base, arguments, count);
+        self.registers.truncate(end);
+        self.top = base;
+        self.gc.pending = false;
+        frame.pc = 0;
+        frame.vararg_start = base;
+        frame.vararg_count = 0;
+        frame.tail_calls = frame.tail_calls.saturating_add(1);
+        // The target, stack base and return destination are unchanged.
+        let active = &mut self.frames[frame_index];
+        active.pc = 0;
+        active.vararg_start = base;
+        active.vararg_count = 0;
+        active.tail_calls = frame.tail_calls;
+        true
+    }
+
+    #[inline]
+    fn operand_value(
+        &self,
+        base: usize,
+        program: usize,
+        constant_range: &std::ops::Range<usize>,
+        operand: u32,
+    ) -> Value {
         if operand < crate::bytecode::RK {
             self.registers[base + operand as usize]
         } else {
-            self.programs[program].constants[prototype][(operand - crate::bytecode::RK) as usize]
+            self.programs[program].constants[constant_range.clone()]
+                [(operand - crate::bytecode::RK) as usize]
         }
     }
 
@@ -2429,4 +2711,70 @@ impl Vm {
             )),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn medium_register_growth_preserves_the_requested_minimum() {
+    let mut vm = Vm::new();
+    vm.reserve_registers(480).unwrap();
+    assert_eq!(vm.registers.capacity(), 480);
+    vm.reserve_registers(481).unwrap();
+    assert_eq!(vm.registers.capacity(), 720);
+    vm.reserve_registers(1100).unwrap();
+    assert!(vm.registers.capacity() >= 1100);
+}
+
+#[cfg(test)]
+#[test]
+fn compatibility_argument_prefix_preserves_nil_tail_and_hashed_holes() {
+    let source = br#"
+        local function collect(...) return arg end
+        local a = collect()
+        assert(a.n == 0 and next(a) == 'n')
+        a = collect(1, 2, 3, nil)
+        assert(a.n == 4 and #a == 3 and a[1] == 1 and a[3] == 3 and a[4] == nil)
+        a = collect(1, nil, 3)
+        assert(a.n == 3 and a[1] == 1 and a[2] == nil and a[3] == 3)
+        a[2] = 2
+        assert(#a == 3)
+        a = collect(nil, nil)
+        assert(a.n == 2 and next(a) == 'n')
+        return true
+    "#;
+    let program = crate::compile(source).unwrap();
+    for create in [Vm::try_new, Vm::try_new_with_lua51_table_order] {
+        let mut vm = create().unwrap();
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Boolean(true)]);
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+#[test]
+fn vararg_admission_retains_forwarding_and_skips_impossible_decoders() {
+    let mut vm = Vm::new();
+    vm.execute(&crate::compile(b"function materialize(...) return {...} end; function dynamic(...) if select('#',...)>0 then return ... end end; function drop1(a,...) return ... end; function add(...) local a,b=...; return a+b end").unwrap()).unwrap();
+    for (name, ordinary) in [
+        (b"materialize".as_slice(), true),
+        (b"dynamic".as_slice(), true),
+        (b"drop1".as_slice(), false),
+        (b"add".as_slice(), false),
+    ] {
+        let Value::Function(f) = vm.get_global(name).unwrap() else {
+            panic!("function");
+        };
+        assert_eq!(
+            vm.functions[slot_index(f.0)].upvalues.ordinary_call,
+            ordinary,
+            "{name:?}"
+        );
+        if ordinary {
+            for count in 0..=8 {
+                assert!(forwarding::Plan::build(&vm, f, count).is_none());
+                assert!(forwarding::numeric::Plan::build(&vm, f, count).is_none());
+            }
+        }
+    }
+    let p=crate::compile(b"local a=materialize(1,nil,3); assert(a[1]==1 and a[2]==nil and a[3]==3); assert(dynamic(4)==4 and drop1(1,2)==2 and add(2,3)==5);return 11").unwrap();
+    assert_eq!(vm.execute(&p).unwrap(), &[Value::Number(11.0)]);
 }

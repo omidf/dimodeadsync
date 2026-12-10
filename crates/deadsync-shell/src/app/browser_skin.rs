@@ -10,12 +10,12 @@
 //! is evicted on the way out: the runtime cache and the textures are the ones
 //! gameplay uses too.
 
-use deadlib_assets::AssetManager;
+use crate::graphics::RenderAssets;
 use deadlib_render::Backend;
 use deadlib_render_core::SamplerDesc;
 use deadsync_assets::noteskin::{self, Noteskin, Style};
 use deadsync_theme_simply_love::screens::content_browser::{self as browser, PreviewSkinModels};
-use image::RgbaImage;
+use deadlib_image::RgbaImage;
 use std::sync::{Arc, mpsc};
 
 /// Decoded textures the worker may hold ready ahead of the uploads. Small, so
@@ -64,7 +64,7 @@ impl Service {
     /// shapes.
     pub(super) fn update(
         &mut self,
-        assets: &mut AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut Backend,
     ) -> Option<Arc<Noteskin>> {
         // Compared in place: the name is only copied when it changes, not on
@@ -119,7 +119,7 @@ impl Service {
                         && let Err(error) = assets
                             .update_texture_for_key_with_sampler(backend, &key, &image, sampler)
                     {
-                        log::warn!("Chart preview: texture '{key}' did not upload: {error}");
+                        deadlib_log::warn!("Chart preview: texture '{key}' did not upload: {error}");
                     }
                     self.keys.push(key);
                 }
@@ -128,7 +128,7 @@ impl Service {
                     self.loading = None;
                 }
                 Ok(Loaded::Failed(error)) => {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "Chart preview: noteskin '{}' did not load: {error}",
                         self.name.as_deref().unwrap_or_default()
                     );
@@ -187,7 +187,7 @@ fn load(name: &str, tx: &mpsc::SyncSender<Loaded>) {
                 }
             }
             Ok(None) => {}
-            Err(error) => log::warn!("Chart preview: texture '{key}' did not decode: {error}"),
+            Err(error) => deadlib_log::warn!("Chart preview: texture '{key}' did not decode: {error}"),
         }
     }
     let _ = tx.send(Loaded::Done);

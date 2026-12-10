@@ -31,10 +31,10 @@ impl Vm {
         if prototype.vararg || prototype.compat_arg {
             return None;
         }
-        let code = if Self::sort_counter_prefix(&prototype.code, prototype.params) {
-            &prototype.code[3..]
+        let code = if Self::sort_counter_prefix(prototype.code(), prototype.params) {
+            &prototype.code()[3..]
         } else {
-            &*prototype.code
+            prototype.code()
         };
         let supported = match code {
             [first, ..] if first.op == Op::Return && first.c <= 1 => true,
@@ -85,10 +85,10 @@ impl Vm {
         if prototype.vararg || prototype.compat_arg {
             return None;
         }
-        let constants = &loaded.constants[closure.prototype];
+        let constants = loaded.bound_constants(closure.prototype);
         let mut changed = None;
-        let mut code = &*prototype.code;
-        let mut lines = &*prototype.lines;
+        let mut code = prototype.code();
+        let mut metadata = prototype.metadata();
         if Self::sort_counter_prefix(code, prototype.params) {
             let get = code[0];
             let arithmetic = code[1];
@@ -123,7 +123,7 @@ impl Vm {
             });
             changed = Some((usize::from(get.a), Value::Number(number)));
             code = &code[3..];
-            lines = &lines[3..];
+            metadata = metadata.skip(3);
         }
         let first = *code.first()?;
         let initial = |index: usize| {
@@ -146,8 +146,12 @@ impl Vm {
         };
         if first.op == Op::Return {
             return match first.c {
-                0 => Some((Value::Nil, 0, lines[0])),
-                1 => Some((initial(usize::from(first.a)), 1, lines[0])),
+                0 => Some((Value::Nil, 0, prototype.adjust_line(metadata.line_at(0)))),
+                1 => Some((
+                    initial(usize::from(first.a)),
+                    1,
+                    prototype.adjust_line(metadata.line_at(0)),
+                )),
                 _ => None,
             };
         }
@@ -165,9 +169,13 @@ impl Vm {
                         initial(usize::from(first.a))
                     },
                     1,
-                    lines[1],
+                    prototype.adjust_line(metadata.line_at(1)),
                 )),
-                Op::Move if first.c != OPEN => Some((initial(usize::from(first.b)), 1, lines[1])),
+                Op::Move if first.c != OPEN => Some((
+                    initial(usize::from(first.b)),
+                    1,
+                    prototype.adjust_line(metadata.line_at(1)),
+                )),
                 _ => None,
             };
         }
@@ -204,11 +212,15 @@ impl Vm {
                 return Some((
                     Value::Boolean(if second.c == 0 { result } else { !result }),
                     1,
-                    lines[2],
+                    prototype.adjust_line(metadata.line_at(2)),
                 ));
             }
             if second.op == Op::Return && second.c == 1 && second.a == first.a {
-                return Some((Value::Boolean(result), 1, lines[1]));
+                return Some((
+                    Value::Boolean(result),
+                    1,
+                    prototype.adjust_line(metadata.line_at(1)),
+                ));
             }
         }
         None
@@ -262,7 +274,7 @@ impl Vm {
         }
         self.check_calls()?;
         let ready = if update.is_some() {
-            self.numeric_sort_gc_ready()
+            self.gc_checkpoint_idle()
         } else {
             self.sort_gc_ready()
         };

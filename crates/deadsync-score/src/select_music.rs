@@ -1,6 +1,6 @@
 use crate::{CachedScore, Grade};
 use deadsync_chart::SongData;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use deadlib_hash::{FxBuildHasher, FxHashMap};
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::vec::Drain;
@@ -455,6 +455,7 @@ mod tests {
 
     fn chart(difficulty: &str, hash: &str) -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".to_string(),
             difficulty: difficulty.to_string(),
             description: String::new(),
@@ -526,6 +527,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts,

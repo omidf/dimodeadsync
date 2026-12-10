@@ -4,7 +4,7 @@
 
 use super::protocol::{Incoming, Outgoing, PROTOCOL, QueueEntry};
 use super::{QueueCell, Status};
-use log::{debug, info, warn};
+use deadlib_log::{debug, info, warn};
 use std::io::ErrorKind;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};

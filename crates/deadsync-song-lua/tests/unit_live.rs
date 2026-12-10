@@ -1,6 +1,13 @@
 //! Existing live microfixtures exercising the public Rust host facade.
 use deadsync_song_lua::{self as song, *};
 use std::{fs, path::Path, sync::Arc};
+#[path = "../../../tests/support/song_lua_broadcast_json.rs"]
+mod broadcast_json;
+use broadcast_json::params as legacy_params;
+
+#[path = "../../../tests/support/native_json_reference.rs"]
+mod native_json_reference;
+
 type Compiled = CompiledSongLua<
     SongLuaOverlayActor<SongLuaOverlayKind<(), (), deadlib_present::actors::TextAttribute>>,
 >;
@@ -731,8 +738,7 @@ fn live_queued_broadcast_origin() {
         ["NestedSource"]
     );
     assert_eq!(
-        output.source_broadcasts[0]
-            .params
+        legacy_params(&output.source_broadcasts[0])
             .as_ref()
             .expect("empty listener table"),
         &Some(serde_json::json!([]))
@@ -792,7 +798,7 @@ return Def.ActorFrame {
     for (event, kind) in output.source_broadcasts.iter().zip(["wide", "tall"]) {
         assert_eq!(event.name, "CropAliasVerified");
         assert_eq!(
-            event.params.as_ref().unwrap(),
+            legacy_params(event).as_ref().unwrap(),
             &Some(serde_json::json!({"kind":kind,"width":100,"height":100}))
         );
     }
@@ -854,13 +860,13 @@ end }
             .collect::<Vec<_>>(),
         ["NoArgument", "ExplicitNil", "TableArgument"]
     );
-    assert_eq!(events[0].params.as_ref().unwrap(), &None);
+    assert_eq!(legacy_params(&events[0]).as_ref().unwrap(), &None);
     assert_eq!(
-        events[1].params.as_ref().unwrap(),
+        legacy_params(&events[1]).as_ref().unwrap(),
         &Some(serde_json::json!({"type":"nil"}))
     );
     assert_eq!(
-        events[2].params.as_ref().unwrap(),
+        legacy_params(&events[2]).as_ref().unwrap(),
         &Some(serde_json::json!({"value":7}))
     );
 }
@@ -1973,8 +1979,7 @@ fn live_end_output() {
     assert_eq!(output.source_broadcasts[1].music_seconds, 2.0);
     assert_eq!(output.source_broadcasts[2].music_seconds, 0.0);
     assert_eq!(
-        output.source_broadcasts[0]
-            .params
+        legacy_params(&output.source_broadcasts[0])
             .as_ref()
             .expect("plain end params"),
         &Some(serde_json::json!({"count":1,"top":false}))
@@ -3066,11 +3071,8 @@ return Def.ActorFrame {
             .expect("listener result"),
         18
     );
-    let params = output.source_broadcasts[0]
-        .params
-        .as_ref()
+    let params = legacy_params(&output.source_broadcasts[0])
         .expect("function metadata must preserve callable broadcast parameters")
-        .as_ref()
         .expect("params");
     let function = &params["1"];
     assert_eq!(function["type"], "function");
@@ -3128,30 +3130,26 @@ fn live_source_params() {
         0
     );
     assert_eq!(
-        output.source_broadcasts[0]
-            .params
+        legacy_params(&output.source_broadcasts[0])
             .as_ref()
             .expect("plain values"),
         &Some(serde_json::json!({"count":2,"nested":[true,"original"],"3":"mixed"}))
     );
     assert!(
-        output.source_broadcasts[1]
-            .params
+        legacy_params(&output.source_broadcasts[1])
             .as_ref()
             .expect_err("cycle stays pending")
             .contains("cycle")
     );
     assert!(scene_global_bool(&scene, "DELIVERED").expect("listener ran"));
     assert_eq!(
-        output.source_broadcasts[2]
-            .params
+        legacy_params(&output.source_broadcasts[2])
             .as_ref()
             .expect("empty table"),
         &Some(serde_json::json!([]))
     );
     assert_eq!(
-        output.source_broadcasts[3]
-            .params
+        legacy_params(&output.source_broadcasts[3])
             .as_ref()
             .expect("no params"),
         &None
@@ -5216,7 +5214,7 @@ return Def.Actor {
     for (index, (event, expected)) in output.source_broadcasts.iter().zip(expected).enumerate() {
         assert_eq!(event.name, "SystemMessage");
         assert_eq!(
-            event.params.as_ref().expect("trace params"),
+            legacy_params(event).as_ref().expect("trace params"),
             &Some(expected.clone())
         );
         assert_eq!(
@@ -9051,6 +9049,7 @@ return Def.ActorFrame {
     scene.bind_targets(bindings).unwrap();
     let mut visuals = deadsync_gameplay::SongLuaRuntimeVisuals {
         overlays: compiled.overlays,
+        foreground_beats: None,
         screen_overlay_index: compiled.screen_overlay_index,
         overlay_eases: Vec::new(),
         overlay_ease_ranges: Vec::new(),
@@ -9662,15 +9661,15 @@ fn scene_query_value(
 ) -> Result<serde_json::Value, Error> {
     let mut runtime = scene.runtime();
     let value = runtime.vm_mut().rooted(root)?;
-    song::test_support::live_query_value(&mut runtime, value, depth)
+    song::test_support::live_query_value(&mut runtime, value, depth).map(native_json_reference::reference_json)
 }
 fn scene_seed_queries(scene: &SongLuaLiveScene, objects: &[(Root, serde_json::Value)]) {
     let mut runtime = scene.runtime();
     let values = objects
         .iter()
-        .map(|(root, label)| (runtime.vm_mut().rooted(*root).unwrap(), label.clone()))
+        .map(|(root, label)| (runtime.vm_mut().rooted(*root).unwrap(), native_json_reference::native_reference_json(label)))
         .collect::<Vec<_>>();
-    song::test_support::seed_live_query_objects(&mut runtime, &values)
+    song::test_support::seed_live_query_objects(&mut runtime, values)
 }
 fn scene_hook_query(
     scene: &SongLuaLiveScene,
@@ -9811,12 +9810,12 @@ fn scene_count_query(
 }
 thread_local! {static FIXTURE_QUERY_LOG_ENABLED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 struct FixtureQueryLogger;
-impl log::Log for FixtureQueryLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target() == "deadsync_song_lua::trace"
+impl deadlib_log::Log for FixtureQueryLogger {
+    fn enabled(&self, _: deadlib_log::Level, target: &str) -> bool {
+        target == "deadsync_song_lua::trace"
             && FIXTURE_QUERY_LOG_ENABLED.with(std::cell::Cell::get)
     }
-    fn log(&self, _: &log::Record<'_>) {}
+    fn log(&self, _: deadlib_log::Record<'_>) {}
     fn flush(&self) {}
 }
 struct FixtureQueryLogging(bool);
@@ -9829,10 +9828,60 @@ fn fixture_query_logging() -> FixtureQueryLogging {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     static LOGGER: FixtureQueryLogger = FixtureQueryLogger;
     INSTALL.call_once(|| {
-        log::set_logger(&LOGGER).expect("query fixture logger");
-        log::set_max_level(log::LevelFilter::Trace);
+        deadlib_log::set_logger(&LOGGER).expect("query fixture logger");
+        deadlib_log::set_max_level(deadlib_log::LevelFilter::Trace);
     });
     FixtureQueryLogging(FIXTURE_QUERY_LOG_ENABLED.with(|flag| flag.replace(true)))
+}
+
+#[test]
+fn live_native_trace_sink_observes_authored_calls_and_results() {
+    use deadlib_serialize::json::{self, OrderedValue};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<OrderedValue<'static>>> = const { RefCell::new(Vec::new()) };
+    }
+    fn sink(event: OrderedValue<'static>) {
+        EVENTS.with_borrow_mut(|events| events.push(event));
+    }
+    struct ResetSink;
+    impl Drop for ResetSink {
+        fn drop(&mut self) {
+            song::trace_capture::set_sink(None);
+        }
+    }
+
+    let _logger = fixture_query_logging();
+    EVENTS.with_borrow_mut(Vec::clear);
+    song::trace_capture::set_sink(Some(sink));
+    let _sink = ResetSink;
+    let mut compiled = compile(
+        "native-trace-json",
+        r#"
+return Def.Actor{
+    OnCommand=function(self)
+        self:x(12)
+        local beat=GAMESTATE:GetSongBeat()
+        assert(type(beat)=='number')
+    end,
+}
+"#,
+    );
+    let output = compiled.live_scene.as_mut().unwrap().take_startup_output();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    let events = EVENTS.with_borrow_mut(std::mem::take);
+    let events: Vec<_> = events.iter().map(|event| {
+        serde_json::from_str::<serde_json::Value>(&json::to_string(event)).unwrap()
+    }).collect();
+    let setter = events.iter().find(|event| event["operation"] == "Actor.x" && event["source"].as_str().is_some_and(|source| source.ends_with("default.lua"))).expect("authored setter");
+    assert_eq!(setter["args"], serde_json::json!([12]));
+    assert!(setter.get("results").is_some());
+    assert!(setter.get("tween_time_left").is_some());
+    let query = events.iter().find(|event| event["operation"] == "GameState.GetSongBeat" && event["source"].as_str().is_some_and(|source| source.ends_with("default.lua"))).expect("authored query");
+    assert_eq!(query["args"], serde_json::json!([]));
+    assert!(query["results"][0].is_number());
+    assert!(events.iter().any(|event| event["operation"] == "command.begin" && event["command"] == "OnCommand"), "{events:?}");
 }
 
 #[test]
@@ -11387,6 +11436,19 @@ return Def.ActorFrame {
             .abs()
             < 1e-6
     );
+
+    scene_exec(
+        &scene,
+        r#"
+local player = SCREENMAN:GetTopScreen():GetChild('PlayerP1')
+local sprite = player:GetChild('Judgment'):GetChild('JudgmentWithOffsets')
+sprite:Load('judgment fixture 2x7.png'):setstate(13)
+assert(sprite:GetNumStates() == 14 and sprite:GetState() == 13)
+sprite:setstate(14)
+assert(sprite:GetState() == 13)
+"#,
+    )
+    .expect("a judgment texture loaded by a chart uses its sprite frames");
 }
 
 #[test]
@@ -11428,6 +11490,7 @@ return Def.ActorFrame {
     input.players[0].hold_judgments[1] = Some(deadsync_gameplay::HoldJudgmentRenderInfo {
         result: deadsync_rules::note::HoldResult::Held,
         started_at_screen_s: 0.125,
+        alternate: false,
     });
     scene
         .advance(input.clone())
@@ -11470,6 +11533,7 @@ return Def.ActorFrame {
     input.players[0].hold_judgments[1] = Some(deadsync_gameplay::HoldJudgmentRenderInfo {
         result: deadsync_rules::note::HoldResult::LetGo,
         started_at_screen_s: 0.25,
+        alternate: false,
     });
     scene
         .advance(input.clone())
@@ -11484,6 +11548,7 @@ return Def.ActorFrame {
     input.players[0].hold_judgments[1] = Some(deadsync_gameplay::HoldJudgmentRenderInfo {
         result: deadsync_rules::note::HoldResult::Missed,
         started_at_screen_s: 0.3125,
+        alternate: false,
     });
     scene
         .advance(input.clone())

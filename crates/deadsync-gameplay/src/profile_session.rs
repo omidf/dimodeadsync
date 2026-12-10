@@ -14,6 +14,20 @@ pub enum GameplayInputPlayStyle {
 }
 
 impl GameplayInputPlayStyle {
+    #[must_use]
+    pub const fn chart_type(self) -> &'static str {
+        match self {
+            Self::Single | Self::Versus => "dance-single",
+            Self::Double => "dance-double",
+            Self::Couple => "dance-couple",
+            Self::Routine => "dance-routine",
+            Self::PumpSingle | Self::PumpVersus => "pump-single",
+            Self::PumpDouble => "pump-double",
+            Self::PumpCouple => "pump-couple",
+            Self::PumpRoutine => "pump-routine",
+        }
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn cols_per_player(self) -> usize {
@@ -198,6 +212,12 @@ pub trait GameplayProfileData: Clone {
     fn scroll_effects(&self) -> ScrollEffects;
     fn mini_indicator_options(&self) -> GameplayMiniIndicatorOptions;
     fn target_score(&self) -> GameplayTargetScoreSetting;
+    fn target_score_kind(&self) -> GameplayTargetScoreKind {
+        GameplayTargetScoreKind::Itg
+    }
+    fn target_score_miss_policy(&self) -> GameplayTargetScoreMissPolicy {
+        GameplayTargetScoreMissPolicy::Nothing
+    }
     fn timing_disabled_windows(&self) -> [bool; 5];
     fn column_flash_options(&self) -> ColumnFlashOptions;
     fn tap_explosion_options(&self) -> TapExplosionOptions;
@@ -205,10 +225,12 @@ pub trait GameplayProfileData: Clone {
     fn fantastic_feedback_options(&self) -> FantasticFeedbackOptions;
     fn error_bar_options(&self) -> GameplayErrorBarOptions;
     fn measure_counter_threshold(&self) -> Option<usize>;
-    fn step_statistics_density_graph(&self) -> bool;
     fn note_field_offset_x(&self) -> f32;
     fn noteskin_name(&self) -> String;
     fn mini_percent(&self) -> f32;
+    fn spacing_percent(&self) -> i32 {
+        0
+    }
     fn global_offset_shift_ms(&self) -> i32;
     fn visual_delay_ms(&self) -> i32;
     fn reverse_scroll(&self) -> bool;
@@ -217,11 +239,13 @@ pub trait GameplayProfileData: Clone {
     fn crossover_cue_duration_ms(&self) -> u16;
     fn crossover_cue_quantization(&self) -> u8;
     fn crossover_cue_brackets(&self) -> bool;
-    fn nps_graph_at_top(&self) -> bool;
     fn carry_combo_between_songs(&self) -> bool;
     fn calculated_weight_pounds(&self) -> i32;
     fn hide_lifebar(&self) -> bool;
     fn hide_danger(&self) -> bool;
+    fn hide_song_background(&self) -> bool {
+        false
+    }
     fn rescore_early_hits(&self) -> bool;
     fn hide_early_dw_judgments(&self) -> bool;
     fn hide_early_dw_flash(&self) -> bool;
@@ -241,6 +265,11 @@ pub trait GameplayProfileData: Clone {
     #[inline(always)]
     fn appearance_effects(&self) -> AppearanceEffects {
         AppearanceEffects::from_mask_bits(self.appearance_mask_bits())
+    }
+
+    #[inline(always)]
+    fn dynamic_sudden(&self) -> bool {
+        self.appearance_mask_bits() & APPEARANCE_MASK_BIT_DYNAMIC_SUDDEN != 0
     }
 
     #[inline(always)]

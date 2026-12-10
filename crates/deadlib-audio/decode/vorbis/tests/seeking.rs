@@ -398,6 +398,219 @@ fn repack(
 }
 
 #[test]
+fn duration_probe_retains_edited_origins_and_terminal_trim() {
+    for origin in [-37, 0, 900] {
+        let bytes = repack(STEREO, 530, origin, 29, 4096, false, false);
+        assert!(bytes.len() > 2 * deadlib_audio_decode_ogg::MAX_PAGE_SIZE);
+        let mut source = Cursor::new(bytes);
+        let options = SeekOptions::default();
+        let index = VorbisIndex::read(&mut source, options).unwrap();
+        let stream = &index.streams()[0];
+        let expected = (stream.end.frames, stream.info.identification.sample_rate);
+        assert_eq!(
+            VorbisIndex::probe_duration(&mut source, options).unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn duration_probe_defers_chains_and_legacy_granules() {
+    let mut bytes = pages(STEREO, 531).concat();
+    bytes.extend(pages(MONO, 532).concat());
+    assert_eq!(
+        VorbisIndex::probe_duration(&mut Cursor::new(bytes), SeekOptions::default()).unwrap(),
+        None
+    );
+    let options = SeekOptions {
+        allow_missing_completed_granules: true,
+        ..SeekOptions::default()
+    };
+    assert_eq!(
+        VorbisIndex::probe_duration(&mut Cursor::new(STEREO), options).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn bounded_probes_defer_nested_eos_bytes_in_an_ignored_chain() {
+    use deadlib_audio_decode_ogg::{BOS, EOS, MAX_PAGE_SIZE};
+
+    let original = repack(STEREO, 533, 0, 29, 4096, false, false);
+    assert!(original.len() > 2 * MAX_PAGE_SIZE);
+    let options = SeekOptions::default();
+    let index = VorbisIndex::read(&mut Cursor::new(&original), options).unwrap();
+    let expected_end = index.streams()[0].end;
+    let expected_rate = index.streams()[0].info.identification.sample_rate;
+    assert_eq!(
+        VorbisIndex::probe_duration(&mut Cursor::new(&original), options).unwrap(),
+        Some((expected_end.frames, expected_rate))
+    );
+    assert!(OggLinearReader::try_open(Cursor::new(&original), options).is_ok());
+
+    let mut pages = PageReader::new(original.as_slice());
+    let mut terminal = None;
+    while let Some(page) = pages.next_page().unwrap() {
+        terminal = Some(page.page.header());
+    }
+    let mut misleading = terminal.unwrap();
+    assert!(misleading.is_eos());
+    misleading.flags = EOS;
+    misleading.sequence += 1;
+    misleading.granule_position += 1_024;
+    let nested = encode_page(misleading, &[1], &[0]).unwrap();
+
+    for single_page in [true, false] {
+        let mut ignored = PacketWriter::new(Vec::new(), 534);
+        if single_page {
+            // The real terminal page has BOS|EOS. Its unknown codec payload
+            // ends in independently CRC-valid bytes with the Vorbis serial.
+            let mut payload = b"future codec".to_vec();
+            payload.extend_from_slice(&nested);
+            ignored.write_packet(&payload, 0, true).unwrap();
+        } else {
+            // PacketWriter isolates the first packet on its BOS page. The real
+            // terminal page now has EOS alone, but belongs to another serial.
+            ignored.write_packet(b"future codec", 0, false).unwrap();
+            ignored.write_packet(&nested, 0, true).unwrap();
+        }
+        let chain = ignored.into_inner();
+        let mut pages = PageReader::new(chain.as_slice());
+        let mut terminal = None;
+        while let Some(page) = pages.next_page().unwrap() {
+            terminal = Some(page.page.header());
+        }
+        assert_eq!(
+            terminal.unwrap().flags,
+            EOS | if single_page { BOS } else { 0 }
+        );
+        let mut bytes = original.clone();
+        bytes.extend_from_slice(&chain);
+        assert!(bytes.ends_with(&nested));
+
+        // Full framing sees one unchanged Vorbis stream and an ignored chain.
+        // A bounded scan must defer instead of treating its payload as a page.
+        let index = VorbisIndex::read(&mut Cursor::new(&bytes), options).unwrap();
+        assert_eq!(index.streams().len(), 1);
+        assert_eq!(index.container().streams().len(), 2);
+        assert_eq!(index.streams()[0].end, expected_end);
+        assert_eq!(
+            VorbisIndex::probe_duration(&mut Cursor::new(&bytes), options).unwrap(),
+            None,
+            "nested EOS in ignored chain, single_page={single_page}"
+        );
+        assert_eq!(
+            VorbisIndex::probe_recoverable_duration(&mut Cursor::new(&bytes), options).unwrap(),
+            None,
+            "recoverable duration accepted nested EOS, single_page={single_page}"
+        );
+        assert!(
+            OggLinearReader::try_open(Cursor::new(&bytes), options).is_err(),
+            "linear opener accepted nested EOS, single_page={single_page}"
+        );
+    }
+}
+
+#[test]
+fn indexed_packet_starts_match_sequential_overlap_boundaries() {
+    for bytes in [
+        STEREO.to_vec(),
+        repack(STEREO, 441, -37, 29, 280, true, true),
+        repack(STEREO, 442, 400, 29, 280, true, true),
+    ] {
+        let mut starts = Vec::new();
+        let options = OggOptions::default();
+        decode_reader(bytes.as_slice(), options, |event| {
+            if let OggEvent::Pcm(pcm) = event {
+                starts.push(pcm.start_frame);
+            }
+        })
+        .unwrap();
+        let reader = OggSeekReader::new(Cursor::new(bytes.as_slice())).unwrap();
+        let stream = reader.selected();
+        for start in starts.iter().copied() {
+            assert_eq!(stream.packet_start_at_or_after(start).unwrap(), Some(start));
+            let target = start + 1;
+            let expected = starts.get(starts.partition_point(|&p| p < target)).copied();
+            assert_eq!(stream.packet_start_at_or_after(target).unwrap(), expected);
+        }
+        assert_eq!(
+            stream.packet_start_at_or_after(stream.end.frames).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
+fn legacy_unknown_audio_granules_keep_sequential_output_and_indexed_seeks() {
+    let source = repack(STEREO, 443, 0, 0, 280, false, false);
+    let expected = full(&source);
+    let audio = expected.values().next().unwrap();
+    let mut converted = Vec::new();
+    let mut pages = PageReader::new(source.as_slice());
+    let mut missing = 0;
+    while let Some(located) = pages.next_page().unwrap() {
+        let page = located.page;
+        let mut header = page.header();
+        if header.sequence == 2 || header.is_eos() {
+            assert!(page.completed_packets() != 0);
+            header.granule_position = deadlib_audio_decode_ogg::UNKNOWN_GRANULE_POSITION;
+            missing += 1;
+        }
+        converted.extend_from_slice(&encode_page(header, page.lacing(), page.body()).unwrap());
+    }
+    assert_eq!(missing, 2);
+    assert!(
+        VorbisIndex::read(
+            &mut Cursor::new(converted.as_slice()),
+            SeekOptions::default()
+        )
+        .is_err()
+    );
+    let mut info = None;
+    let mut planes = vec![Vec::new(); audio.planes.len()];
+    decode_reader(
+        converted.as_slice(),
+        OggOptions {
+            allow_missing_completed_granules: true,
+            ..OggOptions::default()
+        },
+        |event| match event {
+            OggEvent::Pcm(block) => {
+                for (out, plane) in planes.iter_mut().zip(block.pcm.planes()) {
+                    out.extend_from_slice(plane);
+                }
+            }
+            OggEvent::StreamEnd(end) => info = Some(end),
+            _ => {}
+        },
+    )
+    .unwrap();
+    assert_eq!(info, audio.end);
+    assert_eq!(planes, audio.planes);
+    let mut reader = OggSeekReader::with_options(
+        Cursor::new(converted),
+        SeekOptions {
+            allow_missing_completed_granules: true,
+            ..SeekOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        reader
+            .index()
+            .container()
+            .compatibility()
+            .missing_completed_granules,
+        missing
+    );
+    let frames = audio.end.unwrap().frames;
+    for target in [0, 1, 573, frames / 2, frames - 1, frames] {
+        suffix(&mut reader, target, audio);
+    }
+}
+
+#[test]
 fn every_frame_of_short_fixtures_matches_sequential_output() {
     for bytes in [
         STEREO,

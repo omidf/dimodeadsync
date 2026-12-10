@@ -72,6 +72,33 @@ mod tests {
     }
 
     #[test]
+    fn standalone_immediate_continue_life_does_not_recover_after_failure() {
+        for course_event in [false, true] {
+            let mut player = init_player_runtime();
+            player.fail_type = GameplayFailType::ImmediateContinue;
+            player.life = 0.01;
+            if course_event {
+                apply_course_life_event(&mut player, 1.0, -0.05,
+                    CourseLifeEvent::Tap(JudgeGrade::Miss));
+            } else {
+                assert!(apply_player_runtime_life_delta(&mut player, 1.0, -0.05).failed_now);
+            }
+            assert!(player.is_failing);
+            assert_eq!(player.fail_time, Some(1.0));
+            player.combo_after_miss = 1;
+            if course_event {
+                apply_course_life_event(&mut player, 2.0, 0.008,
+                    CourseLifeEvent::Tap(JudgeGrade::Fantastic));
+            } else {
+                assert!(apply_player_runtime_life_delta(&mut player, 2.0, 0.008).was_dead);
+            }
+            assert_eq!(player.life, 0.0);
+            assert!(player.is_failing);
+            assert_eq!(player.fail_time, Some(1.0));
+        }
+    }
+
+    #[test]
     fn joined_fail_modes() {
         let mut players = std::array::from_fn(|_| init_player_runtime());
         players[0].life = 0.0;
@@ -972,6 +999,7 @@ mod tests {
     fn song_lua_runtime_visuals_are_parser_free_containers() {
         let layer = SongLuaVisualLayerRuntime {
             start_second: 2.0,
+            foreground_beats: None,
             screen_width: 640.0,
             screen_height: 480.0,
             overlays: vec![1_u8],
@@ -988,6 +1016,7 @@ mod tests {
         let visuals = SongLuaRuntimeVisuals {
             screen_overlay_index: None,
             overlays: vec![3_u8],
+            foreground_beats: None,
             overlay_eases: layer.overlay_eases.clone(),
             overlay_ease_ranges: vec![0..1],
             overlay_events: layer.overlay_events.clone(),
@@ -1233,96 +1262,6 @@ mod tests {
     }
 
     #[test]
-    fn step_stats_notefield_width_matches_sl_style_widths() {
-        assert_eq!(step_stats_notefield_width(4), Some(256.0));
-        assert_eq!(step_stats_notefield_width(8), Some(512.0));
-        assert_eq!(step_stats_notefield_width(0), None);
-    }
-
-    #[test]
-    fn step_stats_upper_density_width_matches_zmod_policy() {
-        assert_near(
-            step_stats_upper_density_graph_width(StepStatsPlayStyle::Single),
-            226.0,
-        );
-        assert_near(
-            step_stats_upper_density_graph_width(StepStatsPlayStyle::Versus),
-            226.0,
-        );
-        assert_near(
-            step_stats_upper_density_graph_width(StepStatsPlayStyle::Double),
-            226.0,
-        );
-    }
-
-    #[test]
-    fn step_stats_density_graph_width_matches_sl_double() {
-        let width = step_stats_density_graph_width(
-            StepStatsPlayStyle::Double,
-            8,
-            1,
-            854.0,
-            480.0,
-            true,
-            false,
-        );
-        let expected = ((854.0 - 512.0) * 0.5) * 0.95;
-        assert_near(width, expected);
-    }
-
-    #[test]
-    fn step_stats_density_graph_width_handles_centered_and_ultrawide() {
-        assert_near(
-            step_stats_density_graph_width(
-                StepStatsPlayStyle::Single,
-                4,
-                1,
-                640.0,
-                480.0,
-                false,
-                true,
-            ),
-            192.0,
-        );
-        assert_near(
-            step_stats_density_graph_width(
-                StepStatsPlayStyle::Single,
-                4,
-                1,
-                854.0,
-                480.0,
-                true,
-                true,
-            ),
-            299.0,
-        );
-        assert_near(
-            step_stats_density_graph_width(
-                StepStatsPlayStyle::Single,
-                4,
-                1,
-                640.0,
-                640.0,
-                false,
-                true,
-            ),
-            192.0,
-        );
-        assert_near(
-            step_stats_density_graph_width(
-                StepStatsPlayStyle::Versus,
-                4,
-                2,
-                2560.0,
-                1080.0,
-                true,
-                false,
-            ),
-            512.0,
-        );
-    }
-
-    #[test]
     fn density_life_points_skip_duplicate_and_update_same_time() {
         let mut points = vec![[1.0, 0.25]];
 
@@ -1376,6 +1315,7 @@ mod tests {
             graph_h: 40.0,
             scaled_width: 400.0,
             u_window: 0.5,
+            cursor_fraction: 0.25,
         };
 
         assert_near(density_graph_u0_for_time(window, 10.0), 0.0);
@@ -1512,6 +1452,35 @@ mod tests {
     }
 
     #[test]
+    fn gameplay_side_field_centers_match_native_margins_and_translated_origins() {
+        // SafeFArg truncates toward zero, including the negative outer margins
+        // below 640px; it truncates the combined middle before splitting it.
+        for (width, expected) in [
+            (500.0, [90.0, 410.0]),
+            (501.0, [90.75, 410.25]),
+            (640.0, [160.0, 480.0]),
+            (642.0, [160.25, 481.75]),
+            (852.0, [213.0, 639.0]),
+            (854.0, [213.25, 640.75]),
+            (1280.0, [426.25, 853.75]),
+        ] {
+            for origin in [0.0, 23.75, -250.125] {
+                for (player, x) in expected.into_iter().enumerate() {
+                    assert_eq!(
+                        gameplay_side_field_center_x(width, width * 0.5 + origin, player == 1),
+                        x + origin,
+                    );
+                }
+            }
+            let defaults = build_song_lua_player_actor_defaults_like(
+                2, GameplayViewport::new(width, 480.0), SongLuaCompilePlayStyle::Versus,
+                false, [0.0; MAX_PLAYERS], false,
+            );
+            assert_eq!(defaults.map(|player| player.x), expected);
+        }
+    }
+
+    #[test]
     fn song_lua_compile_player_screen_x_places_two_players() {
         let viewport = GameplayViewport::design();
 
@@ -1525,7 +1494,7 @@ mod tests {
                 20.0,
                 false,
             ),
-            193.5,
+            193.25,
         );
         assert_near(
             song_lua_compile_player_screen_x(
@@ -1537,7 +1506,7 @@ mod tests {
                 20.0,
                 false,
             ),
-            660.5,
+            660.75,
         );
     }
 
@@ -1600,7 +1569,7 @@ mod tests {
                 10.0,
                 false,
             ),
-            203.5,
+            203.25,
         );
         assert_near(
             song_lua_compile_player_screen_x(
@@ -1612,7 +1581,7 @@ mod tests {
                 999.0,
                 false,
             ),
-            690.5,
+            690.75,
         );
     }
 
@@ -1663,16 +1632,30 @@ mod tests {
     }
 
     #[test]
-    fn attack_value_approaches_or_snaps_to_target() {
+    fn attack_value_approaches_targets_and_base_but_copies_direct_snapshots() {
         let mut current = Some(10.0);
         approach_attack_value(&mut current, Some(50.0), 0.0, Some(2.0), 0.5, 10.0);
         assert_near(current.unwrap(), 20.0);
 
-        approach_attack_value(&mut current, Some(50.0), 0.0, None, 1.0, 10.0);
+        approach_attack_value(&mut current, Some(50.0), 0.0, None, 0.0, 10.0);
         assert_near(current.unwrap(), 50.0);
 
         approach_attack_value(&mut current, None, 0.0, Some(1.0), 1.0, 10.0);
+        assert_eq!(current, Some(40.0));
+        approach_attack_value(&mut current, None, 0.0, None, 4.0, 10.0);
         assert_eq!(current, None);
+
+        current = Some(-0.5);
+        approach_attack_value(&mut current, None, 0.25, None, 0.25, 1.0);
+        assert_eq!(current, Some(-0.25), "expiry approaches the profile value");
+        approach_attack_value(&mut current, None, 0.25, None, 0.0, 1.0);
+        assert_eq!(current, Some(-0.25), "zero elapsed time preserves Current");
+        approach_attack_value(&mut current, None, 0.25, None, 0.5, 1.0);
+        assert_eq!(current, None);
+
+        current = Some(1.0e-8);
+        approach_attack_value(&mut current, None, 0.0, None, 1.0e-8, 1.0);
+        assert_eq!(current, None, "tiny native approach steps must settle");
     }
 
     #[test]
@@ -2057,7 +2040,7 @@ mod tests {
         approach_visual_overrides_to_target(&mut current, target, speed, base, 0.25);
 
         assert_near(current.drunk.unwrap(), 0.75);
-        assert_eq!(current.flip, None);
+        assert_eq!(current.flip, Some(0.75), "expired scalar approaches base");
         assert_near(current.bumpy_cols[2].unwrap(), -1.0);
     }
 
@@ -2373,7 +2356,7 @@ mod tests {
         let reset = state
             .refresh_player(0, 0.2, 1.0 / 120.0, base_appearance, build_base, first)
             .expect("externally changed state must be canonicalized");
-        assert_eq!(state.visual[0], VisualOverrides::default());
+        assert_near(state.visual[0].drunk.unwrap(), 0.5 - 1.0 / 120.0);
         assert_eq!(reset, default_transform);
         assert_eq!(base_builds.get(), 2);
 
@@ -2384,13 +2367,20 @@ mod tests {
         assert_eq!(
             state.refresh_player(
                 0,
-                0.3,
-                1.0 / 120.0,
+                1.2,
+                1.0,
                 base_appearance,
                 build_base,
                 changed_transform
             ),
             Some(default_transform),
+        );
+        assert_eq!(base_builds.get(), 3);
+        assert_eq!(state.visual[0], VisualOverrides::default());
+        assert_eq!(
+            state.refresh_player(0, 1.3, 0.1, base_appearance, build_base, default_transform),
+            None,
+            "the idle shortcut resumes after the return transition settles"
         );
         assert_eq!(base_builds.get(), 3);
         assert_eq!(
@@ -2517,11 +2507,13 @@ mod tests {
                 base_accel: AccelEffects::default(),
                 base_attack_flags: AttackFlags::default(),
                 now: 1.0,
+                native_attack_second: 1.0,
                 delta_time: 0.5,
                 attacks_cleared_for_outro: false,
                 base_appearance: AppearanceEffects::default(),
                 base_visual: VisualEffects::default(),
                 base_scroll: ScrollEffects::default(),
+                base_perspective: PerspectiveEffects::default(),
                 base_mini_percent: 10.0,
                 attack_windows: &attack_windows,
                 song_lua_ease_windows: &lua_windows,
@@ -2533,6 +2525,7 @@ mod tests {
                 active_attack_visual: VisualOverrides::default(),
                 active_attack_visibility: VisibilityOverrides::default(),
                 active_attack_scroll: ScrollOverrides::default(),
+                active_attack_perspective: PerspectiveOverrides::default(),
                 active_attack_mini_percent: None,
                 outro_attack_visual: VisualOverrides::default(),
             },
@@ -2542,7 +2535,7 @@ mod tests {
         assert_near(output.attack_target_appearance.stealth, 1.0);
         assert_near(output.active_attack_appearance.stealth, 0.5);
         assert_eq!(output.active_attack_visual.drunk, Some(0.5));
-        assert_eq!(output.active_attack_visibility.dark, Some(1.0));
+        assert_eq!(output.active_attack_visibility.dark, Some(0.5));
         assert_eq!(output.active_attack_scroll.reverse, Some(0.3));
         assert_eq!(output.active_attack_mini_percent, Some(25.0));
         assert!(matches!(
@@ -2574,11 +2567,13 @@ mod tests {
                 base_accel: AccelEffects::default(),
                 base_attack_flags: AttackFlags::default(),
                 now: 1.0,
+                native_attack_second: 1.0,
                 delta_time: 1.0,
                 attacks_cleared_for_outro: true,
                 base_appearance: AppearanceEffects::default(),
                 base_visual: VisualEffects::default(),
                 base_scroll: ScrollEffects::default(),
+                base_perspective: PerspectiveEffects::default(),
                 base_mini_percent: 0.0,
                 attack_windows: &[],
                 song_lua_ease_windows: &lua_windows,
@@ -2593,6 +2588,7 @@ mod tests {
                     reverse: Some(1.0),
                     ..ScrollOverrides::default()
                 },
+                active_attack_perspective: PerspectiveOverrides::default(),
                 active_attack_mini_percent: Some(50.0),
                 outro_attack_visual: outro_visual,
             },
@@ -2635,6 +2631,7 @@ mod tests {
                 active_attack_visual: VisualOverrides::default(),
                 active_attack_visibility: VisibilityOverrides::default(),
                 active_attack_scroll: ScrollOverrides::default(),
+                active_attack_perspective: PerspectiveOverrides::default(),
                 active_attack_mini_percent: None,
                 outro_attack_visual: VisualOverrides::default(),
             },
@@ -2660,6 +2657,10 @@ mod tests {
                     split: Some(0.5),
                     ..ScrollOverrides::default()
                 },
+                active_attack_perspective: PerspectiveOverrides {
+                    tilt: Some(-1.0),
+                    skew: Some(0.75),
+                },
                 active_attack_mini_percent: Some(65.0),
                 outro_attack_visual: active_visual,
             },
@@ -2671,6 +2672,7 @@ mod tests {
                     base_accel: AccelEffects::default(),
                     base_attack_flags: AttackFlags::default(),
                     now: 42.0,
+                    native_attack_second: 42.0,
                     delta_time,
                     attacks_cleared_for_outro: false,
                     base_appearance,
@@ -2684,6 +2686,7 @@ mod tests {
                         centered: 0.3,
                         ..ScrollEffects::default()
                     },
+                    base_perspective: PerspectiveEffects { tilt: 0.25, skew: -0.5 },
                     base_mini_percent: 20.0,
                     attack_windows: &[],
                     song_lua_ease_windows: &[],
@@ -3248,7 +3251,7 @@ mod tests {
     }
 
     #[test]
-    fn active_attack_targets_use_half_open_time_windows() {
+    fn native_attack_targets_use_strict_start_and_end_times() {
         let windows = build_attack_mask_windows(&[ChartAttackWindow {
             start_second: 1.0,
             len_seconds: 1.0,
@@ -3256,9 +3259,91 @@ mod tests {
         }]);
 
         assert!(!collect_active_attack_targets(&windows, 0.99).clear_all);
-        assert!(collect_active_attack_targets(&windows, 1.0).clear_all);
+        assert!(!collect_active_attack_targets(&windows, 1.0).clear_all);
+        assert!(collect_active_attack_targets(&windows, 1.0_f32.next_up()).clear_all);
         assert!(collect_active_attack_targets(&windows, 1.99).clear_all);
         assert!(!collect_active_attack_targets(&windows, 2.0).clear_all);
+    }
+
+    #[test]
+    fn native_attack_phase_keeps_lua_windows_on_the_current_visible_clock() {
+        let masks = vec![
+            attack_mask_window(1.0, 2.0, parse_attack_mods("*1000 100 movex1")),
+            build_song_lua_constant_attack_mask_window(1.0, 3.0, "*1000 50 movey1")
+                .unwrap(),
+        ];
+        let ease = song_lua_ease_mask_window(
+            SongLuaEaseMaskTarget::PlayerRotationZ, 1.0, 3.0, 3.0, 0.0, 90.0,
+        );
+        let mut runtime = GameplayAttackRuntimeState::new(
+            [masks, Vec::new()], [vec![ease], Vec::new()],
+        );
+        let mut transform = SongLuaPlayerTransform::default();
+        for (now, native_second, expected_x, expected_rotation) in [
+            (1.0, 1.0, None, 0.0),
+            (1.25, 1.0_f32.next_up(), Some(1.0), 11.25),
+            (1.5, 1.25, Some(1.0), 22.5),
+            (2.0, 1.75, Some(1.0), 45.0),
+            (2.25, 2.0, Some(0.75), 56.25),
+        ] {
+            transform = runtime.refresh_player_at_times(
+                0, now, native_second, 0.25, AppearanceEffects::default(),
+                AttackBaseEffects::default, transform,
+            ).unwrap();
+            assert_eq!(runtime.visual[0].move_x_cols[0], expected_x, "native clock {native_second}");
+            assert_eq!(runtime.visual[0].move_y_cols[0], Some(0.5), "Lua starts inclusively");
+            assert_near(transform.rotation_z, expected_rotation);
+        }
+
+        // A seek evaluates its destination immediately on both clocks and
+        // settles Current; it must not reuse either pre-seek activation cursor.
+        for (now, expected_x) in [(1.5, Some(1.0)), (3.5, None), (1.0, None)] {
+            runtime.reset_window_times();
+            transform = runtime.refresh_player(
+                0, now, f32::MAX, AppearanceEffects::default(),
+                AttackBaseEffects::default, transform,
+            ).unwrap();
+            assert_eq!(runtime.visual[0].move_x_cols[0], expected_x);
+            assert_eq!(runtime.visual[0].move_y_cols[0], Some(0.5));
+        }
+    }
+
+    #[test]
+    fn mixed_attack_clock_indices_keep_source_precedence_and_reuse_the_merge() {
+        let masks = vec![
+            attack_mask_window(1.0, 3.0, parse_attack_mods("*1000 100 movex1")),
+            build_song_lua_constant_attack_mask_window(1.0, 4.0, "*1000 25 movex1")
+                .unwrap(),
+            attack_mask_window(1.0, 3.0, parse_attack_mods("*1000 50 movex1")),
+        ];
+        let mut runtime = GameplayAttackRuntimeState::new(
+            [masks, Vec::new()], [Vec::new(), Vec::new()],
+        );
+        let _ = runtime.refresh_player_at_times(
+            0, 1.5, 1.25, 0.25, AppearanceEffects::default(),
+            AttackBaseEffects::default, SongLuaPlayerTransform::default(),
+        );
+        assert_eq!(runtime.active_window_indices(0).0, &[0, 1, 2]);
+        assert_eq!(runtime.visual[0].move_x_cols[0], Some(0.5));
+        let stats = runtime.window_index_stats(0).unwrap();
+        let merged_ptr = runtime.window_indices[0].merged_masks.as_ptr();
+        let merged_capacity = runtime.window_indices[0].merged_masks.capacity();
+        let _ = runtime.refresh_player_at_times(
+            0, 2.0, 1.75, 0.25, AppearanceEffects::default(),
+            AttackBaseEffects::default, SongLuaPlayerTransform::default(),
+        );
+        assert_eq!(runtime.window_index_stats(0).unwrap(), stats);
+        assert_eq!(runtime.window_indices[0].merged_masks.as_ptr(), merged_ptr);
+        assert_eq!(runtime.window_indices[0].merged_masks.capacity(), merged_capacity);
+        assert_eq!(runtime.visual[0].move_x_cols[0], Some(0.5));
+
+        let _ = runtime.refresh_player_at_times(
+            0, 3.25, 3.0, 0.25, AppearanceEffects::default(),
+            AttackBaseEffects::default, SongLuaPlayerTransform::default(),
+        );
+        assert_eq!(runtime.active_window_indices(0).0, &[1]);
+        assert_eq!(runtime.visual[0].move_x_cols[0], Some(0.25));
+        assert_eq!(runtime.window_indices[0].merged_masks.as_ptr(), merged_ptr);
     }
 
     #[test]
@@ -3453,6 +3538,33 @@ mod tests {
             approach_appearance_effects(&mut current, AppearanceEffects::default(), speed, 0.0);
             assert!(!current.stealth_type, "return to base is immediate");
         }
+    }
+
+    #[test]
+    fn attack_mod_levels_read_bare_numbers_like_from_one_mod_string() {
+        // "Looping the Rooms" stealths a lane at 90% so its fakes glow gray.
+        let mods = parse_attack_mods("*1000 90 Stealth4, 90 *500 stealth1, *1000 No Stealth2");
+        assert_eq!(mods.appearance.stealth_cols[3], Some(0.9));
+        assert_eq!(mods.appearance_speed.stealth_cols[3], Some(1000.0));
+        assert_eq!(mods.appearance.stealth_cols[0], Some(0.9));
+        assert_eq!(mods.appearance_speed.stealth_cols[0], Some(500.0));
+        assert_eq!(mods.appearance.stealth_cols[1], Some(0.0));
+        // Each word may set the level; the last one wins.
+        assert_eq!(parse_attack_mods("no 50% stealth").appearance.stealth, Some(0.5));
+        assert_eq!(parse_attack_mods("50 no stealth").appearance.stealth, Some(0.0));
+        assert_eq!(parse_attack_mods("-25 hidden").appearance.hidden, Some(-0.25));
+        // StringToFloat reads the leading number, and "ms" levels are seconds.
+        assert_eq!(parse_attack_mods("30+0% stealth").appearance.stealth, Some(0.3));
+        assert_eq!(parse_attack_mods("250ms stealth").appearance.stealth, Some(0.25));
+        // "90*" is rejected rather than read as an approach speed.
+        assert!(!parse_attack_mods("90* stealth").appearance.any());
+        // A trailing multibyte character must not split the "ms" check.
+        assert_eq!(parse_attack_mods("9€ stealth").appearance.stealth, Some(0.09));
+        // Only the last word names the mod; the level words stay out of it.
+        assert_eq!(
+            parse_attack_mods("*2 1.5x").scroll_speed,
+            Some(ScrollSpeedSetting::XMod(1.5))
+        );
     }
 
     #[test]
@@ -4362,15 +4474,190 @@ mod tests {
         assert_eq!(mods.visibility.dark_cols[3], Some(1.5));
         assert_eq!(mods.visibility.dark_cols[9], Some(0.0));
         assert_eq!(mods.visibility.dark_cols[1], None);
-        assert_eq!(mods.dark_col_speed[0], Some(2.0));
-        assert_eq!(mods.dark_col_speed[3], Some(1.0));
-        assert_eq!(mods.dark_col_speed[9], Some(3.0));
+        assert_eq!(mods.visibility_speed.dark_cols[0], Some(2.0));
+        assert_eq!(mods.visibility_speed.dark_cols[3], Some(1.0));
+        assert_eq!(mods.visibility_speed.dark_cols[9], Some(3.0));
         assert!(!parse_song_lua_runtime_mods("dark0,dark11").has_runtime_mask_effect());
         let mods = parse_attack_mods("dark1,clearall,*2 75% dark4");
         assert_eq!(mods.visibility.dark_cols[0], None);
         assert_eq!(mods.visibility.dark_cols[3], Some(0.75));
         assert!(mods.has_runtime_mask_effect());
         assert!(build_course_modifier_mask_window("dark4").is_some());
+    }
+
+    #[test]
+    fn perspective_lua_targets_approach_hallway_reset_and_freeze_per_player() {
+        // PlayerOptions.cpp::Approach applies delta * target speed separately
+        // to Tilt and Skew. Hallway writes Tilt=-level, Skew=0. The 20/4 pulse
+        // is the finite approach used at beat 303.9 of Dyscontrolled Galaxy.
+        let windows = std::array::from_fn(|player| {
+            let sign = if player == 0 { 1.0 } else { -1.0 };
+            let mut windows = Vec::new();
+            for (start, end, amount, speed) in [
+                (0.0, 0.3, 200.0 * sign, 20.0),
+                (0.3, 0.6, 0.0, 4.0),
+                (0.6, 1.0, 0.0, 0.0),
+                (1.0, 2.0, 0.0, 10000.0),
+            ] {
+                let first = windows.len();
+                assert!(append_song_lua_ease_targets(
+                    &mut windows, start, end, end, "Hallway", amount, amount, None, None, None,
+                ));
+                for window in &mut windows[first..] {
+                    window.approach_speed = Some(speed);
+                }
+            }
+            windows
+        });
+        let mut runtime = GameplayAttackRuntimeState::new([Vec::new(), Vec::new()], windows);
+        for (now, delta, magnitude) in [
+            (0.0, 0.0, 0.0),
+            (0.1, 0.1, 2.0),
+            (0.3, 0.2, 2.0),
+            (0.4, 0.1, 1.6),
+            (0.6, 0.2, 0.8),
+            (0.8, 0.2, 0.8),
+            (1.0, 0.2, 0.8),
+            (1.1, 0.1, 0.0),
+        ] {
+            for player in 0..2 {
+                let _ = runtime.refresh_player(
+                    player, now, delta, AppearanceEffects::default(),
+                    AttackBaseEffects::default, SongLuaPlayerTransform::default(),
+                );
+                let sign = if player == 0 { -1.0 } else { 1.0 };
+                let perspective = runtime.perspective[player];
+                assert_near(perspective.tilt.unwrap(), sign * magnitude);
+                assert_eq!(perspective.skew, Some(0.0), "player {player} at {now}");
+            }
+        }
+    }
+
+    #[test]
+    fn perspective_attack_aliases_keep_independent_speeds_and_profile_values() {
+        let base = PerspectiveEffects { tilt: 0.4, skew: -0.25 };
+        for (mods, expected) in [
+            ("*0 200 Hallway", [0.4, -0.25]),
+            ("*2 150 Space,*0.5 -50 Tilt", [0.275, 0.25]),
+            ("*2 150 Incoming,*0 no Skew", [-0.1, -0.25]),
+        ] {
+            let parsed = parse_song_lua_runtime_mods(mods);
+            let mut runtime = GameplayAttackRuntimeState::new(
+                [vec![attack_mask_window(0.0, 1.0, parsed)], Vec::new()],
+                [Vec::new(), Vec::new()],
+            );
+            let _ = runtime.refresh_player(
+                0, 0.25, 0.25, AppearanceEffects::default(),
+                || AttackBaseEffects { perspective: base, ..Default::default() },
+                SongLuaPlayerTransform::default(),
+            );
+            assert_near(runtime.perspective[0].tilt.unwrap(), expected[0]);
+            assert_near(runtime.perspective[0].skew.unwrap(), expected[1]);
+            assert!(!runtime.perspective[1].any(), "P1 perspective stays local");
+            let _ = runtime.refresh_player(
+                0, 2.0, 1.0, AppearanceEffects::default(),
+                || AttackBaseEffects { perspective: base, ..Default::default() },
+                SongLuaPlayerTransform::default(),
+            );
+            assert!(!runtime.perspective[0].any(), "expired {mods} returns to the profile");
+        }
+    }
+
+    #[test]
+    fn perspective_lua_direct_samples_do_not_approach_twice() {
+        for target in [SongLuaEaseMaskTarget::PerspectiveTilt, SongLuaEaseMaskTarget::PerspectiveSkew] {
+            for (speed, expected) in [(Some(0.25), 0.05), (None, 0.5)] {
+                let mut window = song_lua_ease_mask_window(target, 0.0, 2.0, 3.0, 0.0, 1.0);
+                window.approach_speed = speed;
+                let mut runtime = GameplayAttackRuntimeState::new(
+                    [Vec::new(), Vec::new()], [vec![window], Vec::new()],
+                );
+                let _ = runtime.refresh_player(
+                    0, 1.0, 0.2, AppearanceEffects::default(),
+                    AttackBaseEffects::default, SongLuaPlayerTransform::default(),
+                );
+                let actual = match target {
+                    SongLuaEaseMaskTarget::PerspectiveTilt => runtime.perspective[0].tilt,
+                    SongLuaEaseMaskTarget::PerspectiveSkew => runtime.perspective[0].skew,
+                    _ => unreachable!(),
+                };
+                assert_near(actual.unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn global_visibility_attacks_approach_signed_levels_and_fade_after_expiry() {
+        let constants = vec![attack_mask_window(
+            0.0,
+            1.0,
+            parse_attack_mods("*2 150 dark,*0.5 -50 blind,*4 200 cover,*3 75 dark2"),
+        )];
+        let mut runtime =
+            GameplayAttackRuntimeState::new([constants, Vec::new()], [Vec::new(), Vec::new()]);
+        for (now, delta, expected) in [
+            (0.25, 0.25, [0.5, -0.125, 1.0, 0.75]),
+            (0.5, 0.25, [1.0, -0.25, 2.0, 0.75]),
+            (1.0, 0.0, [1.0, -0.25, 2.0, 0.75]),
+            (1.25, 0.25, [0.75, 0.0, 1.75, 0.5]),
+            (3.0, 1.75, [0.0; 4]),
+        ] {
+            let _ = runtime.refresh_player(
+                0,
+                now,
+                delta,
+                AppearanceEffects::default(),
+                AttackBaseEffects::default,
+                SongLuaPlayerTransform::default(),
+            );
+            let visibility = effective_attack_visibility_effects(runtime.visibility[0]);
+            for (actual, expected) in [
+                visibility.dark,
+                visibility.blind,
+                visibility.cover,
+                visibility.dark_cols[1],
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                assert_near(actual, expected);
+            }
+            assert!(!runtime.visibility[1].any(), "P1 visibility stays local");
+        }
+        assert!(!runtime.visibility[0].any(), "expired visibility settles");
+    }
+
+    #[test]
+    fn visibility_lua_approach_windows_preserve_evaluated_ease_values() {
+        for target in [
+            SongLuaEaseMaskTarget::VisibilityDark,
+            SongLuaEaseMaskTarget::VisibilityBlind,
+            SongLuaEaseMaskTarget::VisibilityCover,
+        ] {
+            for (speed, expected) in [(Some(0.25), 0.05), (None, 0.5)] {
+                let mut window = song_lua_ease_mask_window(target, 0.0, 2.0, 3.0, 0.0, 1.0);
+                window.approach_speed = speed;
+                let mut runtime = GameplayAttackRuntimeState::new(
+                    [Vec::new(), Vec::new()],
+                    [vec![window], Vec::new()],
+                );
+                let _ = runtime.refresh_player(
+                    0,
+                    1.0,
+                    0.2,
+                    AppearanceEffects::default(),
+                    AttackBaseEffects::default,
+                    SongLuaPlayerTransform::default(),
+                );
+                let actual = match target {
+                    SongLuaEaseMaskTarget::VisibilityDark => runtime.visibility[0].dark,
+                    SongLuaEaseMaskTarget::VisibilityBlind => runtime.visibility[0].blind,
+                    SongLuaEaseMaskTarget::VisibilityCover => runtime.visibility[0].cover,
+                    _ => unreachable!(),
+                };
+                assert_near(actual.unwrap(), expected);
+            }
+        }
     }
 
     #[test]
@@ -4421,7 +4708,19 @@ mod tests {
             AttackBaseEffects::default,
             SongLuaPlayerTransform::default(),
         );
-        assert!(!runtime.visibility[0].any(), "expired columns must reset");
+        assert_eq!(runtime.visibility[0].dark_cols[0], Some(0.5));
+        assert_eq!(runtime.visibility[0].dark_cols[1], None);
+        assert_eq!(runtime.visibility[0].dark_cols[3], Some(0.75));
+        assert_eq!(runtime.visibility[0].dark_cols[9], Some(1.0));
+        let _ = runtime.refresh_player(
+            0,
+            3.5,
+            1.0,
+            AppearanceEffects::default(),
+            AttackBaseEffects::default,
+            SongLuaPlayerTransform::default(),
+        );
+        assert!(!runtime.visibility[0].any(), "expired columns settle at base");
     }
 
     #[test]
@@ -4443,6 +4742,65 @@ mod tests {
         assert_eq!(merge_attack_visual_effects(base, current).move_z_cols[3], -0.5);
         approach_visual_overrides_to_base(&mut current, base, 10.0);
         assert!(current.move_z_cols.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn column_confusion_xy_attacks_approach_and_merge_independently() {
+        // The ending of Looping the Rooms uses a one-radian X tilt per lane.
+        // PlayerOptions stores these separately from each global Confusion axis.
+        let mods = parse_attack_mods(
+            "*10 200 Movex2, *20 1000 Movey2, *10 100 Confusionxoffset2, \
+             *2 -50 Confusionyoffset4, *4 25 Confusionxoffset10",
+        );
+        assert_eq!(mods.visual.confusion_x_offset_cols[1], Some(1.0));
+        assert_eq!(mods.visual_speed.confusion_x_offset_cols[1], Some(10.0));
+        assert_eq!(mods.visual.confusion_y_offset_cols[3], Some(-0.5));
+        assert_eq!(mods.visual_speed.confusion_y_offset_cols[3], Some(2.0));
+        assert_eq!(mods.visual.confusion_x_offset_cols[9], Some(0.25));
+        assert!(mods.has_runtime_mask_effect());
+        assert!(!parse_attack_mods("confusionxoffset0,confusionyoffset11").has_runtime_mask_effect());
+
+        let mut runtime = GameplayAttackRuntimeState::new(
+            [vec![attack_mask_window(0.0, 1.0, mods)], Vec::new()],
+            [Vec::new(), Vec::new()],
+        );
+        for (now, delta, expected_x, expected_y, expected_last) in [
+            (0.025, 0.025, 0.25, -0.05, 0.1),
+            (0.05, 0.025, 0.5, -0.1, 0.2),
+            (0.1, 0.05, 1.0, -0.2, 0.25),
+        ] {
+            let _ = runtime.refresh_player(
+                0,
+                now,
+                delta,
+                AppearanceEffects::default(),
+                AttackBaseEffects::default,
+                SongLuaPlayerTransform::default(),
+            );
+            assert_near(runtime.visual[0].confusion_x_offset_cols[1].unwrap(), expected_x);
+            assert_near(runtime.visual[0].confusion_y_offset_cols[3].unwrap(), expected_y);
+            assert_near(runtime.visual[0].confusion_x_offset_cols[9].unwrap(), expected_last);
+            assert_eq!(runtime.visual[0].confusion_x_offset_cols[0], None);
+            assert_eq!(runtime.visual[0].confusion_y_offset_cols[1], None);
+            assert_eq!(runtime.visual[0].confusion_x_offset, None);
+            assert_eq!(runtime.visual[0].confusion_y_offset, None);
+            assert!(!runtime.visual[1].any(), "lane attacks belong to their player");
+        }
+
+        let mut base = VisualEffects {
+            confusion_x_offset: 0.125,
+            confusion_y_offset: -0.25,
+            ..VisualEffects::default()
+        };
+        base.confusion_x_offset_cols[0] = 0.75;
+        let merged = merge_attack_visual_effects(base, runtime.visual[0]);
+        assert_eq!(merged.confusion_x_offset, 0.125);
+        assert_eq!(merged.confusion_y_offset, -0.25);
+        assert_eq!(merged.confusion_x_offset_cols[0], 0.75);
+        assert_eq!(merged.confusion_x_offset_cols[1], 1.0);
+        assert_near(merged.confusion_y_offset_cols[3], -0.2);
+        approach_visual_overrides_to_base(&mut runtime.visual[0], base, 10.0);
+        assert!(!runtime.visual[0].any());
     }
 
     #[test]
@@ -5225,6 +5583,7 @@ mod tests {
         let hold = HoldJudgmentRenderInfo {
             result: HoldResult::Held,
             started_at_screen_s: 3.0,
+            alternate: false,
         };
         assert!(!hold_judgment_expired_at(
             hold,
@@ -5923,6 +6282,7 @@ mod tests {
                     held_miss_column: Some(2),
                 },
                 marked_row_entry: true,
+                ready_row_entry: Some(0),
             }
         );
         assert_eq!(
@@ -7190,6 +7550,10 @@ mod tests {
         );
         assert_eq!(
             next_timing_tick_mode(GameplayTimingTickMode::Hit),
+            GameplayTimingTickMode::Beat
+        );
+        assert_eq!(
+            next_timing_tick_mode(GameplayTimingTickMode::Beat),
             GameplayTimingTickMode::Off
         );
 
@@ -7206,6 +7570,10 @@ mod tests {
             Some("Hit Tick")
         );
         assert_eq!(
+            timing_tick_mode_status_line(GameplayTimingTickMode::Beat),
+            Some("Beat Tick")
+        );
+        assert_eq!(
             timing_tick_mode_debug_label(GameplayTimingTickMode::Off),
             "off"
         );
@@ -7216,6 +7584,10 @@ mod tests {
         assert_eq!(
             timing_tick_mode_debug_label(GameplayTimingTickMode::Hit),
             "hit tick"
+        );
+        assert_eq!(
+            timing_tick_mode_debug_label(GameplayTimingTickMode::Beat),
+            "beat tick"
         );
     }
 
@@ -8010,7 +8382,7 @@ mod tests {
         approach_scroll_overrides_to_target(&mut current, target, speed, base, 0.25);
 
         assert_near(current.reverse.unwrap(), 0.5);
-        assert_eq!(current.split, None);
+        assert_eq!(current.split, Some(0.75), "expired scroll approaches base");
         assert_near(current.alternate.unwrap(), 0.5);
         assert_near(current.cross.unwrap(), 0.25);
     }
@@ -8240,6 +8612,19 @@ mod tests {
         );
         assert_near(windows[0].from, std::f32::consts::FRAC_PI_2);
         assert_near(windows[0].to, std::f32::consts::PI);
+
+        for (name, target) in [
+            ("confusionxoffset2", SongLuaEaseMaskTarget::VisualConfusionXOffsetColumn(1)),
+            ("confusionyoffset4", SongLuaEaseMaskTarget::VisualConfusionYOffsetColumn(3)),
+        ] {
+            windows.clear();
+            assert!(append_song_lua_ease_targets(
+                &mut windows, 0.0, 1.0, 1.0, name, -50.0, 100.0, None, None, None,
+            ));
+            assert_eq!(windows[0].target, target);
+            assert_near(windows[0].from, -0.5);
+            assert_near(windows[0].to, 1.0);
+        }
     }
 
     #[test]
@@ -10421,45 +10806,6 @@ mod tests {
     }
 
     #[test]
-    fn autoplay_due_active_hold_waits_until_cutoff() {
-        let active = active_hold_for_autoplay(2_000);
-
-        assert_eq!(autoplay_due_active_hold_resolution(&active, 1_999), None);
-    }
-
-    #[test]
-    fn autoplay_due_active_hold_succeeds_when_engaged() {
-        let active = active_hold_for_autoplay(2_000);
-
-        assert_eq!(
-            autoplay_due_active_hold_resolution(&active, 2_000),
-            Some(ActiveHoldResolution::Success { note_index: 7 })
-        );
-    }
-
-    #[test]
-    fn autoplay_due_active_hold_lets_go_when_marked_or_depleted() {
-        let mut let_go = active_hold_for_autoplay(2_000);
-        let_go.let_go = true;
-        let mut depleted = active_hold_for_autoplay(3_000);
-        depleted.life = 0.0;
-
-        assert_eq!(
-            autoplay_due_active_hold_resolution(&let_go, 2_500),
-            Some(ActiveHoldResolution::LetGo {
-                note_index: 7,
-                time_ns: 2_000,
-            })
-        );
-        assert_eq!(
-            autoplay_due_active_hold_resolution(&depleted, 3_500),
-            Some(ActiveHoldResolution::LetGo {
-                note_index: 7,
-                time_ns: 3_000,
-            })
-        );
-    }
-    #[test]
     fn lane_edges_classify_press_and_release() {
         assert!(lane_press_started(true, false, true));
         assert!(!lane_press_started(true, true, true));
@@ -10539,6 +10885,7 @@ mod tests {
 
     fn test_chart(stats: ArrowStats, mines_nonfake: u32, has_chart_attacks: bool) -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: String::new(),
             difficulty: String::new(),
             description: String::new(),
@@ -14017,23 +14364,39 @@ mod tests {
     }
 
     #[test]
-    fn masked_autoplay_hold_update_retains_not_yet_due_lane() {
+    fn masked_active_hold_update_retains_future_tail() {
+        let timing = test_timing(192);
+        let timing_players = [&timing; MAX_PLAYERS];
         let mut due = test_active_hold(NoteType::Hold, true, false, MAX_HOLD_LIFE);
-        due.note_index = 3;
-        due.end_time_ns = 100;
+        due.note_index = 0;
+        due.end_time_ns = timing.get_time_for_beat_ns(1.0);
         let mut future = test_active_hold(NoteType::Hold, true, false, MAX_HOLD_LIFE);
-        future.note_index = 7;
-        future.end_time_ns = 200;
+        future.note_index = 1;
+        future.end_time_ns = timing.get_time_for_beat_ns(2.0);
         let mut active_holds: [Option<ActiveHold>; MAX_COLS] = std::array::from_fn(|_| None);
         active_holds[2] = Some(due);
         active_holds[5] = Some(future);
+        let mut future_hold = test_hold();
+        future_hold.end_row_index = 96;
+        future_hold.end_beat = 2.0;
+        let mut notes = [
+            test_note_at(NoteType::Hold, Some(test_hold()), false, 0, 0.0),
+            test_note_at(NoteType::Hold, Some(future_hold), false, 0, 0.0),
+        ];
         let mut events = [None; MAX_COLS];
 
-        let update = collect_due_autoplay_active_hold_resolutions_masked(
+        let update = update_active_hold_columns_masked(
             &mut active_holds,
             (1 << 2) | (1 << 5),
+            &mut notes,
+            &[false; MAX_COLS],
             MAX_COLS,
-            100,
+            4,
+            2,
+            &timing_players,
+            timing.get_time_for_beat_ns(1.0),
+            1.0,
+            true,
             &mut events,
         );
 
@@ -14171,9 +14534,164 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: chart_end,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: Some(chart_end),
             last_second_hint: 0.0,
             charts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn random_song_prefers_joined_difficulties_then_open_section() {
+        use crate::music_wheel::{MusicWheelEntry, RandomSongPool};
+
+        let group = |name: &'static str| MusicWheelEntry::PackHeader {
+            name: Arc::from(name),
+            original_index: 0,
+            banner_path: None,
+            song_count: 1,
+            pack_key: None,
+            parent_series: None,
+        };
+        let song = |title: &str, style: &str, difficulties: &[&str]| {
+            let mut song = test_song(2.0, 2.0);
+            song.title = title.into();
+            song.charts = difficulties
+                .iter()
+                .map(|difficulty| {
+                    let mut chart = test_chart(ArrowStats::default(), 0, false);
+                    chart.chart_type = style.into();
+                    chart.difficulty = (*difficulty).into();
+                    chart
+                })
+                .collect();
+            MusicWheelEntry::Song(Arc::new(song))
+        };
+        let entries = Arc::from([
+            group("Local"),
+            song("Local hard", "dance-single", &["Hard"]),
+            song("Wrong style", "dance-double", &["Hard", "Challenge"]),
+            group("Remote"),
+            song("Both difficulties", "dance-single", &["Hard", "Challenge"]),
+        ]);
+        let mut pool = RandomSongPool::default();
+        pool.sync(&entries, "dance-single");
+        for seed in 0..64 {
+            let pick = |preferred| {
+                pool.pick(preferred, Some("Local"), seed)
+                    .unwrap()
+                    .title
+                    .as_str()
+            };
+            assert_eq!(pick([Some(3), Some(4)]), "Both difficulties");
+            assert_eq!(pick([Some(3), None]), "Local hard");
+            assert_eq!(pick([Some(3), Some(5)]), "Local hard");
+        }
+        pool.sync(&entries, "pump-single");
+        assert!(pool.is_empty());
+        let fallback = Arc::from([
+            song("Tutorial", "dance-single", &["Beginner"]),
+            song("Edit only", "dance-single", &["Edit"]),
+        ]);
+        pool.sync(&fallback, "dance-single");
+        assert_eq!(
+            pool.pick([Some(0), None], None, 0)
+                .unwrap()
+                .title,
+            "Edit only",
+        );
+        pool.sync(&Arc::from(&fallback[..1]), "dance-single");
+        assert_eq!(pool.pick([None, None], None, 0).unwrap().title, "Tutorial");
+    }
+
+    #[test]
+    fn versus_song_charts_share_music_with_both_players() {
+        use crate::song_launch::{
+            SongSelection, change_song_chart, resolve_song_chart_slots, synchronize_song_charts,
+        };
+        use GameplayInputPlayerSide as Side;
+
+        for style in [
+            GameplayInputPlayStyle::Versus,
+            GameplayInputPlayStyle::PumpVersus,
+        ] {
+            let mut song = test_song(2.0, 2.0);
+            song.charts = ["Hard", "Challenge", "Edit"]
+                .into_iter()
+                .map(|difficulty| {
+                    let mut chart = test_chart(ArrowStats::default(), 0, false);
+                    chart.difficulty = difficulty.into();
+                    chart.chart_type = style.chart_type().into();
+                    chart.music_path = Some(PathBuf::from("shared.ogg"));
+                    chart
+                })
+                .collect();
+            let steps = [3, 4];
+            let preferred = [3, 4];
+            assert_eq!(
+                synchronize_song_charts(&song, style, None, steps, preferred),
+                (steps, preferred),
+            );
+
+            song.charts[1].music_path = Some(PathBuf::from("challenge.ogg"));
+            song.charts[2].music_path = Some(PathBuf::from("edit.ogg"));
+            assert_eq!(
+                synchronize_song_charts(&song, style, Some(steps), steps, preferred),
+                (steps, preferred),
+            );
+            assert_eq!(
+                synchronize_song_charts(&song, style, Some([4, 4]), steps, preferred),
+                ([3, 3], [3, 3]),
+            );
+            assert_eq!(
+                synchronize_song_charts(&song, style, Some([3, 3]), steps, preferred),
+                ([4, 4], [4, 4]),
+            );
+            assert_eq!(
+                synchronize_song_charts(&song, style, Some([3, 4]), [3, 5], preferred),
+                ([5, 5], preferred),
+            );
+            assert_eq!(
+                change_song_chart(&song, style, Side::P1, 3, [4, 4], [4, 4]),
+                ([3, 3], [3, 3]),
+            );
+            assert_eq!(
+                change_song_chart(&song, style, Side::P2, 5, [3, 4], preferred),
+                ([5, 5], preferred),
+            );
+            assert_eq!(
+                resolve_song_chart_slots(&song, style, [usize::MAX; MAX_PLAYERS], preferred),
+                ([4, 4], [4, 4]),
+            );
+            let selection = SongSelection {
+                song: Arc::new(song),
+                steps,
+                preferred,
+            };
+            assert_eq!(selection.resolved_chart_slots(style), ([4, 4], [4, 4]));
+            assert_eq!(selection.chart_slots(style), (steps, preferred));
+        }
+    }
+
+    #[test]
+    fn partner_song_charts_follow_the_changed_side_even_with_shared_music() {
+        use crate::song_launch::synchronize_song_charts;
+
+        let song = test_song(2.0, 2.0);
+        for style in [
+            GameplayInputPlayStyle::Couple,
+            GameplayInputPlayStyle::PumpCouple,
+            GameplayInputPlayStyle::Routine,
+            GameplayInputPlayStyle::PumpRoutine,
+        ] {
+            assert_eq!(
+                synchronize_song_charts(&song, style, Some([1, 2]), [3, 2], [3, 2]),
+                ([3, 3], [3, 3]),
+            );
+            assert_eq!(
+                synchronize_song_charts(&song, style, Some([1, 1]), [2, 3], [2, 3]),
+                ([3, 3], [3, 3]),
+            );
         }
     }
 
@@ -14884,7 +15402,6 @@ mod tests {
 
     #[test]
     fn current_song_clock_snapshot_prefers_mapped_audio_time() {
-        let now = Instant::now();
         let snapshot = current_song_clock_snapshot(
             GameplayAudioSnapshot {
                 stream_clock: GameplayStreamClockSnapshot {
@@ -14892,7 +15409,6 @@ mod tests {
                     music_nanos: song_time_ns_from_seconds(4.25),
                     music_seconds_per_second: 1.5,
                     has_music_mapping: true,
-                    valid_at: now,
                     valid_at_host_nanos: 99,
                 },
                 timing_diag_enabled: true,
@@ -15122,63 +15638,93 @@ mod tests {
 
     #[test]
     fn song_clock_music_time_reconstructs_past_edge_time() {
-        let base = Instant::now();
         let snapshot = SongClockSnapshot {
-            song_time_ns: song_time_ns_from_seconds(120.0),
+            song_time_ns: 120_000_000_000,
             seconds_per_second: 1.5,
             mapped_audio: true,
-            valid_at: base + Duration::from_millis(24),
-            valid_at_host_nanos: 0,
+            valid_at_host_nanos: 5_024_000_000,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
         };
 
-        let edge_time = song_time_ns_to_seconds(song_clock_music_time_ns(snapshot, base, 0));
-
-        assert!((edge_time - 119.964).abs() < 0.000_5);
+        // 24 ms of host time before the snapshot is 36 ms of song time.
+        assert_eq!(
+            song_clock_music_time_ns(snapshot, 5_000_000_000),
+            119_964_000_000
+        );
     }
 
     #[test]
     fn song_clock_music_time_handles_future_edge_time() {
-        let base = Instant::now();
         let snapshot = SongClockSnapshot {
-            song_time_ns: song_time_ns_from_seconds(64.0),
+            song_time_ns: 64_000_000_000,
             seconds_per_second: 2.0,
             mapped_audio: true,
-            valid_at: base,
-            valid_at_host_nanos: 0,
+            valid_at_host_nanos: 5_000_000_000,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
         };
 
-        let edge_time = song_time_ns_to_seconds(song_clock_music_time_ns(
-            snapshot,
-            base + Duration::from_millis(5),
-            0,
-        ));
-
-        assert!((edge_time - 64.01).abs() < 0.000_5);
+        assert_eq!(
+            song_clock_music_time_ns(snapshot, 5_005_000_000),
+            64_010_000_000
+        );
     }
 
     #[test]
-    fn song_clock_music_time_prefers_host_clock_when_available() {
+    fn song_clock_music_time_is_exact_in_host_nanoseconds() {
         let snapshot = SongClockSnapshot {
-            song_time_ns: song_time_ns_from_seconds(32.0),
+            song_time_ns: 32_000_000_000,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: Instant::now(),
             valid_at_host_nanos: 2_000_000_000,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
         };
 
-        let edge_time = song_time_ns_to_seconds(song_clock_music_time_ns(
-            snapshot,
-            Instant::now(),
-            1_997_000_000,
-        ));
+        assert_eq!(
+            song_clock_music_time_ns(snapshot, 1_997_000_001),
+            31_997_000_001
+        );
+        assert_eq!(song_clock_music_time_ns(snapshot, 2_000_000_000), 32_000_000_000);
+    }
 
-        assert!((edge_time - 31.997).abs() < 0.000_5);
+    #[test]
+    fn song_clock_mapping_rejects_missing_host_timestamps() {
+        let snapshot = SongClockSnapshot {
+            song_time_ns: 64_000_000_000,
+            seconds_per_second: 1.0,
+            mapped_audio: true,
+            valid_at_host_nanos: 7_000_000_000,
+            timing_diag_enabled: false,
+            timing_diag_callback_gap_ns: 0,
+        };
+        assert_eq!(song_clock_music_time_ns(snapshot, 0), INVALID_SONG_TIME_NS);
+        let missing = SongClockSnapshot { valid_at_host_nanos: 0, ..snapshot };
+        assert_eq!(song_clock_music_time_ns(missing, 7_000_000_000), INVALID_SONG_TIME_NS);
+        assert_eq!(song_clock_music_time_ns(missing, 0), INVALID_SONG_TIME_NS);
+    }
+
+    #[test]
+    fn song_clock_mapping_preserves_small_deltas_at_large_host_epochs() {
+        for host_epoch in [7_000_000_000, 31_536_000_000_000_000, u64::MAX - 1_000_000_000] {
+            let snapshot = SongClockSnapshot {
+                song_time_ns: 64_000_000_000,
+                seconds_per_second: 1.5,
+                mapped_audio: true,
+                valid_at_host_nanos: host_epoch,
+                timing_diag_enabled: false,
+                timing_diag_callback_gap_ns: 0,
+            };
+            assert_eq!(
+                song_clock_music_time_ns(snapshot, host_epoch - 24_000_002),
+                63_963_999_997,
+            );
+            assert_eq!(
+                song_clock_music_time_ns(snapshot, host_epoch + 5_000_002),
+                64_007_500_003,
+            );
+        }
     }
 
     #[test]
@@ -15785,11 +16331,218 @@ mod tests {
         )
     }
 
+    #[test]
+    fn note_aging_deadlines_match_native_cutoffs_for_split_timing() {
+        let profile = TimingProfile::default_itg_with_fa_plus();
+        let mut timing = eventful_cache_timing(0.013, 1.0);
+        let mut other = eventful_cache_timing(-0.027, 1.1);
+        let first_rows = [Some(6), Some(9)];
+        let row_count = 24 * ROWS_PER_BEAT as usize + 1;
+        let mut scheduled = GameplayTimeToBeatCaches::new(&timing, &[&timing, &other]);
+        let mut reference = scheduled.clone();
+
+        for rate in [1.0, 1.35] {
+            timing.set_global_offset_seconds_with_rate(0.013, rate);
+            other.set_global_offset_seconds_with_rate(-0.027, rate);
+            let players = [&timing, &other];
+            scheduled.reset(&timing, &players);
+            reference.reset(&timing, &players);
+            let distance = max_step_distance_ns(&profile, rate);
+            let mut next = first_rows;
+            let mut previous = i64::MIN;
+            let mut skipped = 0;
+            for frame in (-100_i64..2_600).chain(1_500..2_600) {
+                let now = frame * 4_166_667;
+                if now < previous {
+                    next = first_rows;
+                }
+                previous = now;
+
+                let cutoff = reference.missed_note_cutoff_rows_with_distance(
+                    &players, distance, now, 2,
+                );
+                let due = next.into_iter().zip(cutoff).any(|(next, cutoff)| {
+                    next.is_some_and(|row| row < cutoff)
+                });
+                let previous_query = scheduled.cutoff_memo.map(|memo| memo.cutoff_time_bits);
+                let rows = scheduled.note_aging_cutoff_rows_when_due(
+                    &players, distance, now, 2, next,
+                );
+                assert_eq!(rows, due.then_some(cutoff), "rate={rate}, time={now}, next={next:?}");
+                if next.iter().any(Option::is_some)
+                    && previous_query == scheduled.cutoff_memo.map(|memo| memo.cutoff_time_bits)
+                {
+                    skipped += 1;
+                }
+                if let Some(rows) = rows {
+                    for (player, next) in next.iter_mut().enumerate() {
+                        while let Some(row) = *next {
+                            if row >= rows[player] {
+                                break;
+                            }
+                            let row = row + [23, 31][player];
+                            *next = (row < row_count).then_some(row);
+                        }
+                    }
+                    scheduled.schedule_note_aging_deadline(
+                        &players,
+                        missed_note_cutoff_seconds(now, distance),
+                        next,
+                    );
+                }
+            }
+            assert!(skipped > 1_000, "rate={rate}, skipped={skipped}");
+        }
+    }
+
     fn assert_beat_info_same(actual: BeatInfo, expected: BeatInfo) {
         assert_eq!(actual.beat.to_bits(), expected.beat.to_bits());
         assert_eq!(actual.bpm.to_bits(), expected.bpm.to_bits());
         assert_eq!(actual.is_in_freeze, expected.is_in_freeze);
         assert_eq!(actual.is_in_delay, expected.is_in_delay);
+    }
+
+    #[test]
+    fn crossed_rows_timing_matches_native_queries_through_events_and_rewinds() {
+        let mut first = eventful_cache_timing(0.013, 1.0);
+        let mut second = eventful_cache_timing(-0.027, 1.1);
+        let mut caches = GameplayTimeToBeatCaches::new(&first, &[&first, &second]);
+        for rate in [1.0, 1.35] {
+            first.set_global_offset_seconds_with_rate(0.013, rate);
+            second.set_global_offset_seconds_with_rate(-0.027, rate);
+            let players = [&first, &second];
+            caches.reset(&first, &players);
+            assert!(caches.crossed_rows.iter().all(Option::is_some));
+            for frame in (-100_i32..2_600).chain(1_500..2_600) {
+                let seconds = song_time_ns_to_seconds(i64::from(frame) * 4_166_667);
+                let stick = [0.0, -0.125, 0.1, -0.0][(frame + 100) as usize / 211 % 4];
+                for (player, timing) in players.into_iter().enumerate() {
+                    let expected = (!timing.get_song_position(seconds).is_in_delay)
+                        .then(|| timing.get_song_position(seconds - stick));
+                    let actual = caches.crossed_rows_position(player, timing, seconds, stick);
+                    match (actual, expected) {
+                        (Some(actual), Some(expected)) => assert_beat_info_same(actual, expected),
+                        (None, None) => {}
+                        _ => panic!("rate={rate}, player={player}, time={seconds}, stick={stick}"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crossed_row_deadlines_match_native_rows_through_events_and_seeks() {
+        let mut first = Arc::new(eventful_cache_timing(0.013, 1.0));
+        let second = Arc::new(eventful_cache_timing(-0.027, 1.1));
+        let mut caches = GameplayTimeToBeatCaches::new(&first, &[&first, &second]);
+        let mut next = [-3, 0];
+        let mut reused = 0;
+        for frame in (-120_i32..2_500).chain(300..2_500) {
+            if frame == 300 {
+                next = [23, 31];
+            }
+            if frame == 1_000 {
+                Arc::make_mut(&mut first).set_global_offset_seconds_with_rate(0.021, 1.3);
+            }
+            if frame == 1_400 {
+                caches.reset(&first, &[&first, &second]);
+            }
+            let seconds = song_time_ns_to_seconds(i64::from(frame) * 4_166_667);
+            let stick = [0.0, -0.125, 0.1, -0.0][(frame + 120) as usize / 211 % 4];
+            for (player, timing) in [&first, &second].into_iter().enumerate() {
+                let expected = (!timing.get_song_position(seconds).is_in_delay)
+                    .then(|| {
+                        (timing.get_song_position(seconds - stick).beat * ROWS_PER_BEAT as f32)
+                            as i32
+                    })
+                    .filter(|&row| row >= next[player].max(0));
+                let previous = caches.crossed_rows[player]
+                    .as_ref()
+                    .and_then(|cache| cache.quiet);
+                let actual =
+                    caches.crossed_row_when_due(player, timing, seconds, stick, next[player]);
+                assert_eq!(
+                    actual, expected,
+                    "player={player}, time={seconds}, stick={stick}, next={}",
+                    next[player]
+                );
+                if let Some(row) = actual {
+                    while next[player] <= row {
+                        next[player] += [23, 31][player];
+                    }
+                } else if let Some(cache) = &caches.crossed_rows[player]
+                    && let (Some(previous), Some(current)) = (previous, cache.quiet)
+                    && current.from_music_seconds == previous.from_music_seconds
+                {
+                    reused += 1;
+                }
+            }
+        }
+        assert!(reused > 5_000, "only {reused} quiet frames");
+    }
+
+    #[test]
+    fn crossed_row_deadline_preserves_float_rounding_at_row_zero() {
+        let timing = Arc::new(eventful_cache_timing(0.013, 1.0));
+        let mut caches = GameplayTimeToBeatCaches::new(&timing, &[&timing; MAX_PLAYERS]);
+        for next in [-1, 0, 1, 17] {
+            let estimated_beat = (if next <= 0 { -1 } else { next }) as f32 / ROWS_PER_BEAT as f32;
+            let estimate = timing.get_time_for_beat_exact(estimated_beat);
+            let start = estimate - 0.001;
+            caches.reset(&timing, &[&timing; MAX_PLAYERS]);
+            assert_eq!(
+                caches.crossed_row_when_due(0, &timing, start, 0.0, next),
+                None
+            );
+
+            let mut seconds = estimate;
+            for _ in 0..16 {
+                seconds = seconds.next_down();
+            }
+            for _ in 0..33 {
+                let row = (timing.get_song_position(seconds).beat * ROWS_PER_BEAT as f32) as i32;
+                let expected = (row >= next.max(0)).then_some(row);
+                assert_eq!(
+                    caches.crossed_row_when_due(0, &timing, seconds, 0.0, next),
+                    expected
+                );
+                seconds = seconds.next_up();
+            }
+        }
+    }
+
+    #[test]
+    fn crossed_rows_timing_uses_fresh_lookup_when_the_cursor_cannot_recover_bpm() {
+        for (segments, times) in [
+            (
+                TimingSegments {
+                    bpms: vec![(0.0, 120.0), (1.001, 180.0), (4.0, 60.0)],
+                    ..TimingSegments::default()
+                },
+                [0.49, 0.5, 0.51, 0.6, 1.0, 0.51],
+            ),
+            (
+                TimingSegments {
+                    bpms: vec![(-4.0, 60.0), (-2.0, 120.0)],
+                    stops: vec![StopSegment {
+                        beat: -6.0,
+                        duration: 0.25,
+                    }],
+                    ..TimingSegments::default()
+                },
+                [-3.5, -3.0, -2.5, -2.45, -1.5, -2.5],
+            ),
+        ] {
+            let timing = TimingData::from_segments(0.0, 0.0, &segments, &[]);
+            let mut caches = GameplayTimeToBeatCaches::new(&timing, &[&timing; MAX_PLAYERS]);
+            assert!(caches.crossed_rows[0].is_none());
+            for seconds in times {
+                assert_beat_info_same(
+                    caches.crossed_rows_position(0, &timing, seconds, 0.0).unwrap(),
+                    timing.get_song_position(seconds),
+                );
+            }
+        }
     }
 
     fn assert_time_to_beat_cache_parity(
@@ -16264,6 +17017,25 @@ mod tests {
     }
 
     #[test]
+    fn hold_feedback_alternates_per_lane_across_completions_and_releases() {
+        let mut state = GameplayHoldFeedbackState::default();
+        state.set_hold_judgment(0, Some(hold_judgment_render_info(HoldResult::Held, 1.0)));
+        assert!(!state.hold_judgment(0).unwrap().alternate);
+        state.tick(2.0);
+        assert!(state.hold_judgment(0).is_none());
+        state.set_hold_judgment(0, Some(hold_judgment_render_info(HoldResult::Missed, 2.0)));
+        state.set_hold_judgment(0, Some(hold_judgment_render_info(HoldResult::LetGo, 3.0)));
+        state.set_hold_judgment(1, Some(hold_judgment_render_info(HoldResult::LetGo, 3.0)));
+        assert!(state.hold_judgment(0).unwrap().alternate);
+        assert!(!state.hold_judgment(1).unwrap().alternate);
+        state.set_hold_judgment(0, Some(hold_judgment_render_info(HoldResult::LetGo, 4.0)));
+        assert!(!state.hold_judgment(0).unwrap().alternate);
+        state.clear();
+        state.set_hold_judgment(1, Some(hold_judgment_render_info(HoldResult::LetGo, 5.0)));
+        assert!(!state.hold_judgment(1).unwrap().alternate);
+    }
+
+    #[test]
     fn hold_feedback_state_returns_slices_and_clears() {
         let mut state = GameplayHoldFeedbackState::default();
         state.set_hold_judgment(
@@ -16271,6 +17043,7 @@ mod tests {
             Some(HoldJudgmentRenderInfo {
                 result: HoldResult::Held,
                 started_at_screen_s: 2.0,
+                alternate: false,
             }),
         );
         state.set_held_miss(
@@ -18362,6 +19135,66 @@ mod tests {
     }
 
     #[test]
+    fn turn_column_mapping_follows_the_transformed_notes() {
+        for cols in [4, 5, 8, 10] {
+            for turn in [
+                GameplayTurnOption::None,
+                GameplayTurnOption::Mirror,
+                GameplayTurnOption::LRMirror,
+                GameplayTurnOption::UDMirror,
+                GameplayTurnOption::Left,
+                GameplayTurnOption::Right,
+                GameplayTurnOption::Shuffle,
+            ] {
+                for seed in [0, 1, 29, u64::MAX] {
+                    let mut notes: Vec<_> = (0..cols)
+                        .map(|column| {
+                            let mut note = test_note_at(NoteType::Tap, None, false, 48, 1.0);
+                            note.column = column;
+                            note
+                        })
+                        .collect();
+                    apply_turn_options(
+                        &mut notes,
+                        [(0, cols), (0, 0)],
+                        cols,
+                        1,
+                        [turn, GameplayTurnOption::None],
+                        seed,
+                    );
+                    let mapping = turn_column_mapping(turn, cols, seed);
+                    for (source, note) in notes.iter().enumerate() {
+                        assert_eq!(
+                            mapping[note.column], source,
+                            "turn={turn:?}, cols={cols}, seed={seed}"
+                        );
+                    }
+                    assert!(mapping[cols..].iter().copied().eq(cols..MAX_COLS));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turn_column_mapping_keeps_nonstatic_and_unsupported_turns_local() {
+        let identity: [usize; MAX_COLS] = std::array::from_fn(|column| column);
+        for cols in [0, 4, 5, 8, 10, MAX_COLS + 1] {
+            for turn in [
+                GameplayTurnOption::None,
+                GameplayTurnOption::Blender,
+                GameplayTurnOption::Random,
+            ] {
+                assert_eq!(turn_column_mapping(turn, cols, 29), identity);
+            }
+        }
+        assert_eq!(turn_column_mapping(GameplayTurnOption::Left, 3, 29), identity);
+        assert_eq!(
+            turn_column_mapping(GameplayTurnOption::Mirror, MAX_COLS + 1, 29),
+            identity
+        );
+    }
+
+    #[test]
     fn shuffle_turn_retries_an_identity_permutation() {
         let mut first = [0, 1, 2, 3];
         TurnRng::new(29).shuffle(&mut first);
@@ -18410,13 +19243,7 @@ mod tests {
     }
 
     #[test]
-    fn crossed_mine_and_lane_row_bounds_use_expected_edges() {
-        let times = [
-            song_time_ns_from_seconds(1.0),
-            song_time_ns_from_seconds(1.5),
-            song_time_ns_from_seconds(2.0),
-            song_time_ns_from_seconds(2.5),
-        ];
+    fn lane_row_bounds_use_expected_edges() {
         let note_indices = [0usize, 1, 2, 3];
         let notes = [
             test_note_at(NoteType::Tap, None, false, 48, 1.0),
@@ -18425,154 +19252,12 @@ mod tests {
             test_note_at(NoteType::Tap, None, false, 192, 4.0),
         ];
 
-        assert_eq!(crossed_mine_bounds_ns(&times, times[0], times[2]), (1, 3));
         let mut cursor = LaneNoteWindowCursor::default();
         assert_eq!(
             lane_note_window_bounds_rows_from_cursor(&note_indices, &notes, 96, 192, &mut cursor,),
             (1, 3)
         );
     }
-    #[test]
-    fn crossed_held_mine_predicate_accepts_judgable_same_column_mine() {
-        let mut note = test_note_at(NoteType::Mine, None, false, 48, 1.0);
-        note.column = 1;
-
-        assert!(crossed_held_mine_can_hit(&note, 1));
-    }
-
-    #[test]
-    fn crossed_held_mine_predicate_filters_noneligible_mines() {
-        let mut tap = test_note_at(NoteType::Tap, None, false, 48, 1.0);
-        tap.column = 1;
-        let mut fake_mine = test_note_at(NoteType::Mine, None, true, 48, 1.0);
-        fake_mine.column = 1;
-        let mut wrong_column = test_note_at(NoteType::Mine, None, false, 48, 1.0);
-        wrong_column.column = 2;
-        let mut already_scored = test_note_at(NoteType::Mine, None, false, 48, 1.0);
-        already_scored.column = 1;
-        already_scored.mine_result = Some(MineResult::Avoided);
-        let mut unjudgable = test_note_at(NoteType::Mine, None, false, 48, 1.0);
-        unjudgable.column = 1;
-        unjudgable.can_be_judged = false;
-
-        assert!(!crossed_held_mine_can_hit(&tap, 1));
-        assert!(!crossed_held_mine_can_hit(&fake_mine, 1));
-        assert!(!crossed_held_mine_can_hit(&wrong_column, 1));
-        assert!(!crossed_held_mine_can_hit(&already_scored, 1));
-        assert!(!crossed_held_mine_can_hit(&unjudgable, 1));
-    }
-
-    #[test]
-    fn crossed_held_mine_marking_marks_crossed_same_column_mines() {
-        let mine_times = [
-            song_time_ns_from_seconds(1.0),
-            song_time_ns_from_seconds(1.5),
-            song_time_ns_from_seconds(2.0),
-        ];
-        let mine_ix = [0usize, 1, 2];
-        let mut notes = vec![
-            test_note_at(NoteType::Mine, None, false, 48, 1.0),
-            test_note_at(NoteType::Mine, None, false, 72, 1.5),
-            test_note_at(NoteType::Mine, None, false, 96, 2.0),
-        ];
-        for note in &mut notes {
-            note.column = 2;
-        }
-
-        let mut marked = Vec::new();
-        assert!(mark_crossed_held_mine_candidates(
-            &mut notes,
-            &mine_ix,
-            &mine_times,
-            2,
-            mine_times[0],
-            mine_times[2],
-            25_000_000,
-            1.0,
-            |note_index, mark| marked.push((note_index, mark)),
-        ));
-
-        assert_eq!(marked.len(), 2);
-        assert_eq!(marked[0].0, 1);
-        assert_eq!(marked[0].1.note_time_ns, mine_times[1]);
-        assert_eq!(marked[1].0, 2);
-        assert_eq!(marked[1].1.note_time_ns, mine_times[2]);
-        assert_eq!(notes[0].mine_result, None);
-        assert_eq!(notes[1].mine_result, Some(MineResult::Hit));
-        assert_eq!(notes[2].mine_result, Some(MineResult::Hit));
-    }
-
-    #[test]
-    fn crossed_held_mine_marking_filters_invalid_candidates() {
-        let mine_times = [
-            song_time_ns_from_seconds(1.0),
-            song_time_ns_from_seconds(1.5),
-            song_time_ns_from_seconds(2.0),
-        ];
-        let mine_ix = [0usize, 99, 1, 2];
-        let mut wrong_column = test_note_at(NoteType::Mine, None, false, 72, 1.5);
-        wrong_column.column = 1;
-        let mut already_hit = test_note_at(NoteType::Mine, None, false, 96, 2.0);
-        already_hit.column = 2;
-        already_hit.mine_result = Some(MineResult::Hit);
-        let mut notes = vec![
-            test_note_at(NoteType::Tap, None, false, 48, 1.0),
-            wrong_column,
-            already_hit,
-        ];
-
-        let mut marked = Vec::new();
-        assert!(!mark_crossed_held_mine_candidates(
-            &mut notes,
-            &mine_ix,
-            &mine_times,
-            2,
-            mine_times[0],
-            mine_times[2],
-            25_000_000,
-            1.0,
-            |note_index, mark| marked.push((note_index, mark)),
-        ));
-        assert!(marked.is_empty());
-        assert_eq!(notes[0].mine_result, None);
-        assert_eq!(notes[1].mine_result, None);
-        assert_eq!(notes[2].mine_result, Some(MineResult::Hit));
-    }
-
-    #[test]
-    fn crossed_held_mine_marking_rejects_invalid_ranges() {
-        let mine_times = [song_time_ns_from_seconds(1.0)];
-        let mine_ix = [0usize];
-        let mut notes = vec![test_note_at(NoteType::Mine, None, false, 48, 1.0)];
-        notes[0].column = 0;
-
-        let mut marked = Vec::new();
-        assert!(!mark_crossed_held_mine_candidates(
-            &mut notes,
-            &mine_ix,
-            &mine_times,
-            0,
-            INVALID_SONG_TIME_NS,
-            mine_times[0],
-            25_000_000,
-            1.0,
-            |note_index, mark| marked.push((note_index, mark)),
-        ));
-        assert!(!mark_crossed_held_mine_candidates(
-            &mut notes,
-            &mine_ix,
-            &mine_times,
-            0,
-            mine_times[0],
-            mine_times[0],
-            25_000_000,
-            1.0,
-            |note_index, mark| marked.push((note_index, mark)),
-        ));
-        assert!(marked.is_empty());
-        assert_eq!(notes[0].mine_result, None);
-    }
-
     #[test]
     fn mine_avoid_cursor_end_stops_before_cutoff_row() {
         let notes = vec![
@@ -19105,41 +19790,6 @@ mod tests {
         assert_eq!(
             step_search_row_bounds(&timing, song_time_ns_from_seconds(0.0), 0),
             (0, 96)
-        );
-    }
-
-    #[test]
-    fn crossed_mine_held_start_tracks_existing_or_new_hold() {
-        let previous = song_time_ns_from_seconds(1.0);
-        let pressed_before = song_time_ns_from_seconds(0.9);
-        let pressed_after = song_time_ns_from_seconds(1.25);
-        let current = song_time_ns_from_seconds(1.5);
-
-        assert_eq!(
-            crossed_mine_held_start_time(true, true, None, previous, current),
-            Some(previous)
-        );
-        assert_eq!(
-            crossed_mine_held_start_time(true, false, Some(pressed_before), previous, current),
-            Some(previous)
-        );
-        assert_eq!(
-            crossed_mine_held_start_time(true, false, Some(pressed_after), previous, current),
-            Some(pressed_after)
-        );
-        assert_eq!(
-            crossed_mine_held_start_time(false, true, Some(previous), previous, current),
-            None
-        );
-        assert_eq!(
-            crossed_mine_held_start_time(
-                true,
-                false,
-                Some(INVALID_SONG_TIME_NS),
-                previous,
-                current,
-            ),
-            None
         );
     }
 

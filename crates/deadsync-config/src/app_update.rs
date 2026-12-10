@@ -25,15 +25,15 @@ use crate::update::{
     set_f32_if_changed, set_f64_if_changed, set_if_changed, set_pair_if_changed,
     set_quad_if_changed,
 };
-#[cfg(target_os = "linux")]
-use deadlib_audio::LinuxAudioBackend;
 use deadlib_audio_core::AudioOutputMode;
-use deadlib_input_native::WindowsPadBackend;
+#[cfg(target_os = "linux")]
+use deadlib_audio_core::LinuxAudioBackend;
+use deadlib_platform::input::WindowsPadBackend;
 use deadlib_render_core::{BackendType, PresentModePolicy};
+use deadsync_core::color::DifficultyColorScheme;
+use deadsync_core::lights::{DriverKind as LightsDriverKind, GameplayPadLightMode};
 use deadsync_input::clamp_input_debounce_seconds;
-use deadsync_lights::{DriverKind as LightsDriverKind, GameplayPadLightMode};
-use deadsync_smx::SmxPadPreset;
-use deadsync_theme::color::DifficultyColorScheme;
+use deadsync_input::devices::SmxPadPreset;
 use null_or_die::{BiasKernel, GraphOrientation, KernelTarget};
 
 pub fn set_display_mode(cfg: &mut Config, mode: DisplayMode) -> bool {
@@ -444,6 +444,10 @@ pub fn set_machine_easter_eggs(cfg: &mut Config, enabled: bool) -> bool {
     set_if_changed(&mut cfg.machine_easter_eggs, enabled)
 }
 
+pub fn set_christmas_mode(cfg: &mut Config, enabled: bool) -> bool {
+    set_if_changed(&mut cfg.christmas_mode, enabled)
+}
+
 pub fn set_machine_nice_sound(cfg: &mut Config, enabled: bool) -> bool {
     set_if_changed(&mut cfg.machine_nice_sound, enabled)
 }
@@ -621,8 +625,8 @@ pub fn set_hide_mouse_cursor(cfg: &mut Config, enabled: bool) -> bool {
     set_if_changed(&mut cfg.hide_mouse_cursor, enabled)
 }
 
-pub fn set_simply_love_color(cfg: &mut Config, index: i32) -> bool {
-    set_if_changed(&mut cfg.simply_love_color, index)
+pub fn set_theme_color(cfg: &mut Config, index: i32) -> bool {
+    set_if_changed(&mut cfg.theme_color, index)
 }
 
 pub fn set_global_offset_seconds(cfg: &mut Config, offset: f32) -> bool {

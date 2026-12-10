@@ -134,6 +134,15 @@ pub trait NoteskinSlot: Sized {
 
     fn texture_key_shared(&self) -> Arc<str>;
     fn model(&self) -> Option<&ModelMesh>;
+    /// Shared draw boundary for the meshes of one native Model actor. Separate
+    /// actors using the same resource must return different identities.
+    fn model_actor_id(&self) -> Option<usize> {
+        None
+    }
+    /// Sprite cutouts use mesh geometry without native Model depth-buffer state.
+    fn model_is_sprite_mesh(&self) -> bool {
+        false
+    }
     /// Immutable per-state image bindings, populated on the asset worker.
     fn model_texture_keys(&self) -> &[Arc<str>] {
         &[]
@@ -199,8 +208,17 @@ pub trait NoteskinSlot: Sized {
         [1.0; 2]
     }
 
+    /// A fixed sample when frame and elapsed time cannot affect this slot's UVs.
+    fn static_note_uv(&self, _translation: Option<[f32; 2]>) -> Option<[f32; 4]> {
+        None
+    }
+
     fn uv_for_note_at(&self, frame_index: usize, elapsed: f32, translation: [f32; 2]) -> [f32; 4] {
-        let mut uv = self.uv_for_frame_at(frame_index, elapsed);
+        self.translate_note_uv(self.uv_for_frame_at(frame_index, elapsed), translation)
+    }
+
+    #[inline]
+    fn translate_note_uv(&self, mut uv: [f32; 4], translation: [f32; 2]) -> [f32; 4] {
         let scale = self.uv_translation_scale();
         for axis in 0..2 {
             let shift = translation[axis] * scale[axis];
@@ -211,6 +229,12 @@ pub trait NoteskinSlot: Sized {
     }
 
     fn model_draw_at(&self, time: f32, beat: f32) -> ModelDrawState;
+
+    /// An immutable draw sample when only `texture_seconds` depends on the
+    /// clock. Cached consumers replace that field with the requested time.
+    fn fixed_model_draw(&self) -> Option<ModelDrawState> {
+        None
+    }
 
     #[inline(always)]
     fn stable_id(&self) -> u64 {

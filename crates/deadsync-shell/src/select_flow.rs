@@ -18,12 +18,14 @@ pub(crate) fn players_view() -> [SelectFlowPlayerView; 2] {
 
 pub(crate) fn runtime_view() -> SelectFlowRuntimeView {
     let cfg = config::runtime::get();
+    let session = profile::get_session_snapshot();
     SelectFlowRuntimeView {
+        primary_side: deadsync_profile::player_side_index(session.player_side),
         players: players_view(),
         game: cfg.game_flag,
         play_style: profile::get_session_play_style(),
         play_mode: profile::get_session_play_mode(),
         premium_free_available: cfg.coin.premium_free_available(),
-        color_index: cfg.simply_love_color,
+        color_index: cfg.theme_color,
     }
 }

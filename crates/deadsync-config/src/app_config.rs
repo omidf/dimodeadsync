@@ -14,19 +14,16 @@ use crate::theme::{
     SelectMusicWheelStyle, SrpgShopFolder, SrpgVariant, SyncGraphMode, ThemeFlag,
     ThemePresentationOptions, TournamentModeOptions, VersionOverlaySide, VisualStyle,
 };
-use deadlib_audio::LinuxAudioBackend;
-use deadlib_audio_core::AudioOutputMode;
-use deadlib_input_native::WindowsPadBackend;
+use deadlib_audio_core::{AudioOutputMode, LinuxAudioBackend};
 use deadlib_platform::display::FullscreenType;
-use deadlib_present::color::Color;
-use deadlib_render_core::{BackendType, PresentModePolicy};
-use deadsync_lights::{
+use deadlib_platform::input::{KeyCode, WindowsPadBackend};
+use deadlib_render_core::{BackendType, PresentModePolicy, color::Color};
+use deadsync_core::color::DifficultyColorScheme;
+use deadsync_core::lights::{
     DriverKind as LightsDriverKind, GameplayPadLightMode, PacDriveLightOrdering, SerialPortName,
 };
-use deadsync_smx::SmxPadPreset;
-use deadsync_theme::color::DifficultyColorScheme;
+use deadsync_input::devices::SmxPadPreset;
 use null_or_die::{BiasKernel, GraphOrientation, KernelTarget};
-use winit::keyboard::KeyCode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode {
@@ -75,6 +72,8 @@ pub struct Config {
     pub bg_brightness: f32,
     /// Bake song Lua before gameplay or keep it running during play.
     pub song_lua_mode: SongLuaMode,
+    /// Share depth between 3D tap notes for faster rendering (can cause note intersections).
+    pub fast_note_rendering: bool,
     // Gameplay backdrop color matching the Simply Love ScreenGameplay underlay
     // quad. Non-black values draw over song art and below notefield/HUD actors.
     // Parsed from a `#RRGGBB` hex string in `deadsync.ini` (key
@@ -154,7 +153,7 @@ pub struct Config {
     // 1 = Single-threaded
     // N >= 2 = cap at N threads (clamped to available cores).
     pub song_parsing_threads: u8,
-    pub simply_love_color: i32,
+    pub theme_color: i32,
     pub show_select_music_gameplay_timer: bool,
     pub show_select_music_stage_display: bool,
     pub show_select_music_banners: bool,
@@ -254,6 +253,8 @@ pub struct Config {
     pub machine_show_eval_summary: bool,
     /// Enable Simply Love's evaluation easter eggs, including grade-flag taunts.
     pub machine_easter_eggs: bool,
+    /// Enable seasonal snow, Santa hat and music during December.
+    pub christmas_mode: bool,
     /// Evaluation easter egg: show and play "nice" when a score contains 69.
     pub machine_nice_sound: bool,
     /// Post-session flow from Select Music/Course: show Name Entry.
@@ -307,6 +308,8 @@ pub struct Config {
     pub autosubmit_course_scores_individually: bool,
     pub autosubmit_course_post_fail_passes: bool,
     pub global_offset_seconds: f32,
+    /// `ITGmania` held-panel row delay, independent of input debouncing.
+    pub pad_stick_seconds: f32,
     pub visual_delay_seconds: f32,
     /// Visual-only clock used for scrolling note placement.
     pub note_scroll_clock: NoteScrollClock,
@@ -384,6 +387,8 @@ pub struct Config {
     pub three_key_navigation: bool,
     /// Enable direct FSR device diagnostics in Test Input for supported controllers.
     pub use_fsrs: bool,
+    /// Allow Snekboard sensor polling in Test Input when firmware supports it.
+    pub snek_sensor_debugging: bool,
     /// Native cabinet/pad light output driver.
     pub lights_driver: LightsDriverKind,
     /// `PacDrive` output pin layout. Mirrors `ITGmania`'s `PacDriveLightOrdering` preference.
@@ -434,6 +439,7 @@ impl Default for Config {
             mine_hit_sound: system.mine_hit_sound,
             bg_brightness: system.bg_brightness,
             song_lua_mode: system.song_lua_mode,
+            fast_note_rendering: system.fast_note_rendering,
             gameplay_bg_color: Color::BLACK,
             center_1player_notefield: system.center_1player_notefield,
             banner_cache: system.banner_cache,
@@ -465,7 +471,7 @@ impl Default for Config {
             smx_default_light_brightness: DEFAULT_SMX_DEFAULT_LIGHT_BRIGHTNESS,
             software_renderer_threads: runtime.software_renderer_threads,
             song_parsing_threads: runtime.song_parsing_threads,
-            simply_love_color: theme.simply_love_color,
+            theme_color: theme.theme_color,
             show_select_music_gameplay_timer: theme.show_select_music_gameplay_timer,
             show_select_music_stage_display: select_music.show_stage_display,
             show_select_music_banners: select_music.show_banners,
@@ -523,6 +529,7 @@ impl Default for Config {
             machine_default_sync_offset: machine.machine_default_sync_offset,
             machine_show_eval_summary: machine.machine_show_eval_summary,
             machine_easter_eggs: machine.machine_easter_eggs,
+            christmas_mode: machine.christmas_mode,
             machine_nice_sound: machine.machine_nice_sound,
             machine_show_name_entry: machine.machine_show_name_entry,
             machine_show_gameover: machine.machine_show_gameover,
@@ -560,6 +567,7 @@ impl Default for Config {
             autosubmit_course_scores_individually: system.autosubmit_course_scores_individually,
             autosubmit_course_post_fail_passes: system.autosubmit_course_post_fail_passes,
             global_offset_seconds: system.global_offset_seconds,
+            pad_stick_seconds: system.pad_stick_seconds,
             visual_delay_seconds: audio.visual_delay_seconds,
             note_scroll_clock: audio.note_scroll_clock,
             master_volume: audio.master_volume,
@@ -606,6 +614,7 @@ impl Default for Config {
             arcade_options_navigation: runtime.arcade_options_navigation,
             three_key_navigation: runtime.three_key_navigation,
             use_fsrs: runtime.use_fsrs,
+            snek_sensor_debugging: runtime.snek_sensor_debugging,
             lights_driver: LightsDriverKind::Off,
             pac_drive_light_ordering: runtime.pac_drive_light_ordering,
             lights_gameplay_pad_lights: GameplayPadLightMode::Input,
@@ -645,6 +654,7 @@ mod tests {
             Config::default().machine_easter_eggs,
             DEFAULT_MACHINE_EASTER_EGGS
         );
+        assert!(Config::default().christmas_mode);
         assert_eq!(
             Config::default().machine_nice_sound,
             DEFAULT_MACHINE_NICE_SOUND

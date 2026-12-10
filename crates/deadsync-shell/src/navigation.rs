@@ -1,61 +1,7 @@
-use crate::Command;
+use crate::{Command, ThemeScreen as Screen, TransitionState};
 use crate::interaction::{ExitIntent, ProcessExitPlan, ProcessExitRequest, ShellInteractionState};
 use crate::runtime::ShellState;
-use deadsync_theme_simply_love::screens::SimplyLoveScreen as Screen;
-use std::path::PathBuf;
-
-const FADE_OUT_DURATION: f32 = 0.4;
-const MENU_OUT_DURATION: f32 = 1.0;
-
-pub struct TransitionMusicPaths {
-    pub menu: PathBuf,
-    pub course: PathBuf,
-    pub credits: PathBuf,
-    pub gameover: PathBuf,
-}
-
-pub struct TransitionAudioPlan {
-    pub commands: Vec<Command>,
-    pub stop_screen_sfx: bool,
-    pub clear_play_background: bool,
-}
-
-#[derive(Debug)]
-pub enum TransitionState {
-    Idle,
-    FadingOut {
-        elapsed: f32,
-        duration: f32,
-        target: Screen,
-    },
-    FadingIn {
-        elapsed: f32,
-        duration: f32,
-    },
-    ActorsFadeOut {
-        elapsed: f32,
-        duration: f32,
-        target: Screen,
-    },
-    ActorsFadeIn {
-        elapsed: f32,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TransitionCompletion {
-    GlobalFadeOut(Screen),
-    ActorFadeOut(Screen),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TransitionFramePlan {
-    pub tick_gameplay: bool,
-    pub step_screen: bool,
-    pub sync_input_capture: bool,
-    pub completion: Option<TransitionCompletion>,
-}
-
+use deadsync_theme::{TransitionKind, TransitionState as ThemeTransitionState};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenChangePlan {
     pub leave_lobby: bool,
@@ -64,19 +10,11 @@ pub struct ScreenChangePlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavigationTransitionStart {
-    DirectEntry {
-        target: Screen,
-    },
+pub enum NavigationTransitionStart<S> {
+    DirectEntry { target: S },
     Busy,
-    ActorFade {
-        from: Screen,
-        target: Screen,
-    },
-    GlobalFade {
-        target: Screen,
-        stop_screen_sfx: bool,
-    },
+    ActorFade { from: S, target: S },
+    GlobalFade { target: S },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,8 +26,8 @@ pub enum FadeCompletionExitPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NavigationTransitionEffectPlan {
-    pub start: NavigationTransitionStart,
+pub struct NavigationTransitionEffectPlan<S> {
+    pub start: NavigationTransitionStart<S>,
     pub clear_exit_intent: bool,
 }
 
@@ -139,74 +77,25 @@ impl ProcessExitNavigationLog {
     }
 }
 
-impl TransitionState {
-    #[inline(always)]
-    pub const fn menu_input_open(&self) -> bool {
-        matches!(
-            self,
-            Self::Idle | Self::FadingIn { .. } | Self::ActorsFadeIn { .. }
-        )
-    }
-
-    pub fn advance_frame(
-        &mut self,
-        delta_time: f32,
-        current_screen: Screen,
-        actor_fade_in_duration: f32,
-    ) -> TransitionFramePlan {
-        let mut plan = TransitionFramePlan {
-            tick_gameplay: false,
-            step_screen: false,
-            sync_input_capture: false,
-            completion: None,
-        };
-        match self {
-            Self::Idle => plan.step_screen = true,
-            Self::FadingOut {
-                elapsed,
-                duration,
-                target,
-            } => {
-                *elapsed += delta_time;
-                plan.tick_gameplay =
-                    *target == Screen::Evaluation && current_screen == Screen::Gameplay;
-                if *elapsed >= *duration {
-                    plan.completion = Some(TransitionCompletion::GlobalFadeOut(*target));
-                }
+/// Allow the usual late judgments even when a theme holds the final frame longer.
+pub fn tick_gameplay_during_transition(
+    screen: Screen,
+    transition: &TransitionState,
+) -> bool {
+    screen == Screen::Gameplay
+        && match transition {
+            ThemeTransitionState::FadingIn { .. } => true,
+            ThemeTransitionState::FadingOut { elapsed, target, .. } => {
+                *target == Screen::Evaluation
+                    && *elapsed < deadsync_song_lua::gameplay_session::GAMEPLAY_EXIT_TRANSITION_SECONDS
             }
-            Self::ActorsFadeOut {
-                elapsed,
-                duration,
-                target,
-            } => {
-                *elapsed += delta_time;
-                if *elapsed >= *duration {
-                    plan.completion = Some(TransitionCompletion::ActorFadeOut(*target));
-                }
-            }
-            Self::FadingIn { elapsed, duration } => {
-                *elapsed += delta_time;
-                plan.tick_gameplay = current_screen == Screen::Gameplay;
-                if *elapsed >= *duration {
-                    *self = Self::Idle;
-                    plan.sync_input_capture = true;
-                }
-            }
-            Self::ActorsFadeIn { elapsed } => {
-                *elapsed += delta_time;
-                if *elapsed >= actor_fade_in_duration {
-                    *self = Self::Idle;
-                    plan.sync_input_capture = true;
-                }
-            }
+            _ => false,
         }
-        plan
-    }
 }
 
 pub fn screen_change_plan(previous: Screen, target: Screen) -> ScreenChangePlan {
     ScreenChangePlan {
-        leave_lobby: previous != target && matches!(target, Screen::Menu),
+        leave_lobby: previous != target && target == Screen::Menu,
         exit_gameplay: previous == Screen::Gameplay && target != Screen::Gameplay,
         clear_text_layout_cache: previous != target,
     }
@@ -219,225 +108,88 @@ pub fn practice_music_rate_on_screen_change(
     target: Screen,
     current_rate: f32,
 ) -> Option<f32> {
-    match target {
-        Screen::Practice => {
-            saved_rate.get_or_insert(current_rate);
-            None
-        }
-        Screen::PlayerOptions => None,
-        _ => saved_rate.take(),
+    if target == Screen::Practice {
+        saved_rate.get_or_insert(current_rate);
+        None
+    } else if target == Screen::PlayerOptions {
+        None
+    } else {
+        saved_rate.take()
     }
 }
 
 #[inline(always)]
-pub const fn course_plan_required(previous: Screen, target: Screen) -> bool {
-    matches!(previous, Screen::SelectCourse)
-        && matches!(target, Screen::Gameplay | Screen::PlayerOptions)
+pub fn course_plan_required(previous: Screen, target: Screen) -> bool {
+    previous == Screen::SelectCourse
+        && (target == Screen::Gameplay || target == Screen::PlayerOptions)
 }
 
-/// Build audio commands for a completed actor-only screen transition.
-pub fn actor_transition_music_commands(
-    previous: Screen,
-    target: Screen,
-    menu_music_enabled: bool,
-    gameover_music_enabled: bool,
-    menu_path: PathBuf,
-    gameover_path: PathBuf,
-) -> Vec<Command> {
-    let target_menu_music =
-        menu_music_enabled && matches!(target, Screen::SelectColor | Screen::SelectStyle);
-    let previous_menu_music =
-        menu_music_enabled && matches!(previous, Screen::SelectColor | Screen::SelectStyle);
-    let target_gameover_music = target == Screen::GameOver && gameover_music_enabled;
-    let previous_gameover_music = previous == Screen::GameOver && gameover_music_enabled;
-    let keep_preview = matches!(
-        (previous, target),
-        (Screen::SelectMusic, Screen::PlayerOptions) | (Screen::PlayerOptions, Screen::SelectMusic)
-    );
+pub(crate) fn song_lua_presentation_screen(name: &str) -> Result<Screen, String> {
+    Screen::from_song_lua_name(name)
+        .filter(|screen| !matches!(screen, Screen::SelectMusic | Screen::Evaluation))
+        .ok_or_else(|| format!("unsupported song Lua next screen {name}"))
+}
 
-    if target_menu_music {
-        if previous_menu_music {
-            Vec::new()
-        } else {
-            vec![Command::PlayMusic {
-                path: menu_path,
-                looped: true,
-                volume: 1.0,
-            }]
-        }
-    } else if target_gameover_music {
-        if previous_gameover_music {
-            Vec::new()
-        } else {
-            vec![Command::PlayMusic {
-                path: gameover_path,
-                looped: false,
-                volume: 1.0,
-            }]
-        }
-    } else if previous_menu_music || !keep_preview {
-        vec![Command::StopMusic]
+pub fn stage_exit_duration(screen: Screen) -> Option<f32> {
+    screen.is_play()
+        .then_some(deadsync_song_lua::gameplay_session::GAMEPLAY_EXIT_TRANSITION_SECONDS)
+}
+
+pub fn stage_entry_duration(screen: Screen, restarting: bool) -> Option<f32> {
+    if screen == Screen::Gameplay && restarting {
+        Some(deadsync_gameplay::GAMEPLAY_RESTART_TRANSITION_SECONDS)
     } else {
-        Vec::new()
+        screen.is_play().then_some(deadsync_gameplay::GAMEPLAY_ENTRY_TRANSITION_SECONDS)
     }
 }
 
-pub fn transition_audio_plan(
-    previous: Screen,
-    target: Screen,
-    menu_music_enabled: bool,
-    gameover_music_enabled: bool,
-    paths: TransitionMusicPaths,
-) -> TransitionAudioPlan {
-    let mut commands = Vec::new();
-    let target_menu_music = menu_music_enabled
-        && matches!(
-            target,
-            Screen::SelectColor | Screen::SelectStyle | Screen::SelectPlayMode
-        );
-    let previous_menu_music = menu_music_enabled
-        && matches!(
-            previous,
-            Screen::SelectColor | Screen::SelectStyle | Screen::SelectPlayMode
-        );
-    let target_course_music = target == Screen::SelectCourse;
-    let previous_course_music = previous == Screen::SelectCourse;
-    let target_credits_music = target == Screen::Credits;
-    let previous_credits_music = previous == Screen::Credits;
-    let target_gameover_music = target == Screen::GameOver && gameover_music_enabled;
-    let previous_gameover_music = previous == Screen::GameOver && gameover_music_enabled;
-    let keep_preview = matches!(
-        (previous, target),
-        (Screen::SelectMusic, Screen::PlayerOptions) | (Screen::PlayerOptions, Screen::SelectMusic)
-    );
-
-    if target_menu_music {
-        if !previous_menu_music {
-            commands.push(Command::PlayMusic {
-                path: paths.menu,
-                looped: true,
-                volume: 1.0,
-            });
-        }
-    } else if target_course_music {
-        if !previous_course_music {
-            commands.push(Command::PlayMusic {
-                path: paths.course,
-                looped: true,
-                volume: 1.0,
-            });
-        }
-    } else if target_credits_music {
-        if !previous_credits_music {
-            commands.push(Command::PlayMusic {
-                path: paths.credits,
-                looped: true,
-                volume: 1.0,
-            });
-        }
-    } else if target_gameover_music {
-        if !previous_gameover_music {
-            commands.push(Command::PlayMusic {
-                path: paths.gameover,
-                looped: false,
-                volume: 1.0,
-            });
-        }
-    } else if (previous_menu_music || previous_course_music || previous_credits_music)
-        && target != Screen::Gameplay
-    {
-        commands.push(Command::StopMusic);
-    } else if target != Screen::Gameplay && !keep_preview {
-        commands.push(Command::StopMusic);
-    }
-
-    let clear_play_background = matches!(previous, Screen::Gameplay | Screen::Practice)
-        && !matches!(target, Screen::Gameplay | Screen::Practice);
-    if clear_play_background
-        && !target_menu_music
-        && !target_course_music
-        && !target_credits_music
-        && !target_gameover_music
-    {
-        commands.push(Command::StopMusic);
-    }
-
-    TransitionAudioPlan {
-        commands,
-        stop_screen_sfx: previous == Screen::Evaluation && target != Screen::Evaluation,
-        clear_play_background,
-    }
-}
-
-pub fn actor_fade_out_transition(
-    from: Screen,
-    target: Screen,
-    select_color_duration: f32,
-    select_profile_duration: f32,
-) -> TransitionState {
-    let duration = if from == Screen::Menu {
-        MENU_OUT_DURATION
-    } else if from == Screen::SelectColor {
-        select_color_duration
-    } else if from == Screen::SelectProfile {
-        select_profile_duration
-    } else {
-        FADE_OUT_DURATION
-    };
-    TransitionState::ActorsFadeOut {
+pub fn actor_fade_out_transition<S>(target: S, duration: f32) -> ThemeTransitionState<S> {
+    ThemeTransitionState::ActorsFadeOut {
         elapsed: 0.0,
         duration,
         target,
     }
 }
 
-pub const fn global_fade_out_transition(target: Screen, duration: f32) -> TransitionState {
-    TransitionState::FadingOut {
+pub const fn global_fade_out_transition<S>(target: S, duration: f32) -> ThemeTransitionState<S> {
+    ThemeTransitionState::FadingOut {
         elapsed: 0.0,
         duration,
         target,
     }
 }
 
-pub const fn actor_entry_transition(target: Screen) -> TransitionState {
-    if is_actor_fade_screen(target) {
-        TransitionState::ActorsFadeIn { elapsed: 0.0 }
-    } else {
-        TransitionState::Idle
+pub fn actor_entry_transition<S>(duration: Option<f32>) -> ThemeTransitionState<S> {
+    match duration {
+        Some(duration) => ThemeTransitionState::ActorsFadeIn {
+            elapsed: 0.0,
+            duration,
+        },
+        None => ThemeTransitionState::Idle,
     }
 }
 
-pub const fn global_entry_transition(
-    previous: Screen,
+pub fn global_entry_transition(
     target: Screen,
     duration: f32,
-) -> TransitionState {
-    if matches!(
-        (previous, target),
-        (Screen::Options, Screen::Credits) | (Screen::Credits, Screen::Options)
-    ) {
-        TransitionState::Idle
+    skip_entry_fade: bool,
+) -> ThemeTransitionState<Screen> {
+    if !target.is_play() && skip_entry_fade {
+        ThemeTransitionState::Idle
     } else {
-        TransitionState::FadingIn {
+        ThemeTransitionState::FadingIn {
             elapsed: 0.0,
             duration,
         }
     }
 }
 
-pub const fn apply_actor_entry_transition(shell: &mut ShellState, target: Screen) {
-    shell.transition = actor_entry_transition(target);
+pub fn apply_actor_entry_transition(shell: &mut ShellState, duration: Option<f32>) {
+    shell.transition = actor_entry_transition(duration);
 }
 
-pub fn apply_actor_fade_out_transition(
-    shell: &mut ShellState,
-    from: Screen,
-    target: Screen,
-    select_color_duration: f32,
-    select_profile_duration: f32,
-) {
-    shell.transition =
-        actor_fade_out_transition(from, target, select_color_duration, select_profile_duration);
+pub fn apply_actor_fade_out_transition(shell: &mut ShellState, target: Screen, duration: f32) {
+    shell.transition = actor_fade_out_transition(target, duration);
 }
 
 pub const fn apply_global_fade_out_transition(
@@ -448,48 +200,50 @@ pub const fn apply_global_fade_out_transition(
     shell.transition = global_fade_out_transition(target, duration);
 }
 
-pub const fn apply_global_entry_transition(
+pub fn apply_global_entry_transition(
     shell: &mut ShellState,
-    previous: Screen,
     target: Screen,
     duration: f32,
+    skip_entry_fade: bool,
 ) {
-    shell.transition = global_entry_transition(previous, target, duration);
+    shell.transition = global_entry_transition(target, duration, skip_entry_fade);
 }
 
 pub fn menu_exit_uses_fade(screen: Screen, transition: &TransitionState) -> bool {
-    screen == Screen::Menu && transition.menu_input_open()
+    screen == Screen::Menu && transition.is_idle_or_arriving()
 }
 
 pub fn navigation_transition_start(
     from: Screen,
     target: Screen,
-    transition: &TransitionState,
-) -> NavigationTransitionStart {
-    if from == Screen::Init && target == Screen::Menu {
-        return NavigationTransitionStart::DirectEntry { target };
-    }
-    if !matches!(transition, TransitionState::Idle)
-        && !(from == Screen::Menu && transition.menu_input_open())
-    {
-        return NavigationTransitionStart::Busy;
-    }
-    if is_actor_only_transition(from, target) {
-        NavigationTransitionStart::ActorFade { from, target }
+    transition: &ThemeTransitionState<Screen>,
+    presentation_kind: fn(Screen, Screen) -> TransitionKind,
+) -> NavigationTransitionStart<Screen> {
+    // Gameplay and Practice need the shell's stage entry and exit lifecycle.
+    let kind = if from.is_play() || target.is_play() {
+        TransitionKind::Global
     } else {
-        NavigationTransitionStart::GlobalFade {
-            target,
-            stop_screen_sfx: from == Screen::Evaluation && target != Screen::Evaluation,
+        presentation_kind(from, target)
+    };
+    match kind {
+        TransitionKind::Direct => NavigationTransitionStart::DirectEntry { target },
+        _ if !matches!(transition, ThemeTransitionState::Idle)
+            && !(from == Screen::Menu && transition.is_idle_or_arriving()) =>
+        {
+            NavigationTransitionStart::Busy
         }
+        TransitionKind::Actors => NavigationTransitionStart::ActorFade { from, target },
+        TransitionKind::Global => NavigationTransitionStart::GlobalFade { target },
     }
 }
 
 pub fn navigation_transition_effect_plan(
     from: Screen,
     target: Screen,
-    transition: &TransitionState,
-) -> NavigationTransitionEffectPlan {
-    let start = navigation_transition_start(from, target, transition);
+    transition: &ThemeTransitionState<Screen>,
+    presentation_kind: fn(Screen, Screen) -> TransitionKind,
+) -> NavigationTransitionEffectPlan<Screen> {
+    let start = navigation_transition_start(from, target, transition, presentation_kind);
     NavigationTransitionEffectPlan {
         clear_exit_intent: matches!(
             start,
@@ -550,188 +304,188 @@ pub const fn fade_completion_plan(intent: ExitIntent) -> FadeCompletionPlan {
     }
 }
 
-#[inline(always)]
-pub const fn is_actor_fade_screen(screen: Screen) -> bool {
-    deadsync_theme_simply_love::screens::uses_actor_fade(screen)
+/// Name written to `save/current_screen.txt` for `screen`. Gameplay with two
+/// players gets its own name so stream tools can switch to a 2P scene. It keeps
+/// the `ScreenGameplay` prefix so setups that match on that prefix still work.
+pub const fn current_screen_file_name(screen: Screen, player_count: usize) -> &'static str {
+    match screen {
+        Screen::Gameplay if player_count >= 2 => "ScreenGameplay2P",
+        _ => screen.current_screen_file_name(),
+    }
 }
 
-#[inline(always)]
-pub const fn is_actor_only_transition(from: Screen, to: Screen) -> bool {
-    deadsync_theme_simply_love::screens::uses_actor_only_transition(from, to)
-}
-
-pub fn write_current_screen_file(screen: Screen, path: &std::path::Path) {
+#[inline]
+pub fn write_current_screen_file(name: &str, path: &std::path::Path) {
     if !deadsync_config::runtime::get().write_current_screen {
         return;
     }
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
-        log::warn!("Failed to create current_screen.txt parent dir: {e}");
+        deadlib_log::warn!("Failed to create current_screen.txt parent dir: {e}");
         return;
     }
-    if let Err(e) = std::fs::write(path, screen.current_screen_file_name()) {
-        log::warn!("Failed to write current_screen.txt: {e}");
+    if let Err(e) = std::fs::write(path, name) {
+        deadlib_log::warn!("Failed to write current_screen.txt: {e}");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deadsync_gameplay::exit_route::GameplayExitDestination;
+    use deadsync_theme::app_requests::gameplay_exit_screen;
+    use deadsync_theme::{
+        TransitionCompletion, TransitionFrame,
+    };
+
+    fn default_transitions() -> crate::mounted_theme::ScreenTransitionMount {
+        crate::theme_registry::mount(deadsync_config::app_config::Config::default().theme_flag)
+            .transitions
+    }
+
+    fn default_transition_kind(from: Screen, to: Screen) -> TransitionKind {
+        (default_transitions().kind)(from, to)
+    }
 
     #[test]
-    fn actor_fade_policy_uses_screen_contract() {
-        assert!(is_actor_fade_screen(Screen::Menu));
-        assert!(is_actor_only_transition(Screen::Menu, Screen::Options));
-        assert!(!is_actor_only_transition(
+    fn a_direct_transition_presentation_cannot_skip_the_stage_lifecycle() {
+        let direct = |_, _| TransitionKind::Direct;
+        let idle = ThemeTransitionState::Idle;
+        assert_eq!(
+            navigation_transition_start(Screen::Menu, Screen::SelectMusic, &idle, direct),
+            NavigationTransitionStart::DirectEntry { target: Screen::SelectMusic }
+        );
+        for (from, to) in [
+            (Screen::SelectMusic, Screen::Gameplay),
+            (Screen::SelectMusic, Screen::Practice),
+            (Screen::Gameplay, Screen::Evaluation),
+        ] {
+            assert_eq!(
+                navigation_transition_start(from, to, &idle, direct),
+                NavigationTransitionStart::GlobalFade { target: to }
+            );
+        }
+        let entry = stage_entry_duration(Screen::Gameplay, true).unwrap();
+        assert_eq!(
+            entry,
+            deadsync_gameplay::GAMEPLAY_RESTART_TRANSITION_SECONDS
+        );
+        assert_eq!(
+            stage_entry_duration(Screen::Practice, true),
+            Some(deadsync_gameplay::GAMEPLAY_ENTRY_TRANSITION_SECONDS)
+        );
+        let fade_in = global_entry_transition(Screen::Gameplay, entry, true);
+        assert!(tick_gameplay_during_transition(
+            Screen::Gameplay, &fade_in
+        ));
+        let duration = stage_exit_duration(Screen::Gameplay).unwrap();
+        let fade_out = global_fade_out_transition(Screen::Evaluation, duration);
+        assert!(tick_gameplay_during_transition(
+            Screen::Gameplay, &fade_out
+        ));
+        assert!(!tick_gameplay_during_transition(
+            Screen::Practice,
+            &fade_out
+        ));
+        assert!(!tick_gameplay_during_transition(
             Screen::Gameplay,
-            Screen::Evaluation
+            &global_fade_out_transition(Screen::SelectMusic, duration),
         ));
+        assert!(screen_change_plan(Screen::Gameplay, Screen::Evaluation).exit_gameplay);
+        assert!(!screen_change_plan(Screen::Gameplay, Screen::Gameplay).exit_gameplay);
     }
 
     #[test]
-    fn actor_transition_music_preserves_preview_and_avoids_restarts() {
-        assert!(
-            actor_transition_music_commands(
-                Screen::SelectMusic,
-                Screen::PlayerOptions,
-                true,
-                false,
-                "menu.ogg".into(),
-                "gameover.ogg".into(),
-            )
-            .is_empty()
+    fn shared_destinations_cover_course_and_practice() {
+        for (destination, expected) in [
+            (GameplayExitDestination::Results, Screen::Evaluation),
+            (GameplayExitDestination::SongSelection, Screen::SelectMusic),
+            (GameplayExitDestination::CourseSelection, Screen::SelectCourse),
+            (GameplayExitDestination::NextCourseStage, Screen::Gameplay),
+            (GameplayExitDestination::RestartStage, Screen::Gameplay),
+        ] {
+            assert_eq!(
+                gameplay_exit_screen(destination),
+                expected
+            );
+        }
+        assert!(course_plan_required(Screen::SelectCourse, Screen::PlayerOptions));
+        assert!(course_plan_required(Screen::SelectCourse, Screen::Gameplay));
+        assert!(!course_plan_required(Screen::SelectMusic, Screen::Gameplay));
+
+        let mut saved_rate = None;
+        assert_eq!(
+            practice_music_rate_on_screen_change(
+                &mut saved_rate,
+                Screen::Practice,
+                1.2
+            ),
+            None
         );
-
-        assert!(matches!(
-            actor_transition_music_commands(
-                Screen::Menu,
-                Screen::SelectColor,
-                true,
-                false,
-                "menu.ogg".into(),
-                "gameover.ogg".into(),
-            )
-            .as_slice(),
-            [Command::PlayMusic { looped: true, .. }]
-        ));
-
-        assert!(
-            actor_transition_music_commands(
-                Screen::SelectColor,
-                Screen::SelectStyle,
-                true,
-                false,
-                "menu.ogg".into(),
-                "gameover.ogg".into(),
-            )
-            .is_empty()
+        assert_eq!(
+            practice_music_rate_on_screen_change(&mut saved_rate, Screen::PlayerOptions, 0.8),
+            None
         );
-
-        assert!(matches!(
-            actor_transition_music_commands(
-                Screen::Menu,
-                Screen::GameOver,
-                false,
-                true,
-                "menu.ogg".into(),
-                "gameover.ogg".into(),
-            )
-            .as_slice(),
-            [Command::PlayMusic { looped: false, .. }]
-        ));
-
-        assert!(matches!(
-            actor_transition_music_commands(
-                Screen::Options,
-                Screen::Menu,
-                true,
-                false,
-                "menu.ogg".into(),
-                "gameover.ogg".into(),
-            )
-            .as_slice(),
-            [Command::StopMusic]
-        ));
+        assert_eq!(
+            practice_music_rate_on_screen_change(&mut saved_rate, Screen::SelectMusic, 0.8),
+            Some(1.2)
+        );
     }
 
-    fn music_paths() -> TransitionMusicPaths {
-        TransitionMusicPaths {
-            menu: "menu.ogg".into(),
-            course: "course.ogg".into(),
-            credits: "credits.ogg".into(),
-            gameover: "gameover.ogg".into(),
+    #[test]
+    fn song_lua_presentation_uses_standard_roles_and_explicit_additional_screens() {
+        for (name, screen) in [
+            ("ScreenTitleMenu", Screen::Menu),
+            ("ScreenPractice", Screen::Practice),
+            ("ScreenSelectCourse", Screen::SelectCourse),
+            ("ScreenPlayerOptions", Screen::PlayerOptions),
+            ("ScreenOptionsService", Screen::Options),
+        ] {
+            assert_eq!(
+                song_lua_presentation_screen(name),
+                Ok(screen)
+            );
+        }
+        for name in ["ScreenGameplay", "ScreenSelectMusic", "ScreenEvaluationStage", "ScreenUnknown"] {
+            assert_eq!(
+                song_lua_presentation_screen(name),
+                Err(format!("unsupported song Lua next screen {name}"))
+            );
         }
     }
 
     #[test]
-    fn transition_audio_plan_preserves_music_and_cleanup_policy() {
-        let menu = transition_audio_plan(
-            Screen::Menu,
-            Screen::SelectColor,
-            true,
-            false,
-            music_paths(),
+    fn actor_fade_policy_uses_screen_contract() {
+        assert_eq!((default_transitions().actor_entry_seconds)(Screen::Menu), Some(0.65));
+        assert_eq!(default_transition_kind(Screen::Menu, Screen::Options), TransitionKind::Actors);
+        assert_eq!(
+            default_transition_kind(Screen::Gameplay, Screen::Evaluation),
+            TransitionKind::Global,
         );
-        assert!(matches!(
-            menu.commands.as_slice(),
-            [Command::PlayMusic { looped: true, .. }]
-        ));
-
-        let preview = transition_audio_plan(
-            Screen::SelectMusic,
-            Screen::PlayerOptions,
-            true,
-            false,
-            music_paths(),
-        );
-        assert!(preview.commands.is_empty());
-
-        let leaving_play = transition_audio_plan(
-            Screen::Gameplay,
-            Screen::Evaluation,
-            false,
-            false,
-            music_paths(),
-        );
-        assert!(leaving_play.clear_play_background);
-        assert!(matches!(
-            leaving_play.commands.as_slice(),
-            [Command::StopMusic, Command::StopMusic]
-        ));
-
-        let evaluation = transition_audio_plan(
-            Screen::Evaluation,
-            Screen::Menu,
-            false,
-            false,
-            music_paths(),
-        );
-        assert!(evaluation.stop_screen_sfx);
     }
 
     #[test]
     fn transition_constructors_keep_theme_fade_policy() {
         assert!(matches!(
-            actor_fade_out_transition(Screen::Menu, Screen::Options, 0.2, 0.3),
+            actor_fade_out_transition(Screen::Options, (default_transitions().actor_exit_seconds)(Screen::Menu)),
             TransitionState::ActorsFadeOut { duration: 1.0, .. }
         ));
         assert!(matches!(
-            actor_fade_out_transition(Screen::Menu, Screen::ProfileLoad, 0.2, 0.3),
+            actor_fade_out_transition(Screen::ProfileLoad, (default_transitions().actor_exit_seconds)(Screen::Menu)),
             TransitionState::ActorsFadeOut { duration: 1.0, .. }
         ));
         assert!(matches!(
-            actor_entry_transition(Screen::Menu),
+            actor_entry_transition::<Screen>((default_transitions().actor_entry_seconds)(Screen::Menu)),
             TransitionState::ActorsFadeIn { .. }
         ));
         assert!(matches!(
-            global_entry_transition(Screen::Options, Screen::Credits, 0.5),
+            global_entry_transition(Screen::Credits, 0.5, (default_transitions().skip_entry_fade)(Screen::Options, Screen::Credits)),
             TransitionState::Idle
         ));
-        assert!(menu_exit_uses_fade(Screen::Menu, &TransitionState::Idle));
         assert!(menu_exit_uses_fade(
             Screen::Menu,
-            &TransitionState::ActorsFadeIn { elapsed: 0.0 }
+            &TransitionState::Idle
         ));
         assert!(menu_exit_uses_fade(
             Screen::Menu,
@@ -761,13 +515,13 @@ mod tests {
         cfg.display_height = 720;
         let mut shell = ShellState::new(&cfg, 0);
 
-        apply_actor_entry_transition(&mut shell, Screen::Menu);
+        apply_actor_entry_transition(&mut shell, (default_transitions().actor_entry_seconds)(Screen::Menu));
         assert!(matches!(
             shell.transition,
             TransitionState::ActorsFadeIn { .. }
         ));
 
-        apply_actor_fade_out_transition(&mut shell, Screen::Menu, Screen::Options, 0.2, 0.3);
+        apply_actor_fade_out_transition(&mut shell, Screen::Options, (default_transitions().actor_exit_seconds)(Screen::Menu));
         assert!(matches!(
             shell.transition,
             TransitionState::ActorsFadeOut {
@@ -787,7 +541,7 @@ mod tests {
             }
         ));
 
-        apply_global_entry_transition(&mut shell, Screen::Gameplay, Screen::Evaluation, 0.5);
+        apply_global_entry_transition(&mut shell, Screen::Evaluation, 0.5, (default_transitions().skip_entry_fade)(Screen::Gameplay, Screen::Evaluation));
         assert!(matches!(
             shell.transition,
             TransitionState::FadingIn { duration: 0.5, .. }
@@ -835,7 +589,11 @@ mod tests {
                 None
             );
             assert_eq!(
-                practice_music_rate_on_screen_change(&mut saved_rate, Screen::SelectMusic, 0.75),
+                practice_music_rate_on_screen_change(
+                    &mut saved_rate,
+                    Screen::SelectMusic,
+                    0.75
+                ),
                 Some(preferred_rate)
             );
             assert_eq!(saved_rate, None);
@@ -854,7 +612,11 @@ mod tests {
             assert_eq!(saved_rate, Some(1.0));
         }
         assert_eq!(
-            practice_music_rate_on_screen_change(&mut saved_rate, Screen::SelectMusic, 0.75),
+            practice_music_rate_on_screen_change(
+                &mut saved_rate,
+                Screen::SelectMusic,
+                0.75
+            ),
             Some(1.0)
         );
     }
@@ -863,14 +625,30 @@ mod tests {
     fn leaving_practice_options_restores_rate_and_next_practice_captures_it_again() {
         let mut saved_rate = None;
         practice_music_rate_on_screen_change(&mut saved_rate, Screen::Practice, 1.0);
-        practice_music_rate_on_screen_change(&mut saved_rate, Screen::PlayerOptions, 0.75);
+        practice_music_rate_on_screen_change(
+            &mut saved_rate,
+            Screen::PlayerOptions,
+            0.75,
+        );
         assert_eq!(
-            practice_music_rate_on_screen_change(&mut saved_rate, Screen::SelectMusic, 0.5),
+            practice_music_rate_on_screen_change(
+                &mut saved_rate,
+                Screen::SelectMusic,
+                0.5
+            ),
             Some(1.0)
         );
-        practice_music_rate_on_screen_change(&mut saved_rate, Screen::Practice, 1.25);
+        practice_music_rate_on_screen_change(
+            &mut saved_rate,
+            Screen::Practice,
+            1.25,
+        );
         assert_eq!(
-            practice_music_rate_on_screen_change(&mut saved_rate, Screen::SelectMusic, 0.75),
+            practice_music_rate_on_screen_change(
+                &mut saved_rate,
+                Screen::SelectMusic,
+                0.75
+            ),
             Some(1.25)
         );
     }
@@ -893,19 +671,33 @@ mod tests {
 
     #[test]
     fn selected_course_routes_require_a_playable_course_plan() {
-        assert!(course_plan_required(Screen::SelectCourse, Screen::Gameplay));
+        assert!(course_plan_required(
+            Screen::SelectCourse,
+            Screen::Gameplay
+        ));
         assert!(course_plan_required(
             Screen::SelectCourse,
             Screen::PlayerOptions
         ));
-        assert!(!course_plan_required(Screen::SelectCourse, Screen::Menu));
-        assert!(!course_plan_required(Screen::SelectMusic, Screen::Gameplay));
+        assert!(!course_plan_required(
+            Screen::SelectCourse,
+            Screen::Menu
+        ));
+        assert!(!course_plan_required(
+            Screen::SelectMusic,
+            Screen::Gameplay
+        ));
     }
 
     #[test]
     fn navigation_transition_start_preserves_entry_and_fade_policy() {
         assert_eq!(
-            navigation_transition_start(Screen::Init, Screen::Menu, &TransitionState::Idle),
+            navigation_transition_start(
+                Screen::Init,
+                Screen::Menu,
+                &TransitionState::Idle,
+                default_transition_kind,
+            ),
             NavigationTransitionStart::DirectEntry {
                 target: Screen::Menu
             }
@@ -918,6 +710,7 @@ mod tests {
                     elapsed: 0.0,
                     duration: 0.4,
                 },
+                default_transition_kind,
             ),
             NavigationTransitionStart::ActorFade {
                 from: Screen::Menu,
@@ -928,7 +721,8 @@ mod tests {
             navigation_transition_start(
                 Screen::Menu,
                 Screen::Options,
-                &TransitionState::ActorsFadeIn { elapsed: 0.0 },
+                &TransitionState::ActorsFadeIn { elapsed: 0.0, duration: 0.65 },
+                default_transition_kind,
             ),
             NavigationTransitionStart::ActorFade {
                 from: Screen::Menu,
@@ -943,36 +737,50 @@ mod tests {
                     elapsed: 0.0,
                     duration: 0.4,
                 },
+                default_transition_kind,
             ),
             NavigationTransitionStart::Busy
         );
         assert_eq!(
-            navigation_transition_start(Screen::Menu, Screen::Options, &TransitionState::Idle),
+            navigation_transition_start(
+                Screen::Menu,
+                Screen::Options,
+                &TransitionState::Idle,
+                default_transition_kind,
+            ),
             NavigationTransitionStart::ActorFade {
                 from: Screen::Menu,
                 target: Screen::Options,
             }
         );
         assert_eq!(
-            navigation_transition_start(Screen::Menu, Screen::Init, &TransitionState::Idle),
-            NavigationTransitionStart::GlobalFade {
-                target: Screen::Init,
-                stop_screen_sfx: false,
-            }
+            navigation_transition_start(
+                Screen::Menu,
+                Screen::Init,
+                &TransitionState::Idle,
+                default_transition_kind,
+            ),
+            NavigationTransitionStart::GlobalFade { target: Screen::Init }
         );
         assert_eq!(
-            navigation_transition_start(Screen::Evaluation, Screen::Menu, &TransitionState::Idle,),
-            NavigationTransitionStart::GlobalFade {
-                target: Screen::Menu,
-                stop_screen_sfx: true,
-            }
+            navigation_transition_start(
+                Screen::Evaluation,
+                Screen::Menu,
+                &TransitionState::Idle,
+                default_transition_kind,
+            ),
+            NavigationTransitionStart::GlobalFade { target: Screen::Menu }
         );
     }
 
     #[test]
     fn navigation_transition_effect_marks_exit_intent_clear_points() {
-        let direct =
-            navigation_transition_effect_plan(Screen::Init, Screen::Menu, &TransitionState::Idle);
+        let direct = navigation_transition_effect_plan(
+            Screen::Init,
+            Screen::Menu,
+            &TransitionState::Idle,
+            default_transition_kind,
+        );
         assert_eq!(
             direct,
             NavigationTransitionEffectPlan {
@@ -987,6 +795,7 @@ mod tests {
             Screen::Menu,
             Screen::ProfileLoad,
             &TransitionState::Idle,
+            default_transition_kind,
         );
         assert_eq!(
             actor,
@@ -1006,6 +815,7 @@ mod tests {
                 elapsed: 0.0,
                 duration: 0.4,
             },
+            default_transition_kind,
         );
         assert_eq!(
             arriving_menu,
@@ -1025,6 +835,7 @@ mod tests {
                 elapsed: 0.0,
                 duration: 0.4,
             },
+            default_transition_kind,
         );
         assert_eq!(
             busy,
@@ -1117,9 +928,8 @@ mod tests {
         let mut transition = TransitionState::Idle;
 
         assert_eq!(
-            transition.advance_frame(0.1, Screen::Menu, 0.65),
-            TransitionFramePlan {
-                tick_gameplay: false,
+            transition.advance_frame(0.1),
+            TransitionFrame {
                 step_screen: true,
                 sync_input_capture: false,
                 completion: None,
@@ -1128,15 +938,32 @@ mod tests {
     }
 
     #[test]
+    fn play_routes_use_full_entry_even_for_theme_actor_transitions() {
+        for target in [Screen::Gameplay, Screen::Practice] {
+            assert_eq!(default_transition_kind(Screen::Menu, target), TransitionKind::Actors);
+            assert!(matches!(
+                navigation_transition_start(Screen::Menu, target, &TransitionState::Idle, default_transition_kind),
+                NavigationTransitionStart::GlobalFade { target: actual, .. } if actual == target
+            ));
+        }
+    }
+
+    #[test]
     fn evaluation_fade_keeps_gameplay_running_until_completion() {
         let mut transition = global_fade_out_transition(Screen::Evaluation, 0.4);
 
-        let first = transition.advance_frame(0.2, Screen::Gameplay, 0.65);
-        assert!(first.tick_gameplay);
+        assert!(tick_gameplay_during_transition(
+            Screen::Gameplay,
+            &transition
+        ));
+        let first = transition.advance_frame(0.2);
         assert_eq!(first.completion, None);
 
-        let finished = transition.advance_frame(0.2, Screen::Gameplay, 0.65);
-        assert!(finished.tick_gameplay);
+        assert!(tick_gameplay_during_transition(
+            Screen::Gameplay,
+            &transition
+        ));
+        let finished = transition.advance_frame(0.2);
         assert_eq!(
             finished.completion,
             Some(TransitionCompletion::GlobalFadeOut(Screen::Evaluation))
@@ -1144,12 +971,27 @@ mod tests {
     }
 
     #[test]
+    fn a_long_results_outro_keeps_the_shared_judgment_cutoff() {
+        let mut transition = global_fade_out_transition(Screen::Evaluation, 7.5);
+        assert_eq!(transition.advance_frame(1.25).completion, None);
+        assert!(tick_gameplay_during_transition(Screen::Gameplay, &transition));
+        assert_eq!(transition.advance_frame(0.25).completion, None);
+        assert!(!tick_gameplay_during_transition(Screen::Gameplay, &transition));
+        assert_eq!(transition.advance_frame(6.0).completion, Some(
+            TransitionCompletion::GlobalFadeOut(Screen::Evaluation),
+        ));
+    }
+
+    #[test]
     fn unrelated_fade_out_does_not_tick_gameplay() {
         let mut transition = global_fade_out_transition(Screen::Menu, 0.1);
 
-        let plan = transition.advance_frame(0.1, Screen::Gameplay, 0.65);
+        assert!(!tick_gameplay_during_transition(
+            Screen::Gameplay,
+            &transition
+        ));
+        let plan = transition.advance_frame(0.1);
 
-        assert!(!plan.tick_gameplay);
         assert_eq!(
             plan.completion,
             Some(TransitionCompletion::GlobalFadeOut(Screen::Menu))
@@ -1163,9 +1005,12 @@ mod tests {
             duration: 0.4,
         };
 
-        let plan = transition.advance_frame(0.1, Screen::Gameplay, 0.65);
+        assert!(tick_gameplay_during_transition(
+            Screen::Gameplay,
+            &transition
+        ));
+        let plan = transition.advance_frame(0.1);
 
-        assert!(plan.tick_gameplay);
         assert!(!plan.step_screen);
         assert!(plan.sync_input_capture);
         assert!(matches!(transition, TransitionState::Idle));
@@ -1179,14 +1024,22 @@ mod tests {
             target: Screen::Options,
         };
         assert_eq!(
-            fade_out.advance_frame(0.1, Screen::Menu, 0.65).completion,
+            fade_out.advance_frame(0.1).completion,
             Some(TransitionCompletion::ActorFadeOut(Screen::Options))
         );
 
-        let mut fade_in = TransitionState::ActorsFadeIn { elapsed: 0.6 };
-        let plan = fade_in.advance_frame(0.05, Screen::Menu, 0.65);
+        let mut fade_in = TransitionState::ActorsFadeIn { elapsed: 0.6, duration: 0.65 };
+        let plan = fade_in.advance_frame(0.05);
         assert!(!plan.step_screen);
         assert!(plan.sync_input_capture);
         assert!(matches!(fade_in, TransitionState::Idle));
+    }
+
+    #[test]
+    fn current_screen_file_name_marks_two_player_gameplay() {
+        assert_eq!(current_screen_file_name(Screen::Gameplay, 1), "ScreenGameplay");
+        assert_eq!(current_screen_file_name(Screen::Gameplay, 2), "ScreenGameplay2P");
+        assert_eq!(current_screen_file_name(Screen::SelectMusic, 2), "ScreenSelectMusic");
+        assert_eq!(current_screen_file_name(Screen::Evaluation, 2), "ScreenEvaluationStage");
     }
 }

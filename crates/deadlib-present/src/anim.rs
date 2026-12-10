@@ -24,7 +24,7 @@
 //! assert_eq!([s.x, s.y, s.w, s.h], [760.0, 360.0, 256.0, 256.0]);
 //! assert_eq!(s.tint, [1.0, 0.25, 0.25, 1.0]);
 //! ```
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq)] // <-- removed Eq
@@ -41,6 +41,8 @@ pub enum Ease {
     EaseInOut { bias: f32 },
     /// `StepMania`: `spring(t)`.
     Spring,
+    BounceBegin,
+    BounceEnd,
     /// Native `ITween` cubic Bezier with scalar control values.
     CubicBezier { control: [f32; 4] },
 }
@@ -100,6 +102,8 @@ fn ease_apply(e: Ease, t: f32) -> f32 {
         Ease::Smooth => ease_weighted_inout(t, 0.0),
         Ease::EaseInOut { bias } => eval_ease_p_for_f_ease(t, bias),
         Ease::Spring => 1.0 - (t * std::f32::consts::PI * 2.5).cos() / (1.0 + t * 3.0),
+        Ease::BounceBegin => bouncebegin_p(t),
+        Ease::BounceEnd => bounceend_p(t),
         Ease::CubicBezier { control } => {
             let u = 1.0 - t;
             u * u * u * control[0]
@@ -177,6 +181,13 @@ fn bezier_y_from_x(
 #[must_use]
 pub fn bouncebegin_p(x: f32) -> f32 {
     bezier_y_from_x(x, 0.0, 0.0, 0.42, -0.42, 2.0 / 3.0, 0.3, 1.0, 1.0)
+}
+
+/// Evaluate the same spring curve used by queued animation segments.
+#[inline(always)]
+#[must_use]
+pub fn spring_p(x: f32) -> f32 {
+    ease_apply(Ease::Spring, x)
 }
 
 /// StepMania/ITGmania `bounceend` tween curve parameterization.
@@ -427,6 +438,8 @@ enum BuildOp {
     ZoomX(Target),
     ZoomY(Target),
     ZoomTo(f32, f32),
+    ZoomToWidth(f32),
+    ZoomToHeight(f32),
     Tint(Target, Target, Target, Target),
     TintRgb(f32, f32, f32),
     TintAlpha(f32),
@@ -750,6 +763,18 @@ impl RuntimeSegment {
                     },
                 }
             }
+            BuildOp::ZoomToWidth(width) => OpPrepared {
+                kind: PreparedKind::ScaleX {
+                    from: s.scale[0],
+                    to: if s.w == 0.0 { 0.0 } else { width / s.w },
+                },
+            },
+            BuildOp::ZoomToHeight(height) => OpPrepared {
+                kind: PreparedKind::ScaleY {
+                    from: s.scale[1],
+                    to: if s.h == 0.0 { 0.0 } else { height / s.h },
+                },
+            },
             BuildOp::Tint(tr, tg, tb, ta) => {
                 let to0 = match tr {
                     Target::Abs(v) => v,
@@ -1143,6 +1168,18 @@ impl SegmentBuilder {
         self
     }
 
+    #[must_use]
+    pub fn zoom_to_width(mut self, width: f32) -> Self {
+        self.ops.push(BuildOp::ZoomToWidth(width));
+        self
+    }
+
+    #[must_use]
+    pub fn zoom_to_height(mut self, height: f32) -> Self {
+        self.ops.push(BuildOp::ZoomToHeight(height));
+        self
+    }
+
     // --- tint / alpha ---
     #[must_use]
     pub fn diffuse(mut self, r: f32, g: f32, b: f32, a: f32) -> Self {
@@ -1346,6 +1383,16 @@ pub fn spring(dur: f32) -> SegmentBuilder {
     SegmentBuilder::new(Ease::Spring, dur)
 }
 
+#[must_use]
+pub fn bouncebegin(dur: f32) -> SegmentBuilder {
+    SegmentBuilder::new(Ease::BounceBegin, dur)
+}
+
+#[must_use]
+pub fn bounceend(dur: f32) -> SegmentBuilder {
+    SegmentBuilder::new(Ease::BounceEnd, dur)
+}
+
 /// Construct a scalar cubic-Bezier segment as accepted by native `ITween`.
 #[must_use]
 pub fn cubic_bezier(dur: f32, control: [f32; 4]) -> SegmentBuilder {
@@ -1365,6 +1412,19 @@ pub fn sleep(dur: f32) -> Step {
 /// would allocate during per-frame actor construction.
 #[derive(Clone, Debug)]
 pub struct Step(Segment);
+
+impl Step {
+    /// Applies the final property values of this step to the supplied state.
+    #[must_use]
+    pub fn end_state(&self, mut state: TweenState) -> TweenState {
+        let mut segment = RuntimeSegment::new(&self.0);
+        segment.prepare(self.0.build_ops.clone(), &state);
+        for operation in &segment.prepared {
+            operation.apply_final(&mut state);
+        }
+        state
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TweenSeq {
@@ -1399,6 +1459,15 @@ impl TweenSeq {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.current.is_none() && self.queue.is_empty()
+    }
+
+    #[must_use]
+    pub fn remaining_seconds(&self) -> f32 {
+        let running = self
+            .current
+            .as_ref()
+            .map_or(0.0, |segment| (segment.dur - segment.elapsed).max(0.0));
+        running + self.queue.iter().map(|step| step.0.dur).sum::<f32>()
     }
 
     #[must_use]
@@ -1455,7 +1524,7 @@ pub struct TweenQueueEntry {
     pub target: TweenState,
 }
 
-/// Semantic snapshot of one DeadSync tween queue.
+/// Semantic snapshot of one tween queue.
 #[cfg(feature = "conformance")]
 #[derive(Clone, Debug)]
 pub struct TweenSnapshot {
@@ -1467,7 +1536,7 @@ pub struct TweenSnapshot {
 #[cfg(feature = "conformance")]
 impl TweenSeq {
     /// Captures the active segment followed by queued segments. Unlike native
-    /// `Actor::Sleep`, DeadSync does not retain its implementation-only
+    /// `Actor::Sleep`, this queue does not retain its implementation-only
     /// zero-duration separator, so callers compare semantic queue entries.
     #[must_use]
     pub fn conformance_snapshot(&self) -> TweenSnapshot {

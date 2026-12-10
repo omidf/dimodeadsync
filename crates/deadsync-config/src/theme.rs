@@ -1,6 +1,6 @@
 use crate::bools::{parse_bool_str, parse_loose_bool_str};
 use crate::defaults::{
-    DEFAULT_ALLOW_SWITCH_PROFILE_IN_MENU, DEFAULT_KEYBOARD_FEATURES,
+    DEFAULT_ALLOW_SWITCH_PROFILE_IN_MENU, DEFAULT_CHRISTMAS_MODE, DEFAULT_KEYBOARD_FEATURES,
     DEFAULT_MACHINE_ALLOW_PER_PLAYER_GLOBAL_OFFSETS, DEFAULT_MACHINE_EASTER_EGGS,
     DEFAULT_MACHINE_ENABLE_HEART_RATE_MONITORS, DEFAULT_MACHINE_ENABLE_REPLAYS,
     DEFAULT_MACHINE_NICE_SOUND, DEFAULT_MACHINE_PACK_INI_OFFSETS,
@@ -8,61 +8,17 @@ use crate::defaults::{
     DEFAULT_MACHINE_SHOW_NAME_ENTRY, DEFAULT_MACHINE_SHOW_SELECT_COLOR,
     DEFAULT_MACHINE_SHOW_SELECT_PLAY_MODE, DEFAULT_MACHINE_SHOW_SELECT_PROFILE,
     DEFAULT_MACHINE_SHOW_SELECT_STYLE, DEFAULT_SHOW_BPM_DECIMAL,
-    DEFAULT_SHOW_SELECT_MUSIC_GAMEPLAY_TIMER, DEFAULT_SHOW_VIDEO_BACKGROUNDS,
-    DEFAULT_SIMPLY_LOVE_COLOR, DEFAULT_ZMOD_RATING_BOX_TEXT,
+    DEFAULT_SHOW_SELECT_MUSIC_GAMEPLAY_TIMER, DEFAULT_SHOW_VIDEO_BACKGROUNDS, DEFAULT_THEME_COLOR,
+    DEFAULT_ZMOD_RATING_BOX_TEXT,
 };
 use crate::ini::SimpleIni;
 use crate::writer::{push_bool, push_line};
+use deadsync_core::preference_key::NormalizedAsciiKey;
+use deadsync_core::timing::SyncPref;
+pub use deadsync_core::session_flow::{
+    GameFlag, MachinePreferredPlayMode, MachinePreferredPlayStyle,
+};
 use std::str::FromStr;
-
-// All accepted punctuation-insensitive preference aliases fit in this stack
-// buffer. A longer normalized key cannot match any supported alias.
-const NORMALIZED_KEY_CAPACITY: usize = 32;
-
-struct NormalizedAsciiKey {
-    bytes: [u8; NORMALIZED_KEY_CAPACITY],
-    len: u8,
-}
-
-impl NormalizedAsciiKey {
-    fn parse(raw: &str) -> Option<Self> {
-        const MAP: [u8; 256] = {
-            let mut map = [0u8; 256];
-            let mut byte = 0usize;
-            while byte < 256 {
-                let value = byte as u8;
-                if value.is_ascii_alphanumeric() {
-                    map[byte] = value.to_ascii_lowercase();
-                }
-                byte += 1;
-            }
-            map
-        };
-        let mut key = Self {
-            bytes: [0; NORMALIZED_KEY_CAPACITY],
-            len: 0,
-        };
-        let mut len = 0usize;
-        for byte in raw.bytes() {
-            let byte = MAP[usize::from(byte)];
-            if byte == 0 {
-                continue;
-            }
-            let index = len;
-            if index == NORMALIZED_KEY_CAPACITY {
-                return None;
-            }
-            key.bytes[index] = byte;
-            len += 1;
-        }
-        key.len = len as u8;
-        Some(key)
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakdownStyle {
@@ -298,18 +254,18 @@ impl DefaultSyncOffset {
     }
 
     #[must_use]
-    pub const fn sync_pref(self) -> deadsync_chart::SyncPref {
+    pub const fn sync_pref(self) -> SyncPref {
         match self {
-            Self::Null => deadsync_chart::SyncPref::Null,
-            Self::Itg => deadsync_chart::SyncPref::Itg,
+            Self::Null => SyncPref::Null,
+            Self::Itg => SyncPref::Itg,
         }
     }
 
     #[must_use]
-    pub const fn from_sync_pref(pref: deadsync_chart::SyncPref) -> Self {
+    pub const fn from_sync_pref(pref: SyncPref) -> Self {
         match pref {
-            deadsync_chart::SyncPref::Itg => Self::Itg,
-            deadsync_chart::SyncPref::Default | deadsync_chart::SyncPref::Null => Self::Null,
+            SyncPref::Itg => Self::Itg,
+            SyncPref::Default | SyncPref::Null => Self::Null,
         }
     }
 }
@@ -415,21 +371,6 @@ impl SelectMusicStepArtistBoxMode {
             Self::Legacy => "Legacy",
             Self::Expanded => "Expanded",
         }
-    }
-
-    #[must_use]
-    pub const fn is_expanded(self, theme: ThemeFlag) -> bool {
-        match self {
-            Self::Default => select_music_step_artist_default_expanded(theme),
-            Self::Legacy => false,
-            Self::Expanded => true,
-        }
-    }
-}
-
-const fn select_music_step_artist_default_expanded(theme: ThemeFlag) -> bool {
-    match theme {
-        ThemeFlag::SimplyLove => false,
     }
 }
 
@@ -1105,73 +1046,6 @@ impl FromStr for SyncGraphMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MachinePreferredPlayStyle {
-    #[default]
-    Single,
-    Versus,
-    Double,
-}
-
-impl MachinePreferredPlayStyle {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Single => "Single",
-            Self::Versus => "Versus",
-            Self::Double => "Double",
-        }
-    }
-}
-
-impl FromStr for MachinePreferredPlayStyle {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let Some(key) = NormalizedAsciiKey::parse(s) else {
-            return Err(());
-        };
-        match key.as_str() {
-            "single" | "1player" | "oneplayer" => Ok(Self::Single),
-            "versus" | "2player" | "2players" | "twoplayer" | "twoplayers" => Ok(Self::Versus),
-            "double" => Ok(Self::Double),
-            _ => Err(()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MachinePreferredPlayMode {
-    #[default]
-    Regular,
-    Marathon,
-}
-
-impl MachinePreferredPlayMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Regular => "Regular",
-            Self::Marathon => "Marathon",
-        }
-    }
-}
-
-impl FromStr for MachinePreferredPlayMode {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.trim();
-        match s.len() {
-            7 if s.eq_ignore_ascii_case("regular") => Ok(Self::Regular),
-            8 if s.eq_ignore_ascii_case("marathon") => Ok(Self::Marathon),
-            _ => Err(()),
-        }
-    }
-}
-
-/// When to auto-show the `ArrowCloud` QR-login screen after the user picks
-/// a profile.  Mirrors Simply Love's `QRLogin` theme pref.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArrowCloudQrLoginWhen {
     /// Always show the login screen after Select Profile.
     Always,
@@ -1432,46 +1306,40 @@ impl FromStr for MachineEvaluationStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum GameFlag {
-    #[default]
-    Dance,
-    Pump,
-}
-
-impl GameFlag {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dance => "dance",
-            Self::Pump => "pump",
-        }
-    }
-}
-
-impl FromStr for GameFlag {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.trim();
-        match s.len() {
-            4 if s.eq_ignore_ascii_case("pump") => Ok(Self::Pump),
-            5 if s.eq_ignore_ascii_case("dance") => Ok(Self::Dance),
-            _ => Err(()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeFlag {
     SimplyLove,
+    OpenItg,
+    StepMania395,
 }
 
 impl ThemeFlag {
+    pub const CHOICES: [Self; 3] = [Self::SimplyLove, Self::OpenItg, Self::StepMania395];
+
+    #[must_use]
+    pub const fn choice_index(self) -> usize {
+        match self {
+            Self::SimplyLove => 0,
+            Self::OpenItg => 1,
+            Self::StepMania395 => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_choice(index: usize) -> Self {
+        if index < Self::CHOICES.len() {
+            Self::CHOICES[index]
+        } else {
+            Self::SimplyLove
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SimplyLove => "Simply Love",
+            Self::OpenItg => "OpenITG",
+            Self::StepMania395 => "StepMania 3.95",
         }
     }
 }
@@ -1485,6 +1353,8 @@ impl FromStr for ThemeFlag {
         };
         match key.as_str() {
             "simplylove" => Ok(Self::SimplyLove),
+            "openitg" => Ok(Self::OpenItg),
+            "stepmania395" => Ok(Self::StepMania395),
             _ => Err(()),
         }
     }
@@ -1660,13 +1530,13 @@ impl LogLevel {
     }
 
     #[must_use]
-    pub const fn as_level_filter(self) -> log::LevelFilter {
+    pub const fn as_level_filter(self) -> deadlib_log::LevelFilter {
         match self {
-            Self::Error => log::LevelFilter::Error,
-            Self::Warn => log::LevelFilter::Warn,
-            Self::Info => log::LevelFilter::Info,
-            Self::Debug => log::LevelFilter::Debug,
-            Self::Trace => log::LevelFilter::Trace,
+            Self::Error => deadlib_log::LevelFilter::Error,
+            Self::Warn => deadlib_log::LevelFilter::Warn,
+            Self::Info => deadlib_log::LevelFilter::Info,
+            Self::Debug => deadlib_log::LevelFilter::Debug,
+            Self::Trace => deadlib_log::LevelFilter::Trace,
         }
     }
 }
@@ -1776,7 +1646,7 @@ impl Default for TournamentModeOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePresentationOptions {
-    pub simply_love_color: i32,
+    pub theme_color: i32,
     pub show_select_music_gameplay_timer: bool,
     pub keyboard_features: bool,
     pub visual_style: VisualStyle,
@@ -1793,7 +1663,7 @@ pub struct ThemePresentationOptions {
 impl Default for ThemePresentationOptions {
     fn default() -> Self {
         Self {
-            simply_love_color: DEFAULT_SIMPLY_LOVE_COLOR,
+            theme_color: DEFAULT_THEME_COLOR,
             show_select_music_gameplay_timer: DEFAULT_SHOW_SELECT_MUSIC_GAMEPLAY_TIMER,
             keyboard_features: DEFAULT_KEYBOARD_FEATURES,
             visual_style: VisualStyle::Hearts,
@@ -1819,10 +1689,10 @@ pub fn load_theme_presentation_options(
     let legacy_srpg_variant = conf.get("Theme", "ThemeVariant");
 
     ThemePresentationOptions {
-        simply_love_color: conf
+        theme_color: conf
             .get("Theme", "SimplyLoveColor")
             .and_then(|value| value.parse::<i32>().ok())
-            .unwrap_or(default.simply_love_color),
+            .unwrap_or(default.theme_color),
         show_select_music_gameplay_timer: conf
             .get("Theme", "ShowSelectMusicGameplayTimer")
             .and_then(parse_loose_bool_str)
@@ -1893,6 +1763,7 @@ pub fn load_theme_presentation_options(
 pub struct MachineFlowOptions {
     pub machine_show_eval_summary: bool,
     pub machine_easter_eggs: bool,
+    pub christmas_mode: bool,
     pub machine_nice_sound: bool,
     pub machine_show_name_entry: bool,
     pub machine_show_gameover: bool,
@@ -1918,6 +1789,7 @@ impl Default for MachineFlowOptions {
         Self {
             machine_show_eval_summary: DEFAULT_MACHINE_SHOW_EVAL_SUMMARY,
             machine_easter_eggs: DEFAULT_MACHINE_EASTER_EGGS,
+            christmas_mode: DEFAULT_CHRISTMAS_MODE,
             machine_nice_sound: DEFAULT_MACHINE_NICE_SOUND,
             machine_show_name_entry: DEFAULT_MACHINE_SHOW_NAME_ENTRY,
             machine_show_gameover: DEFAULT_MACHINE_SHOW_GAMEOVER,
@@ -1959,6 +1831,10 @@ pub fn load_machine_flow_options(
             .get("Theme", "MachineEasterEggs")
             .and_then(parse_loose_bool_str)
             .unwrap_or(default.machine_easter_eggs),
+        christmas_mode: conf
+            .get("Theme", "ChristmasMode")
+            .and_then(parse_loose_bool_str)
+            .unwrap_or(default.christmas_mode),
         machine_nice_sound: conf
             .get("Theme", "MachineNiceSound")
             .and_then(parse_loose_bool_str)
@@ -2125,6 +2001,7 @@ pub fn push_theme_option_lines(
         machine.machine_show_eval_summary,
     );
     push_bool(content, "MachineEasterEggs", machine.machine_easter_eggs);
+    push_bool(content, "ChristmasMode", machine.christmas_mode);
     push_bool(content, "MachineNiceSound", machine.machine_nice_sound);
     push_bool(
         content,
@@ -2228,7 +2105,7 @@ pub fn push_theme_option_lines(
         "ShowSelectMusicGameplayTimer",
         presentation.show_select_music_gameplay_timer,
     );
-    push_line(content, "SimplyLoveColor", presentation.simply_love_color);
+    push_line(content, "SimplyLoveColor", presentation.theme_color);
     push_bool(
         content,
         "ZmodRatingBoxText",
@@ -2273,24 +2150,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stack_normalized_keys_strip_punctuation_and_non_ascii() {
-        for (raw, expected) in [
-            ("Simply Love", "simplylove"),
-            ("  POST-kernel_fingerprint ", "postkernelfingerprint"),
-            ("1-player", "1player"),
-            ("sïmply_love", "smplylove"),
-            ("___", ""),
-            ("S----------------------------RPG10", "srpg10"),
-        ] {
-            let key = NormalizedAsciiKey::parse(raw).expect("valid-size normalized key");
-            assert_eq!(key.as_str(), expected, "input {raw:?}");
-        }
-
-        let too_long = "a".repeat(NORMALIZED_KEY_CAPACITY + 1);
-        assert!(NormalizedAsciiKey::parse(&too_long).is_none());
-    }
-
-    #[test]
     fn normalized_preference_parsers_accept_supported_aliases() {
         assert_eq!(
             SelectMusicSort::from_str(" MOST-popular "),
@@ -2333,7 +2192,7 @@ mod tests {
 
     fn default_theme_presentation_options() -> ThemePresentationOptions {
         ThemePresentationOptions {
-            simply_love_color: 2,
+            theme_color: 2,
             show_select_music_gameplay_timer: true,
             keyboard_features: true,
             visual_style: VisualStyle::Hearts,
@@ -2357,6 +2216,7 @@ mod tests {
         MachineFlowOptions {
             machine_show_eval_summary: true,
             machine_easter_eggs: true,
+            christmas_mode: true,
             machine_nice_sound: false,
             machine_show_name_entry: true,
             machine_show_gameover: true,
@@ -2407,6 +2267,7 @@ StepStats=Hide\n\
 EnforceNoCmod=0\n\
 MachineShowEvalSummary=1\n\
 MachineEasterEggs=1\n\
+ChristmasMode=1\n\
 MachineNiceSound=0\n\
 MachineShowGameOver=1\n\
 MachineShowNameEntry=1\n\
@@ -2709,7 +2570,7 @@ MachineEvaluationStyle=Default\n\
 
         let loaded = load_theme_presentation_options(&conf, default_theme_presentation_options());
 
-        assert_eq!(loaded.simply_love_color, 7);
+        assert_eq!(loaded.theme_color, 7);
         assert!(!loaded.show_select_music_gameplay_timer);
         assert!(!loaded.keyboard_features);
         assert_eq!(loaded.visual_style, VisualStyle::Technique);
@@ -2748,7 +2609,7 @@ MachineEvaluationStyle=Default\n\
 
         let loaded = load_theme_presentation_options(&conf, default);
 
-        assert_eq!(loaded.simply_love_color, default.simply_love_color);
+        assert_eq!(loaded.theme_color, default.theme_color);
         assert_eq!(
             loaded.show_select_music_gameplay_timer,
             default.show_select_music_gameplay_timer
@@ -3074,20 +2935,14 @@ MachineEvaluationStyle=Default\n\
 
     #[test]
     fn default_sync_offset_maps_chart_sync_pref() {
+        assert_eq!(DefaultSyncOffset::Null.sync_pref(), SyncPref::Null);
+        assert_eq!(DefaultSyncOffset::Itg.sync_pref(), SyncPref::Itg);
         assert_eq!(
-            DefaultSyncOffset::Null.sync_pref(),
-            deadsync_chart::SyncPref::Null
-        );
-        assert_eq!(
-            DefaultSyncOffset::Itg.sync_pref(),
-            deadsync_chart::SyncPref::Itg
-        );
-        assert_eq!(
-            DefaultSyncOffset::from_sync_pref(deadsync_chart::SyncPref::Default),
+            DefaultSyncOffset::from_sync_pref(SyncPref::Default),
             DefaultSyncOffset::Null
         );
         assert_eq!(
-            DefaultSyncOffset::from_sync_pref(deadsync_chart::SyncPref::Itg),
+            DefaultSyncOffset::from_sync_pref(SyncPref::Itg),
             DefaultSyncOffset::Itg
         );
     }
@@ -3116,6 +2971,7 @@ MachineEvaluationStyle=Default\n\
             [Theme]
             MachineShowEvalSummary=false
             MachineEasterEggs=0
+            ChristmasMode=0
             MachineNiceSound=0
             MachineShowNameEntry=0
             MachineShowGameOver=0
@@ -3141,6 +2997,7 @@ MachineEvaluationStyle=Default\n\
 
         assert!(!loaded.machine_show_eval_summary);
         assert!(!loaded.machine_easter_eggs);
+        assert!(!loaded.christmas_mode);
         assert!(!loaded.machine_nice_sound);
         assert!(!loaded.machine_show_name_entry);
         assert!(!loaded.machine_show_gameover);
@@ -3179,6 +3036,7 @@ MachineEvaluationStyle=Default\n\
             [Theme]
             MachineShowEvalSummary=bad
             MachineEasterEggs=bad
+            ChristmasMode=bad
             MachineNiceSound=bad
             MachineShowNameEntry=bad
             MachineShowGameOver=bad
@@ -3207,6 +3065,7 @@ MachineEvaluationStyle=Default\n\
             default.machine_show_eval_summary
         );
         assert_eq!(loaded.machine_easter_eggs, default.machine_easter_eggs);
+        assert_eq!(loaded.christmas_mode, default.christmas_mode);
         assert_eq!(loaded.machine_nice_sound, default.machine_nice_sound);
         assert_eq!(
             loaded.machine_show_name_entry,
@@ -3308,13 +3167,6 @@ MachineEvaluationStyle=Default\n\
                 Ok(value)
             );
         }
-    }
-
-    #[test]
-    fn step_artist_box_default_tracks_theme() {
-        assert!(!SelectMusicStepArtistBoxMode::Default.is_expanded(ThemeFlag::SimplyLove));
-        assert!(!SelectMusicStepArtistBoxMode::Legacy.is_expanded(ThemeFlag::SimplyLove));
-        assert!(SelectMusicStepArtistBoxMode::Expanded.is_expanded(ThemeFlag::SimplyLove));
     }
 
     #[test]

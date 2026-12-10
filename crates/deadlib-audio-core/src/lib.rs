@@ -1,6 +1,6 @@
-// Unsafe code is confined to runtime CPU dispatch and bounded audio kernels.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
+pub mod diag;
 pub mod mixer;
 pub mod output;
 pub mod position;
@@ -14,9 +14,11 @@ pub use mixer::{
     QueuedSfx, ScheduledOnset, SfxPan, SfxVoiceControl, f32_to_i16, i16_to_f32, mix_active_sfx,
     push_queued_sfx, scheduled_onset_decision,
 };
-pub use output::{AudioOutputMode, OutputBackendReady, OutputDeviceInfo, OutputTimingSnapshot};
+pub use output::{
+    AudioOutputMode, LinuxAudioBackend, OutputBackendReady, OutputDeviceInfo, OutputTimingSnapshot,
+};
 pub use position::{
-    CallbackClockSource, CallbackClockWindow, MUSIC_POS_MAP_BACKLOG_FRAMES,
+    CallbackClockWindow, MUSIC_POS_MAP_BACKLOG_FRAMES,
     MusicStreamClockSnapshot, PlaybackPosMap, activate_music_track, active_music_track_id,
     bump_music_map_generation, clear_music_stream_clock_seed, fallback_music_position,
     fallback_stream_position_frames, load_callback_clock_snapshot_now, mark_music_track_started,

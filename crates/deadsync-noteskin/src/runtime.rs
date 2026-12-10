@@ -8,12 +8,12 @@ use crate::explosion::{
 use crate::script::{model_draw_program, model_draw_program_from_scripts};
 use crate::{
     ExplosionAnimation, ModelDrawState, ModelEffectState, ModelTweenSegment, NoteAnimPart,
-    NoteColorType, NoteDisplayMetrics, NotePartTextureTranslate, Quantization,
+    NoteColorType, NoteDisplayMetrics, Quantization,
     ReceptorGlowBehavior, ReceptorIdleGlow, ReceptorPulse, ReceptorReverseBehavior,
     ReceptorStepBehavior, ReceptorStepBehaviors,
 };
 use crate::{actor, compiled, itg, model, receptor};
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Index;
@@ -713,28 +713,20 @@ pub fn default_tap_explosions<T: Clone>(
 
 #[must_use]
 pub fn itg_is_common_fallback_hold_explosion_key(texture_key: &str) -> bool {
-    contains_ascii_case_insensitive(
-        texture_key,
+    deadlib_text::contains_ignore_ascii_case(
+        texture_key.as_bytes(),
         b"noteskins/common/common/fallback hold explosion",
     )
 }
 
 #[must_use]
 pub fn itg_is_common_noteskin_key(texture_key: &str) -> bool {
-    contains_ascii_case_insensitive(texture_key, b"noteskins/common/common/")
+    deadlib_text::contains_ignore_ascii_case(texture_key.as_bytes(), b"noteskins/common/common/")
 }
 
 #[must_use]
 pub fn itg_roll_explosion_should_use_hold(roll_key: &str, hold_key: &str) -> bool {
     itg_is_common_fallback_hold_explosion_key(roll_key) && !itg_is_common_noteskin_key(hold_key)
-}
-
-#[inline]
-fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|candidate| candidate.eq_ignore_ascii_case(needle))
 }
 
 pub fn itg_roll_explosion_commands(
@@ -1343,7 +1335,7 @@ pub fn itg_apply_child_actor_commands<T>(
             let mut parents: Vec<HashMap<String, String>> = sprite
                 .commands
                 .get(actor::ITG_PARENT_COMMANDS)
-                .and_then(|value| serde_json::from_str(value).ok())
+                .and_then(|value| deadlib_serialize::json::decode_str(value).ok())
                 .unwrap_or_default();
             let mut parent = HashMap::new();
             for commands in command_sets {
@@ -1357,7 +1349,7 @@ pub fn itg_apply_child_actor_commands<T>(
                 parents.push(parent);
                 sprite.commands.insert(
                     actor::ITG_PARENT_COMMANDS.into(),
-                    serde_json::to_string(&parents).expect("actor commands serialize"),
+                    deadlib_serialize::json::to_string(&parents),
                 );
             }
         } else {
@@ -1514,7 +1506,7 @@ pub fn itg_resolve_model_decl<T>(
         Some(expr) => {
             let path = itg::resolve_texture_expr(data, expr, arg0_path);
             if path.is_none() {
-                log::warn!("noteskin model '{button} {element}' could not resolve {name}={expr}");
+                deadlib_log::warn!("noteskin model '{button} {element}' could not resolve {name}={expr}");
             }
             path
         }
@@ -1563,7 +1555,7 @@ pub fn itg_resolve_model_decl<T>(
     }
 
     if model_decl.meshes_expr.is_some() || model_decl.materials_expr.is_some() {
-        log::warn!(
+        deadlib_log::warn!(
             "noteskin model '{}' for '{button} {element}' could not load declared materials '{}'",
             model_path.display(),
             materials_path.display()
@@ -1574,7 +1566,7 @@ pub fn itg_resolve_model_decl<T>(
     // Retain the legacy Texture-only sprite declaration, without reopening a
     // failed mesh/material pair through the single-file model loader.
     let Some(model_texture) = model::itg_resolve_model_texture_path(data, &materials_path) else {
-        log::warn!(
+        deadlib_log::warn!(
             "noteskin model '{}' for '{button} {element}' did not resolve a texture fallback",
             model_path.display()
         );
@@ -1706,7 +1698,7 @@ pub fn itg_resolve_actor_file_compiled<T>(
     mut resolve_element: impl FnMut(&str, &str, &mut HashSet<String>) -> Vec<ItgResolvedSprite<T>>,
 ) -> Vec<ItgResolvedSprite<T>> {
     if depth > compiled::ACTOR_FILE_RECURSION_MAX_DEPTH {
-        log::warn!(
+        deadlib_log::warn!(
             "noteskin lua file recursion depth exceeded at '{}' for '{button} {element}'",
             path.display()
         );
@@ -1733,7 +1725,7 @@ pub fn itg_resolve_actor_file_compiled<T>(
 
     let path_key = compiled::actor_file_visit_key(path);
     if !visiting.insert(path_key.clone()) {
-        log::warn!(
+        deadlib_log::warn!(
             "noteskin lua file recursion loop detected at '{}' for '{button} {element}'",
             path.display()
         );
@@ -1743,7 +1735,7 @@ pub fn itg_resolve_actor_file_compiled<T>(
     let Some(mut decl) =
         compiled_actors.decl_for_path(&data.search_dirs, path, Some(button), color)
     else {
-        log::warn!("compiled noteskin actors are missing '{}'", path.display());
+        deadlib_log::warn!("compiled noteskin actors are missing '{}'", path.display());
         visiting.remove(&path_key);
         return Vec::new();
     };
@@ -1933,13 +1925,13 @@ pub fn itg_resolve_actor_sprites_inner_compiled<T>(
     mut apply_loader_command: impl FnMut(&mut [ItgResolvedSprite<T>], Option<&str>),
 ) -> Vec<ItgResolvedSprite<T>> {
     if depth > compiled::ACTOR_RECURSION_MAX_DEPTH {
-        log::warn!("noteskin lua actor recursion depth exceeded at '{button} {element}'");
+        deadlib_log::warn!("noteskin lua actor recursion depth exceeded at '{button} {element}'");
         return Vec::new();
     }
 
     let visit_key = compiled::actor_visit_key(button, element);
     if !visiting.insert(visit_key.clone()) {
-        log::warn!("noteskin lua actor recursion loop detected at '{button} {element}'");
+        deadlib_log::warn!("noteskin lua actor recursion loop detected at '{button} {element}'");
         return Vec::new();
     }
 
@@ -2737,7 +2729,7 @@ fn itg_noteskin_runtime_selected<T: Clone>(
     data: &itg::NoteskinData,
     style: crate::Style,
     compiled: &compiled::CompiledLoader,
-    note_display_metrics: NoteDisplayMetrics,
+    mut note_display_metrics: NoteDisplayMetrics,
     animation_is_beat_based: bool,
     columns: ItgRuntimeColumns<T>,
     mut resolve_sprites: impl FnMut(&str, &str) -> Vec<ItgResolvedSprite<T>>,
@@ -2942,6 +2934,10 @@ fn itg_noteskin_runtime_selected<T: Clone>(
         Vec::new()
     };
     let column_xs = crate::parts::itg_column_xs(style.num_cols);
+    note_display_metrics.update_part_animations(|_, mut animation| {
+        animation.beat_based = animation_is_beat_based;
+        animation
+    });
 
     NoteskinRuntime {
         notes,
@@ -2971,7 +2967,6 @@ fn itg_noteskin_runtime_selected<T: Clone>(
         column_xs,
         note_display_metrics,
         custom_parts: SkinParts::default(),
-        part_animation_is_beat_based: [animation_is_beat_based; crate::NOTE_ANIM_PART_COUNT],
         hold_let_go_gray_percent,
     }
 }
@@ -3185,7 +3180,6 @@ pub struct NoteskinRuntime<T> {
     /// Components replaced after loading. Tap-backed heads in a mixed skin must
     /// use the selected arrows' metrics, not the hold provider's texture layout.
     pub custom_parts: SkinParts,
-    pub part_animation_is_beat_based: [bool; crate::NOTE_ANIM_PART_COUNT],
     pub note_display_metrics: NoteDisplayMetrics,
 }
 
@@ -3352,13 +3346,18 @@ impl<T: Clone> NoteskinRuntime<T> {
             ],
             _ => &[],
         };
+        if !metrics.is_empty() {
+            self.note_display_metrics.update_part_animations(|part, animation| {
+                if metrics.contains(&part) {
+                    source.note_display_metrics.part_animation(part)
+                } else {
+                    animation
+                }
+            });
+        }
         for &part in metrics {
-            let index = part as usize;
-            self.part_animation_is_beat_based[index] = source.part_animation_is_beat_based[index];
-            self.note_display_metrics.part_animation[index] =
-                source.note_display_metrics.part_animation[index];
-            self.note_display_metrics.part_texture_translate[index] =
-                source.note_display_metrics.part_texture_translate[index];
+            self.note_display_metrics
+                .copy_part_texture_translate(part, &source.note_display_metrics);
         }
     }
 }
@@ -3527,15 +3526,9 @@ impl<T> NoteskinRuntime<T> {
         song_beat: f32,
         note_beat: f32,
     ) -> f32 {
-        let anim = self.note_display_metrics.part_animation[part as usize];
-        part_uv_phase_inner(
-            song_seconds,
-            song_beat,
-            note_beat,
-            anim.length,
-            anim.vivid,
-            self.part_animation_is_beat_based[part as usize],
-        )
+        self.note_display_metrics
+            .sample_part_animation_phase(part, song_seconds, song_beat)
+            .preview_phase(note_beat)
     }
 
     #[inline(always)]
@@ -3574,8 +3567,18 @@ impl<T> NoteskinRuntime<T> {
         note_beat: f32,
         is_addition: bool,
     ) -> [f32; 2] {
-        let metrics = self.note_display_metrics.part_texture_translate[part as usize];
-        part_uv_translation_inner(note_beat, metrics, is_addition)
+        let metrics = self.note_display_metrics.part_texture_translate(part);
+        let quantization_idx = if metrics.note_color_type == NoteColorType::Denominator {
+            beat_to_note_type_index(note_beat)
+        } else {
+            0
+        };
+        self.note_display_metrics.part_uv_translation_for_quantization(
+            part,
+            note_beat,
+            quantization_idx,
+            is_addition,
+        )
     }
 
     #[inline(always)]
@@ -3636,93 +3639,15 @@ pub fn bright_tap_explosion_key(window: &str) -> Option<&'static str> {
     }
 }
 
-#[inline(always)]
-fn part_uv_phase_inner(
-    song_seconds: f32,
-    song_beat: f32,
-    note_beat: f32,
-    length: f32,
-    vivid: bool,
-    beat_based: bool,
-) -> f32 {
-    let length = length.max(1e-6);
-    let clock = if beat_based { song_beat } else { song_seconds };
-    let mut phase = clock.rem_euclid(length) / length;
-    if vivid {
-        let note_fraction = note_beat.rem_euclid(1.0);
-        let vivid_interval = 1.0 / length;
-        let vivid_offset = (note_fraction / vivid_interval).floor() * vivid_interval;
-        phase = (phase + vivid_offset).rem_euclid(1.0);
-    }
-    phase
-}
-
-#[inline(always)]
-fn part_uv_translation_inner(
-    note_beat: f32,
-    metrics: NotePartTextureTranslate,
-    is_addition: bool,
-) -> [f32; 2] {
-    let count = metrics.note_color_count.max(1);
-    let countf = count as f32;
-    let color = match metrics.note_color_type {
-        NoteColorType::Denominator => {
-            let note_type = beat_to_note_type_index(note_beat) as f32;
-            note_type.clamp(0.0, (count - 1) as f32)
-        }
-        NoteColorType::Progress => integral_color_remainder((note_beat * countf).ceil(), count),
-        NoteColorType::ProgressAlternate => {
-            let mut scaled = note_beat * countf;
-            let in_fast_integer_range =
-                scaled.is_finite() && scaled.abs() < 9_223_372_036_854_775_808.0;
-            let is_integer = if in_fast_integer_range {
-                scaled == scaled.trunc()
-            } else {
-                scaled - (scaled as i64 as f32) == 0.0
-            };
-            if is_integer {
-                scaled += countf - 1.0;
-            }
-            integral_color_remainder(scaled.ceil(), count)
-        }
-    };
-    let add = if is_addition {
-        metrics.addition_offset
-    } else {
-        [0.0, 0.0]
-    };
-    [
-        metrics.note_color_spacing[0].mul_add(color, add[0]),
-        metrics.note_color_spacing[1].mul_add(color, add[1]),
-    ]
-}
-
-#[inline(always)]
-fn integral_color_remainder(value: f32, count: i32) -> f32 {
-    if value == 0.0 {
-        return value;
-    }
-    if count <= 16_777_216 && value >= i32::MIN as f32 && value < 2_147_483_648.0 {
-        let remainder = (value as i32) % count;
-        if remainder == 0 && value.is_sign_negative() {
-            -0.0
-        } else {
-            remainder as f32
-        }
-    } else {
-        value % count as f32
-    }
-}
-
 const NOTE_TYPE_BY_48TH: [u8; 48] = [
     0, 8, 8, 7, 6, 8, 5, 8, 4, 7, 8, 8, 3, 8, 8, 7, 2, 8, 5, 8, 6, 7, 8, 8, 1, 8, 8, 7, 6, 8, 5, 8,
     2, 7, 8, 8, 3, 8, 8, 7, 4, 8, 5, 8, 6, 7, 8, 8,
 ];
 
 #[inline(always)]
-fn beat_to_note_type_index(beat: f32) -> i32 {
+fn beat_to_note_type_index(beat: f32) -> u8 {
     let row = (beat * 48.0).round() as i32;
-    i32::from(NOTE_TYPE_BY_48TH[row.rem_euclid(48) as usize])
+    NOTE_TYPE_BY_48TH[row.rem_euclid(48) as usize]
 }
 
 #[cfg(test)]
@@ -3758,7 +3683,7 @@ mod tests {
         ReceptorPulse, ReceptorReverseBehavior, ReceptorStepBehavior, ReceptorStepBehaviors, Style,
         TweenType, actor, compiled, itg,
     };
-    use smallvec::SmallVec;
+    use deadlib_collection::SmallVec;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
@@ -6379,18 +6304,24 @@ Meshes: 2
     #[test]
     fn noteskin_runtime_samples_uv_phase_and_translation() {
         let mut metrics = NoteDisplayMetrics::default();
-        metrics.part_animation[NoteAnimPart::Tap as usize] = NotePartAnimation {
-            length: 2.0,
-            vivid: false,
-        };
-        metrics.part_texture_translate[NoteAnimPart::Tap as usize] = NotePartTextureTranslate {
-            addition_offset: [1.0, 2.0],
-            note_color_spacing: [0.25, 0.5],
-            note_color_count: 8,
-            ..NotePartTextureTranslate::default()
-        };
+        metrics.set_part_animation(
+            NoteAnimPart::Tap,
+            NotePartAnimation {
+                length: 2.0,
+                beat_based: true,
+                vivid: false,
+            },
+        );
+        metrics.set_part_texture_translate(
+            NoteAnimPart::Tap,
+            NotePartTextureTranslate {
+                addition_offset: [1.0, 2.0],
+                note_color_spacing: [0.25, 0.5],
+                note_color_count: 8,
+                ..NotePartTextureTranslate::default()
+            },
+        );
         let runtime = NoteskinRuntime {
-            part_animation_is_beat_based: [true; crate::NOTE_ANIM_PART_COUNT],
             note_display_metrics: metrics,
             ..empty_runtime()
         };
@@ -6463,7 +6394,6 @@ Meshes: 2
             hold: HoldVisuals::default(),
             roll: HoldVisuals::default(),
             custom_parts: SkinParts::default(),
-            part_animation_is_beat_based: [false; crate::NOTE_ANIM_PART_COUNT],
             note_display_metrics: NoteDisplayMetrics::default(),
         }
     }
@@ -6472,10 +6402,21 @@ Meshes: 2
     fn mixed_head_fallback_uses_arrow_metrics_per_state() {
         use super::SkinPart;
         let mut source = empty_runtime();
-        let tap = NoteAnimPart::Tap as usize;
-        source.note_display_metrics.part_animation[tap].length = 4.0;
-        source.part_animation_is_beat_based[tap] = true;
-        source.note_display_metrics.part_texture_translate[tap].note_color_spacing = [0.0, 0.125];
+        source.note_display_metrics.set_part_animation(
+            NoteAnimPart::Tap,
+            NotePartAnimation {
+                length: 4.0,
+                beat_based: true,
+                vivid: false,
+            },
+        );
+        source.note_display_metrics.set_part_texture_translate(
+            NoteAnimPart::Tap,
+            NotePartTextureTranslate {
+                note_color_spacing: [0.0, 0.125],
+                ..Default::default()
+            },
+        );
         for changed in [
             SkinPart::Arrows,
             SkinPart::HoldActive,
@@ -6532,8 +6473,14 @@ Meshes: 2
         source.hold_columns = vec![source.hold.clone()];
         source.mines = vec![Some(Slot(9))];
         source.mine_layers = vec![Arc::from([Slot(9), Slot(10), Slot(12), Slot(13), Slot(14)])];
-        source.note_display_metrics.part_animation[NoteAnimPart::Tap as usize].length = 4.0;
-        source.part_animation_is_beat_based[NoteAnimPart::Tap as usize] = true;
+        source.note_display_metrics.set_part_animation(
+            NoteAnimPart::Tap,
+            NotePartAnimation {
+                length: 4.0,
+                beat_based: true,
+                vivid: false,
+            },
+        );
         base.apply_part(&source, SkinPart::Arrows);
         base.apply_part(&source, SkinPart::HoldActive);
         base.apply_part(&source, SkinPart::Mines);
@@ -6541,7 +6488,7 @@ Meshes: 2
         assert_eq!(base.column_xs, [-96, -32, 32, 96]);
         assert_eq!(base.note_layers[0].as_ref(), [Slot(4), Slot(5)]);
         assert_eq!(
-            base.note_display_metrics.part_animation[NoteAnimPart::Tap as usize].length,
+            base.note_display_metrics.part_animation(NoteAnimPart::Tap).length,
             4.0
         );
         assert_eq!(
@@ -6549,6 +6496,9 @@ Meshes: 2
             0.25,
             "the arrows retain their provider's beat clock"
         );
+        let phases = base.note_display_metrics.sample_animation_phases(0.5, 1.0);
+        assert_eq!(phases[NoteAnimPart::Tap as usize].phase_for_note(0.0), 0.25);
+        assert_eq!(phases[NoteAnimPart::Mine as usize].phase_for_note(0.0), 0.5);
         let hold = base.hold_visuals_for_col(0, false);
         assert_eq!(hold.body_active, Some(Slot(7)));
         assert_eq!(hold.body_inactive, Some(Slot(3)));

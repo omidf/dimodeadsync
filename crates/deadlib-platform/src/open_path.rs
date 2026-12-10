@@ -94,7 +94,7 @@ fn spawn_reveal(target: &Path, _original: &Path) -> std::io::Result<()> {
     target_os = "freebsd"
 )))]
 fn spawn_reveal(_target: &Path, _original: &Path) -> std::io::Result<()> {
-    log::warn!("open_path::reveal is not implemented for this platform");
+    deadlib_log::warn!("open_path::reveal is not implemented for this platform");
     Ok(())
 }
 
@@ -116,7 +116,7 @@ fn spawn_cmd(mut cmd: std::process::Command) -> std::io::Result<()> {
     match cmd.spawn() {
         Ok(_child) => Ok(()),
         Err(e) => {
-            log::warn!("failed to spawn file-explorer command: {e}");
+            deadlib_log::warn!("failed to spawn file-explorer command: {e}");
             Err(e)
         }
     }
@@ -137,7 +137,7 @@ mod tests {
     fn resolve_target_returns_parent_for_existing_file() {
         let tmp = std::env::temp_dir();
         let file = tmp.join(format!(
-            "deadsync-open-path-test-{}.tmp",
+            "deadlib-open-path-test-{}.tmp",
             std::process::id()
         ));
         fs::write(&file, b"x").expect("write tmp file");
@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn resolve_target_returns_path_for_nonexistent() {
-        let tmp = std::env::temp_dir().join("deadsync-this-does-not-exist-xyz");
+        let tmp = std::env::temp_dir().join("deadlib-this-does-not-exist-xyz");
         assert_eq!(resolve_target(&tmp), tmp);
     }
 }

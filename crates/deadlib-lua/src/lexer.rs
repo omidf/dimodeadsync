@@ -118,7 +118,7 @@ impl Kind {
     pub(crate) fn try_label(self) -> Result<Vec<u8>, crate::Error> {
         use crate::memory::fallible::{self, SliceExt};
         if let Self::Byte(byte) = self {
-            return if crate::locale::class(byte, b'c') {
+            return if crate::locale::is_control(byte) {
                 Ok(fallible::format(format_args!("char({byte})"))?.into_bytes())
             } else {
                 fallible::vec([byte])
@@ -130,12 +130,128 @@ impl Kind {
     }
 }
 
+/// Ordinary tokens borrow offsets in the source retained by the loader.
+/// Escaped and synthesized text owns the bytes the compiler will read.
+#[derive(Debug)]
+pub(crate) enum Lexeme {
+    Source {
+        start: u32,
+        end: u32,
+        /// One-based identity in the parser's per-function constant pool.
+        string_id: u32,
+    },
+    Owned(Text),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LexemeView<'a> {
+    // An owned spelling uses the pointer niche instead of a separate
+    // discriminator. Both forms have the same direct constant-slot field.
+    owned: Option<&'a Text>,
+    start: u32,
+    end: u32,
+    string_id: u32,
+}
+impl<'a> LexemeView<'a> {
+    pub(crate) fn source(start: u32, end: u32, string_id: u32) -> Self {
+        Self {
+            owned: None,
+            start,
+            end,
+            string_id,
+        }
+    }
+    pub(crate) fn owned(text: &'a Text, string_id: u32) -> Self {
+        Self {
+            owned: Some(text),
+            start: 0,
+            end: 0,
+            string_id,
+        }
+    }
+    pub(crate) fn owned_text(self) -> Option<&'a Text> {
+        self.owned
+    }
+    pub(crate) fn source_span(self) -> (u32, u32) {
+        debug_assert!(self.owned.is_none());
+        (self.start, self.end)
+    }
+    pub(crate) fn bytes(self, input: &'a [u8]) -> &'a [u8] {
+        if let Some(text) = self.owned {
+            text
+        } else {
+            &input[self.start as usize..self.end as usize]
+        }
+    }
+    pub(crate) fn string_slot(self) -> Option<usize> {
+        self.string_id.checked_sub(1).map(|id| id as usize)
+    }
+}
+impl<'a> From<&'a Lexeme> for LexemeView<'a> {
+    fn from(text: &'a Lexeme) -> Self {
+        match text {
+            Lexeme::Source {
+                start,
+                end,
+                string_id,
+            } => Self::source(*start, *end, *string_id),
+            Lexeme::Owned(text) => Self::owned(text, 0),
+        }
+    }
+}
+
+impl Default for Lexeme {
+    fn default() -> Self {
+        Self::Source {
+            start: 0,
+            end: 0,
+            string_id: 0,
+        }
+    }
+}
+
+impl Lexeme {
+    fn source(input: &[u8], start: usize, end: usize) -> Result<Self, crate::Error> {
+        Ok(if let Ok(end) = u32::try_from(end) {
+            Self::Source {
+                start: start as u32,
+                end,
+                string_id: 0,
+            }
+        } else {
+            Self::Owned(Text::new(&input[start..end])?)
+        })
+    }
+
+    pub(crate) fn bytes<'a>(&'a self, input: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Source { start, end, .. } => &input[*start as usize..*end as usize],
+            Self::Owned(text) => text,
+        }
+    }
+
+    pub(crate) fn set_string_slot(&mut self, slot: u32) {
+        if let Self::Source { string_id, .. } = self {
+            *string_id = slot.checked_add(1).unwrap_or(0);
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Source { .. } => 0,
+            Self::Owned(text) => text.heap_bytes(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Token {
     pub kind: Kind,
     pub line: u32,
     pub end_line: u32,
-    pub text: Text,
+    /// Assigned by the parser when interning a name token.
+    pub symbol: u32,
+    pub text: Lexeme,
     pub number: f64,
 }
 
@@ -145,33 +261,56 @@ impl Default for Token {
             kind: Kind::Eof,
             line: 0,
             end_line: 0,
-            text: Text::default(),
+            symbol: 0,
+            text: Lexeme::default(),
             number: 0.0,
         }
     }
 }
 
 mod scanner;
-pub(crate) use scanner::Scanner;
+pub(crate) use scanner::{ClosedTokens, DirectScanner, DirectToken, Scanner, keyword};
 
-pub(crate) fn parse_number(bytes: &[u8]) -> Option<f64> {
+pub(crate) fn short_decimal_integer(bytes: &[u8]) -> Option<f64> {
     // Every decimal integer with at most 15 digits is exactly representable
     // as binary64, including ones with leading zeroes.
-    if !bytes.is_empty() && bytes.len() <= 15 && bytes[0].is_ascii_digit() {
-        let mut integer = 0u64;
-        let mut all_digits = true;
-        for &byte in bytes {
-            if !byte.is_ascii_digit() {
-                all_digits = false;
-                break;
-            }
-            integer = integer * 10 + u64::from(byte - b'0');
-        }
-        if all_digits {
-            return Some(integer as f64);
-        }
+    if !(1..=15).contains(&bytes.len()) {
+        return None;
     }
-    let bytes = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
+    let (mut integer, tail) = if let Some((head, tail)) = bytes.split_first_chunk::<8>() {
+        let word = u64::from_le_bytes(*head);
+        let digits = word.wrapping_sub(0x3030_3030_3030_3030);
+        // In the first invalid lane, either subtracting '0' or adding 0x46
+        // sets the high bit. Valid lower lanes cannot borrow or carry into it.
+        if (digits | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080 != 0 {
+            return None;
+        }
+        let pairs = (digits * 10 + (digits >> 8)) & 0x00ff_00ff_00ff_00ff;
+        let quads = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
+        ((quads & 0xffff) * 10_000 + (quads >> 32), tail)
+    } else {
+        (0, bytes)
+    };
+    for &byte in tail {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        integer = integer * 10 + u64::from(digit);
+    }
+    Some(integer as f64)
+}
+
+pub(crate) fn parse_number(bytes: &[u8]) -> Option<f64> {
+    if let Some(integer) = short_decimal_integer(bytes) {
+        return Some(integer);
+    }
+    let nul = if bytes.len() < 32 {
+        bytes.iter().position(|&b| b == 0)
+    } else {
+        crate::pattern::find_byte(bytes, 0)
+    };
+    let bytes = &bytes[..nul.unwrap_or(bytes.len())];
     let text = std::str::from_utf8(bytes)
         .ok()?
         .trim_matches(|c: char| matches!(c, '\t'..='\r' | ' '));
@@ -184,6 +323,13 @@ pub(crate) fn parse_number(bytes: &[u8]) -> Option<f64> {
         .strip_prefix("0x")
         .or_else(|| unsigned.strip_prefix("0X"))
     {
+        let hex = if hex.len() >= 64 && hex.as_bytes()[0] == b'0' {
+            // Keep one digit so an all-zero mantissa still parses as a number.
+            let padding = crate::pattern::byte_run(hex.as_bytes(), b'0') - 1;
+            &hex[padding..]
+        } else {
+            hex
+        };
         // Retain 64 significant bits plus a sticky bit, then round once to binary64.
         let (digits, exp) = if let Some((a, b)) = hex.split_once(['p', 'P']) {
             (a, b.parse::<i32>().ok()?)
@@ -216,13 +362,19 @@ pub(crate) fn parse_number(bytes: &[u8]) -> Option<f64> {
         let value = (bits as f64) * 2f64.powi(exp.saturating_add(skipped));
         return Some(if negative { -value } else { value });
     }
+    if unsigned.len() >= 64 && unsigned.starts_with("00000000") {
+        // Keep one digit before any decimal point or exponent.
+        let start = crate::pattern::byte_run(unsigned.as_bytes(), b'0') - 1;
+        let magnitude: f64 = unsigned[start..].parse().ok()?;
+        return Some(if negative { -magnitude } else { magnitude });
+    }
     // Rust accepts NaN/inf for runtime conversions; source numerals always start with a digit.
     text.parse().ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_number;
+    use super::{parse_number, short_decimal_integer};
 
     #[test]
     fn short_decimal_integers_match_binary64_parsing_at_every_length() {
@@ -286,6 +438,43 @@ mod tests {
                 expected.map(f64::to_bits),
                 "{input:?}"
             );
+        }
+    }
+
+    #[test]
+    fn decimal_integer_checks_every_byte_in_the_word() {
+        for lane in 0..8 {
+            for byte in u8::MIN..=u8::MAX {
+                let mut input = *b"876543210123456";
+                input[lane] = byte;
+                let expected = std::str::from_utf8(&input)
+                    .ok()
+                    .and_then(|text| text.parse::<u64>().ok())
+                    .filter(|_| byte.is_ascii_digit())
+                    .map(|number| number as f64);
+                assert_eq!(short_decimal_integer(&input), expected, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hexadecimal_padding_keeps_zero_signs_exponents_and_invalid_tails() {
+        for len in [63, 64, 65, 4096] {
+            let zeros = "0".repeat(len);
+            for (suffix, expected) in [
+                ("", Some(-0.0)),
+                ("2AP2", Some(-168.0)),
+                ("p-8", Some(-0.0)),
+                ("p", None),
+                ("z", None),
+            ] {
+                let input = format!("-0x{zeros}{suffix}");
+                assert_eq!(
+                    parse_number(input.as_bytes()).map(f64::to_bits),
+                    expected.map(f64::to_bits),
+                    "{len} zeros before {suffix:?}"
+                );
+            }
         }
     }
 }

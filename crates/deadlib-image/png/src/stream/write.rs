@@ -1,10 +1,13 @@
 use super::encode_rows::Rows;
 use crate::{
-    ChunkPosition, EncodeOptions, Error, Image, Png,
-    checksum::Crc32,
-    codec::{SIGNATURE, ancillary_writable, transparency_bytes, validate_encoding},
+    ChunkPosition, ColorType, EncodeOptions, Error, Filter, Png,
+    codec::{Header, SIGNATURE, ancillary_writable, validate_encoding, write_transparency},
     reserve,
-    zlib::{Deflater, StreamStatus},
+    scanline::{ImageView, SampleView},
+};
+use deadlib_compress::{
+    checksum::Crc32,
+    zlib::{Deflater, StreamStatus, png_zero_run},
 };
 use std::io::{self, Write};
 
@@ -69,8 +72,8 @@ fn ancillary(out: &mut impl Write, png: &Png, position: ChunkPosition) -> Result
 struct Compressed<'a, W> {
     writer: &'a mut Count<W>,
     sequence: Option<&'a mut u32>,
-    encoder: Deflater,
-    output: Vec<u8>,
+    encoder: &'a mut Deflater,
+    output: &'a mut Vec<u8>,
     have: usize,
 }
 impl<'a, W: Write> Compressed<'a, W> {
@@ -78,15 +81,37 @@ impl<'a, W: Write> Compressed<'a, W> {
         writer: &'a mut Count<W>,
         sequence: Option<&'a mut u32>,
         options: &EncodeOptions,
+        rows: &Rows<'_>,
+        output: &'a mut Vec<u8>,
+        encoder: &'a mut Option<Deflater>,
     ) -> Result<Self, Error> {
-        let capacity = options.idat_chunk_size.min(65536);
-        let mut output = Vec::new();
-        reserve(&mut output, capacity)?;
-        output.resize(capacity, 0);
+        let encoder = match encoder {
+            Some(encoder) => {
+                encoder.reset();
+                encoder
+            }
+            None => {
+                let adaptive = options.filter == Filter::Adaptive;
+                let depth = rows.bit_depth();
+                let filtered_bytes = rows.filtered_size()?;
+                let mut capacity = options.idat_chunk_size.min(65536);
+                if png_zero_run(options.compression, adaptive, depth) {
+                    capacity = capacity.min(filtered_bytes.saturating_add(64));
+                }
+                reserve(output, capacity)?;
+                output.resize(capacity, 0);
+                encoder.insert(Deflater::for_png(
+                    options.compression,
+                    adaptive,
+                    depth,
+                    filtered_bytes,
+                )?)
+            }
+        };
         Ok(Self {
             writer,
             sequence,
-            encoder: Deflater::new(options.compression)?,
+            encoder,
             output,
             have: 0,
         })
@@ -108,23 +133,44 @@ impl<'a, W: Write> Compressed<'a, W> {
         self.have = 0;
         Ok(())
     }
-    fn pump(&mut self, mut input: &[u8], finish: bool) -> Result<(), Error> {
+    fn pump(&mut self, input: &[u8], finish: bool) -> Result<(), Error> {
+        self.pump_input(Some(input), input.len(), finish)
+    }
+    fn pump_zeros(&mut self, len: usize) -> Result<(), Error> {
+        self.pump_input(None, len, false)
+    }
+    fn pump_input(
+        &mut self,
+        mut input: Option<&[u8]>,
+        mut len: usize,
+        finish: bool,
+    ) -> Result<(), Error> {
         loop {
-            let p = self
-                .encoder
-                .process(input, &mut self.output[self.have..], finish)?;
-            input = &input[p.consumed..];
+            let output = &mut self.output[self.have..];
+            let p = match input {
+                Some(bytes) => self.encoder.process(bytes, output, finish)?,
+                None => self.encoder.process_zeros(len, output)?,
+            };
             self.have += p.written;
             if self.have == self.output.len() {
                 self.flush()?;
             }
             match p.status {
-                StreamStatus::NeedInput if !finish && input.is_empty() => return Ok(()),
-                StreamStatus::Done if finish && input.is_empty() => {
+                StreamStatus::NeedInput if !finish => {
+                    debug_assert_eq!(p.consumed, len);
+                    return Ok(());
+                }
+                StreamStatus::Done if finish => {
+                    debug_assert_eq!(p.consumed, len);
                     self.flush()?;
                     return Ok(());
                 }
-                StreamStatus::NeedOutput => (),
+                StreamStatus::NeedOutput => {
+                    if let Some(bytes) = &mut input {
+                        *bytes = &bytes[p.consumed..];
+                    }
+                    len -= p.consumed;
+                }
                 _ => return Err(Error::Invalid("deflater progress")),
             }
         }
@@ -135,21 +181,29 @@ impl<'a, W: Write> Compressed<'a, W> {
 }
 fn image<W: Write>(
     writer: &mut Count<W>,
-    image: &Image,
+    rows: &mut Rows<'_>,
     options: &EncodeOptions,
     sequence: Option<&mut u32>,
+    output: &mut Vec<u8>,
+    encoder: &mut Option<Deflater>,
 ) -> Result<usize, Error> {
-    let mut rows = Rows::new(image, options.interlaced, options.filter)?;
-    let mut compressed = Compressed::new(writer, sequence, options)?;
-    let mut peak = compressed.memory_bytes();
+    let mut compressed = Compressed::new(writer, sequence, options, rows, output, encoder)?;
     while let Some(row) = rows.next_row()? {
-        compressed.pump(row, false)?;
-        peak = peak.max(
-            compressed
-                .memory_bytes()
-                .saturating_add(rows.memory_bytes()),
-        );
+        if row.zero {
+            let prefix = usize::from(row.bytes[0] != 0);
+            if prefix != 0 {
+                compressed.pump(&row.bytes[..prefix], false)?;
+            }
+            compressed.pump_zeros(row.bytes.len() - prefix)?;
+        } else {
+            compressed.pump(row.bytes, false)?;
+        }
     }
+    // Capacity only grows while rows are processed. Measure it at the last
+    // row, before flushing the final deflate block.
+    let peak = compressed
+        .memory_bytes()
+        .saturating_add(rows.memory_bytes());
     compressed.pump(&[], true)?;
     Ok(peak)
 }
@@ -172,9 +226,7 @@ pub fn encode_writer(
     if !png.palette.is_empty() {
         chunk(&mut out, b"PLTE", &[png.palette.as_flattened()])?;
     }
-    if let Some(bytes) = transparency_bytes(png) {
-        chunk(&mut out, b"tRNS", &[&bytes])?;
-    }
+    write_transparency(png, |bytes| chunk(&mut out, b"tRNS", &[bytes]))?;
     ancillary(&mut out, png, ChunkPosition::BeforeData)?;
     if let Some(a) = &png.animation {
         let mut control = [0; 8];
@@ -185,7 +237,17 @@ pub fn encode_writer(
             chunk(&mut out, b"fcTL", &[&a.frames[0].control.wire(0)])?;
         }
     }
-    let mut peak = image(&mut out, &png.image, options, None)?;
+    let mut output = Vec::new();
+    let mut encoder = None;
+    let mut rows = Rows::new(&png.image, options.interlaced, options.filter)?;
+    let mut peak = image(
+        &mut out,
+        &mut rows,
+        options,
+        None,
+        &mut output,
+        &mut encoder,
+    )?;
     if let Some(a) = &png.animation {
         let mut sequence = u32::from(a.default_is_frame);
         for frame in &a.frames[usize::from(a.default_is_frame)..] {
@@ -198,10 +260,58 @@ pub fn encode_writer(
                 .image
                 .as_ref()
                 .ok_or(Error::Invalid("missing APNG frame"))?;
-            peak = peak.max(image(&mut out, pixels, options, Some(&mut sequence))?);
+            rows.reuse_for_writer(pixels)?;
+            peak = peak.max(image(
+                &mut out,
+                &mut rows,
+                options,
+                Some(&mut sequence),
+                &mut output,
+                &mut encoder,
+            )?);
         }
     }
     ancillary(&mut out, png, ChunkPosition::AfterData)?;
+    chunk(&mut out, b"IEND", &[])?;
+    Ok(EncodeStats {
+        bytes_written: out.bytes,
+        peak_image_buffer_bytes: peak,
+    })
+}
+
+/// Encode a packed RGBA8 raster without copying the caller's pixels.
+pub fn encode_rgba8_writer(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    options: &EncodeOptions,
+    writer: impl Write,
+) -> Result<EncodeStats, Error> {
+    let header = Header {
+        width,
+        height,
+        color: ColorType::Rgba,
+        depth: 8,
+        interlaced: options.interlaced,
+    };
+    if width == 0 || height == 0 || width > 0x7fff_ffff || height > 0x7fff_ffff
+        || options.idat_chunk_size == 0 || options.idat_chunk_size > 0x7fff_ffff
+        || header.sample_bytes()? != pixels.len()
+    {
+        return Err(Error::Invalid("encoding dimensions, samples, or chunk size"));
+    }
+    let view = ImageView {
+        width,
+        height,
+        color_type: ColorType::Rgba,
+        bit_depth: 8,
+        samples: SampleView::U8(pixels),
+    };
+    let mut rows = Rows::from_view(view, options.interlaced, options.filter)?;
+    let mut out = Count { writer, bytes: 0 };
+    out.write_all(SIGNATURE)?;
+    chunk(&mut out, b"IHDR", &[&header.wire()])?;
+    let peak = image(&mut out, &mut rows, options, None, &mut Vec::new(), &mut None)?;
     chunk(&mut out, b"IEND", &[])?;
     Ok(EncodeStats {
         bytes_written: out.bytes,

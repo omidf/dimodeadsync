@@ -1,0 +1,17 @@
+[package]
+name = "deadlib-audio-analysis"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0"
+
+[dependencies]
+deadlib-audio-decode = { path = "../deadlib-audio-decode" }
+deadlib-audio-loudness = { path = "../deadlib-audio-loudness" }
+
+[dev-dependencies]
+ebur128 = "=0.1.11"
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
+
+inline_always = "allow"

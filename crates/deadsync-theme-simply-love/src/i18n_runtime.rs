@@ -1,5 +1,5 @@
 use deadsync_assets::language::LanguageBundle;
-use smallvec::SmallVec;
+use deadlib_collection::SmallVec;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -340,7 +340,7 @@ pub fn revision() -> u64 {
 mod tests {
     use super::*;
     use deadsync_assets::language::LanguageMap;
-    use rustc_hash::FxHashMap;
+    use deadlib_hash::FxHashMap;
 
     fn refresh_if_stale(
         snapshot: &mut LanguageSnapshot,

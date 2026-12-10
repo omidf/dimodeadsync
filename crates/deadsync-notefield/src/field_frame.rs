@@ -1,25 +1,34 @@
+use crate::holds::StaticHoldBodyPosition;
+use crate::note_layers::{NoteLayerPlan, TapLayers, select_tap_layers};
+use crate::notes::{compose_flat_note_layers, isolate_note_depth};
+use crate::noteskin_model::{
+    SlotCacheIndex, compose_plain_model_note, rotated_model_note_offset, scaled_note_layer_size,
+};
 use crate::transforms::{
-    attenuate_offset, beat_wave_offset, move_col_extra, visual_note_rotation_x, visual_note_rotation_y,
+    LaneTransformGeometry, appearance_note_alpha_is_identity, attenuate_offset, beat_wave_offset,
+    gameplay_lane_effect_params, gameplay_lane_y_offsets, gameplay_visual_effect_base,
+    lane_note_transform_with_geometry, move_col_extra, note_world_z_with_field_zoom,
+    note_x_offset_with_field_zoom_cached, visual_note_rotation_x, visual_note_rotation_y,
 };
 use crate::{
-    CapturedActorScratch, CapturedActorSource, HoldBodyCapRequest, HoldEntryPlanRequest,
-    HoldMeshScratch, HoldPathSample, LaneNoteTransformCache, MeasureComposeRequest,
-    MeasureLineMode, MineLayerRequest, ModelMeshCache, NoteAlphaParams, NoteLayerRequest,
-    NoteXParams, NotefieldCameraCache, NotefieldComposeRequest, NotefieldFeedbackFrameView,
-    PreparedNotefield, PreparedNotefieldNotes, VisualEffectParams,
-    appearance_note_alpha_glow_cached, compose_flat_mine_layers, compose_flat_note_layer,
-    compose_hold_body_caps, compose_measure_lines, compose_notefield_feedback,
-    fill_gameplay_lane_effects, fill_static_note_x_offsets, for_each_lane_index,
-    hold_entry_head_beat, hold_entry_plan, hold_overlaps_visible_window, hold_parts_for_note_type,
-    lane_hold_window_bounds_by_note_row_from_cursor, lane_note_transform_cache,
-    lane_window_bounds_by_note_row_from_cursor, mine_hides_after_resolution, mine_part,
-    note_appearance_cache, note_part_phase_cached, note_part_uv_translation_for_quantization,
-    note_world_z_cached, note_x_offset_cached as canonical_note_x_offset_cached, offset_center,
-    scale_sprite_to_arrow, share_actor_range, song_lua_note_model_draw, tap_part_for_note_type,
-    tap_replacement_head, visual_arrow_effect_zoom_cached, visual_hold_body_needs_z_buffer,
-    visual_hold_head_rotation_z_cached, visual_note_rotation_z_cached,
-    visual_use_legacy_hold_sprites,
+    CapturedActorScratch, CapturedActorSource, HoldBodyCapRequest, HoldEmitterState,
+    HoldEntryPlanRequest, HoldMeshScratch, HoldPathSample, LaneNoteTransformCache,
+    MeasureComposeRequest, MineLayerRequest, ModelMeshCache, NoteAlphaParams, NoteLayerRequest,
+    NotefieldCameraCache, NotefieldComposeRequest, NotefieldFeedbackFrameView, PreparedNotefield,
+    PreparedNotefieldNotes, VisualEffectParams, appearance_note_alpha_glow_cached,
+    compose_flat_mine_layers, compose_flat_note_layer, compose_hold_body_caps,
+    compose_measure_lines, compose_notefield_feedback,
+    for_each_lane_index, hold_entry_head_beat, hold_entry_plan, hold_overlaps_visible_window,
+    hold_parts_for_note_type, lane_hold_window_bounds_by_note_row_from_cursor,
+    lane_window_bounds_by_note_row_from_cursor,
+    mine_hides_after_resolution, mine_part, note_appearance_cache,
+    offset_center, scale_sprite_to_arrow, share_actor_range, song_lua_note_model_draw,
+    visual_arrow_effect_zoom_cached,
+    visual_hold_body_needs_z_buffer, visual_hold_head_rotation_z_cached,
+    visual_note_rotation_z_cached, visual_use_legacy_hold_sprites,
 };
+#[cfg(test)]
+use crate::lane_note_transform_cache;
 use deadlib_present::actors::{
     Actor, FlatDraw, FlatMeshVertices, SizeSpec, SpriteSource, TextAlign, TextAttributes,
     TextContent,
@@ -28,24 +37,110 @@ use deadlib_present::anim::EffectState;
 use deadlib_render_core::BlendMode;
 use deadsync_core::{input::MAX_COLS, note::NoteType};
 use deadsync_gameplay::{
-    AppearanceEffects, CompletedRowVisibility, VisualEffects, hold_head_render_flags,
+    AppearanceEffects, CompletedRowVisibility, GameplayProfileData, GameplayRuntimeState,
+    VisualEffects, hold_head_render_flags,
     song_lua_note_hidden,
 };
-use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteskinSlot};
-use deadsync_rules::note::HoldResult;
+use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteskinRuntime, NoteskinSlot};
+use deadsync_rules::note::{HoldResult, Note};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::timing::TimingData;
-use glam::Mat4 as Matrix4;
+use deadlib_math::Mat4 as Matrix4;
 use std::ops::Range;
 
 /// Borrowed runtime state needed by the canonical field presentation pass.
 ///
-/// The concrete theme resolves gameplay state into this fixed-size view;
-/// canonical notefield code owns all draw selection, placement, and ordering.
+/// Canonical notefield code owns all draw selection, placement, and ordering.
 #[derive(Clone, Copy, Debug)]
 pub struct NotefieldFieldFrameView<'a> {
     pub feedback: NotefieldFeedbackFrameView<'a>,
     pub completed_rows: CompletedRowVisibility<'a>,
+}
+
+/// Reusable notefield drawing state for one player, retained for the stage.
+pub struct NotefieldFieldScratch {
+    layout: crate::compose::NotefieldLayoutCache,
+    model_cache: ModelMeshCache,
+    hold_mesh: HoldMeshScratch,
+    capture: CapturedActorScratch,
+    hold_emitters: [HoldEmitterState; MAX_COLS],
+}
+
+impl NotefieldFieldScratch {
+    pub fn new<S: NoteskinSlot>(
+        columns: usize,
+        [field_capacity, hud_capacity]: [usize; 2],
+        skins: [Option<&NoteskinRuntime<S>>; 4],
+    ) -> Self {
+        Self {
+            layout: Default::default(),
+            model_cache: if columns == 0 || skins.iter().all(Option::is_none) {
+                ModelMeshCache::default()
+            } else {
+                ModelMeshCache::for_noteskins(skins)
+            },
+            hold_mesh: HoldMeshScratch::with_columns(columns),
+            capture: CapturedActorScratch::with_capacities(field_capacity, hud_capacity),
+            hold_emitters: [HoldEmitterState::default(); MAX_COLS],
+        }
+    }
+
+    pub fn prepare<'a, S>(
+        &mut self,
+        request: &'a NotefieldComposeRequest<'a, S>,
+    ) -> Option<PreparedNotefield<'a, S>> {
+        crate::compose::prepare_notefield_cached(request, Some(&mut self.layout))
+    }
+
+    pub fn hud_capture_scratch(&mut self) -> &mut CapturedActorScratch {
+        &mut self.capture
+    }
+
+    /// Sample the stage's feedback and render it with the same field and lane
+    /// geometry used for notes. Call after preparing the visible field.
+    pub fn compose<P, O, C, D, S, F>(
+        &mut self,
+        game: &GameplayRuntimeState<P, O, C, D>,
+        actors: &mut Vec<Actor>,
+        flat_draws: &mut Vec<FlatDraw>,
+        cue_hud_draws: &mut Vec<FlatDraw>,
+        camera_cache: &mut NotefieldCameraCache,
+        request: &NotefieldComposeRequest<'_, S>,
+        prepared: &PreparedNotefield<'_, S>,
+        countdown_font: &'static str,
+        countdown_text_slot: u8,
+        sprite_source: &F,
+    ) -> NotefieldFieldResult
+    where
+        P: GameplayProfileData,
+        S: NoteskinSlot,
+        F: Fn(&S) -> SpriteSource,
+    {
+        let frame = NotefieldFieldFrameView {
+            feedback: NotefieldFeedbackFrameView::from_gameplay(
+                game,
+                request,
+                prepared,
+                &mut self.hold_emitters,
+                countdown_font,
+                countdown_text_slot,
+            ),
+            completed_rows: game.completed_row_visibility(request.geometry.player_idx),
+        };
+        compose_notefield_field(
+            actors,
+            flat_draws,
+            cue_hud_draws,
+            &mut self.model_cache,
+            &mut self.hold_mesh,
+            &mut self.capture,
+            camera_cache,
+            request,
+            prepared,
+            &frame,
+            sprite_source,
+        )
+    }
 }
 
 /// Optional shared field capture produced while preserving the live actor tree.
@@ -53,7 +148,7 @@ pub struct NotefieldFieldFrameView<'a> {
 pub struct NotefieldFieldResult {
     pub captured_actors: Option<CapturedActorSource>,
     pub draw_range: Option<Range<usize>>,
-    pub camera: Option<glam::Mat4>,
+    pub camera: Option<deadlib_math::Mat4>,
     pub camera_generation: u64,
 }
 
@@ -62,6 +157,73 @@ struct HoldLaneFrame {
     receptor_draw_y: f32,
     target_arrow_px: f32,
     use_legacy_sprites: bool,
+    static_body_position: Option<StaticHoldBodyPosition>,
+}
+
+/// Shared by notes, holds, receptors, and their feedback for this field frame.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedLaneEffects {
+    pub transform: LaneNoteTransformCache,
+    pub tipsy_y: f32,
+    pub move_y: f32,
+    pub offset_y: f32,
+    pub move_z: f32,
+    bumpy: f32,
+    confusion_y_offset: f32,
+}
+
+impl PreparedLaneEffects {
+    fn new(
+        params: VisualEffectParams,
+        transform: LaneNoteTransformCache,
+        [tipsy_y, move_y]: [f32; 2],
+        move_z: f32,
+    ) -> Self {
+        Self {
+            transform,
+            tipsy_y,
+            move_y,
+            offset_y: tipsy_y + move_y,
+            move_z,
+            bumpy: params.bumpy,
+            confusion_y_offset: params.confusion_y_offset,
+        }
+    }
+}
+
+pub(crate) fn prepare_lane_effects<S>(
+    request: &NotefieldComposeRequest<'_, S>,
+    prepared: &PreparedNotefield<'_, S>,
+    notes: &PreparedNotefieldNotes<'_, S>,
+) -> [PreparedLaneEffects; MAX_COLS] {
+    let visual = &request.visual.visual;
+    let base = gameplay_visual_effect_base(visual);
+    let empty = VisualEffectParams::default();
+    let unused = PreparedLaneEffects::new(
+        empty,
+        lane_note_transform_with_geometry(0.0, empty, LaneTransformGeometry::IDENTITY),
+        [0.0; 2],
+        0.0,
+    );
+    std::array::from_fn(|col| {
+        if col >= prepared.frame_plan.num_cols {
+            return unused;
+        }
+        let mut params = gameplay_lane_effect_params(base, visual, col);
+        params.col_x = notes.unzoomed_col_offsets[col];
+        params.tornado_z_bounds = notes.tornado_z_bounds[col];
+        let transform = lane_note_transform_with_geometry(
+            prepared.current_beat,
+            params,
+            notes.lane_transform_geometry[col],
+        );
+        PreparedLaneEffects::new(
+            params,
+            transform,
+            gameplay_lane_y_offsets(visual, col, prepared.tipsy_time_s, prepared.field_zoom),
+            move_col_extra(&visual.move_z_cols, col),
+        )
+    })
 }
 
 /// Compose the complete canonical playfield pass in display order:
@@ -204,7 +366,7 @@ fn compose_field_contents<S, F>(
     F: Fn(&S) -> SpriteSource,
 {
     let style = request.hud_style;
-    let options = &request.options;
+    let settings = &request.settings;
     let elapsed_screen = request.visual.elapsed_screen_s;
     let visual = request.visual.visual;
     let appearance = resolved_appearance(request, prepared);
@@ -234,9 +396,9 @@ fn compose_field_contents<S, F>(
     let appearance_caches = alpha_params
         .map(|params| note_appearance_cache(prepared.arrow_effect_time_s, mini, params));
     let ns = note_inputs.base;
+    let layer_plan = model_cache.note_layer_plan(ns);
     let target_arrow_px = note_inputs.target_arrow_px;
     let column_x_offsets = prepared.column_x_offsets;
-    let position_splines = prepared.column_position_splines;
     let column_zooms = prepared.column_zooms;
     let column_rotations_deg = prepared.column_rotations_deg;
     let scale_mine_slot = |slot: &S| -> [f32; 2] {
@@ -260,97 +422,25 @@ fn compose_field_contents<S, F>(
     let invert_distances = note_inputs.invert_distances;
     let tornado_bounds = note_inputs.tornado_bounds;
     let travel = &note_inputs.travel;
-    let mut lane_effect_params = [VisualEffectParams::default(); deadsync_core::input::MAX_COLS];
-    let mut lane_offsets = [0.0; deadsync_core::input::MAX_COLS];
-    let mut lane_tipsy_offsets = [0.0; deadsync_core::input::MAX_COLS];
-    let mut lane_move_y_offsets = [0.0; deadsync_core::input::MAX_COLS];
-    fill_gameplay_lane_effects(
-        &visual,
-        travel.arrow_effect_time_s(),
-        num_cols,
-        &mut lane_effect_params,
-        &mut lane_offsets,
-        &mut lane_tipsy_offsets,
-        &mut lane_move_y_offsets,
-    );
-    let mut lane_transform_caches =
-        [lane_note_transform_cache(current_beat, VisualEffectParams::default());
-            deadsync_core::input::MAX_COLS];
-    for local_col in 0..num_cols {
-        lane_effect_params[local_col].col_x = col_offsets[local_col];
-        lane_effect_params[local_col].tornado_z_bounds = note_inputs.tornado_z_bounds[local_col];
-        lane_transform_caches[local_col] =
-            lane_note_transform_cache(current_beat, lane_effect_params[local_col]);
-    }
-    let note_x_params = NoteXParams {
-        screen_height: request.geometry.screen_height,
-        tornado: visual.tornado,
-        tornado_period: visual.tornado_period,
-        tornado_offset: visual.tornado_offset,
-        bounce: visual.bounce,
-        sawtooth: visual.sawtooth,
-        sawtooth_period: visual.sawtooth_period,
-        bounce_period: visual.bounce_period,
-        bounce_offset: visual.bounce_offset,
-        drunk: visual.drunk,
-        drunk_offset: visual.drunk_offset,
-        drunk_speed: visual.drunk_speed,
-        drunk_period: visual.drunk_period,
-        cosecant: visual.cosecant,
-        bumpy_x: visual.bumpy_x,
-        bumpy_x_offset: visual.bumpy_x_offset,
-        bumpy_x_period: visual.bumpy_x_period,
-        tan_bumpy_x: visual.tan_bumpy_x,
-        tan_bumpy_x_offset: visual.tan_bumpy_x_offset,
-        tan_bumpy_x_period: visual.tan_bumpy_x_period,
-        tan_drunk: visual.tan_drunk,
-        tan_drunk_offset: visual.tan_drunk_offset,
-        tan_drunk_speed: visual.tan_drunk_speed,
-        tan_drunk_period: visual.tan_drunk_period,
-        flip: visual.flip,
-        invert: visual.invert,
-        beat: visual.beat,
-        beat_period: visual.beat_period,
-        parabola_x: visual.parabola_x,
-        attenuate_x: visual.attenuate_x,
-        square: visual.square,
-        digital: visual.digital,
-        zigzag: visual.zigzag,
-        zigzag_offset: visual.zigzag_offset,
-        zigzag_period: visual.zigzag_period,
-        square_offset: visual.square_offset,
-        digital_offset: visual.digital_offset,
-        digital_steps: visual.digital_steps,
-        square_period: visual.square_period,
-        digital_period: visual.digital_period,
-        xmode: visual.xmode,
-        player_p2: matches!(request.placement, crate::FieldPlacement::P2),
-        double_style: request.geometry.double_style,
-    };
-    let mut static_note_x_offsets = [0.0; deadsync_core::input::MAX_COLS];
-    let note_x_is_static = fill_static_note_x_offsets(
-        num_cols,
-        &col_offsets[..num_cols],
-        &invert_distances[..num_cols],
-        &tornado_bounds[..num_cols],
-        &note_inputs.move_x_offsets[..num_cols],
-        note_x_params,
-        note_inputs.tiny_spacing_scale,
-        &mut static_note_x_offsets,
-    );
+    let lane_effects = prepare_lane_effects(request, prepared, note_inputs);
+    let note_x_params = note_inputs.note_x_params;
+    let static_note_x_offsets = note_inputs
+        .static_note_x_offsets
+        .map(|offsets| offsets.map(|offset| offset * field_zoom));
     let (note_start, note_end) = request.chart.note_range;
     let lane_center_x_from_adjusted_travel = |local_col: usize, adjusted_travel: f32| -> f32 {
         playfield_center_x
             + column_x_offsets[local_col]
-            + if note_x_is_static {
-                static_note_x_offsets[local_col]
+            + if let Some(offsets) = &static_note_x_offsets {
+                offsets[local_col]
             } else {
-                canonical_note_x_offset_cached(
+                note_x_offset_with_field_zoom_cached(
                     local_col,
                     adjusted_travel,
+                    field_zoom,
                     beat_push,
                     travel.arrow_effect_time_s(),
-                    &col_offsets[..num_cols],
+                    &note_inputs.unzoomed_col_offsets[..num_cols],
                     &invert_distances[..num_cols],
                     &tornado_bounds[..num_cols],
                     &note_inputs.tornado_lane_caches[..num_cols],
@@ -363,27 +453,32 @@ fn compose_field_contents<S, F>(
     let alpha_glow_for_adjusted_travel = |local_col: usize, adjusted: f32| -> (f32, f32) {
         let y_offset = adjusted * fade_travel_scale;
         appearance_note_alpha_glow_cached(
-            y_offset + lane_tipsy_offsets[local_col],
+            y_offset + lane_effects[local_col].tipsy_y,
             y_offset,
             &appearance_caches[local_col],
         )
     };
     let world_z_for_adjusted_travel = |local_col: usize, travel_offset: f32| -> f32 {
         // ArrowEffects::GetXYZPos adds the lane move before GetZPos.
-        move_col_extra(&visual.move_z_cols, local_col)
-            + note_world_z_cached(
-                travel_offset,
-                note_inputs.note_depth_frame_cache,
-                lane_transform_caches[local_col],
-            )
+        let lane = &lane_effects[local_col];
+        note_world_z_with_field_zoom(
+            travel_offset,
+            field_zoom,
+            lane.move_z,
+            note_inputs.note_depth_frame_cache,
+            lane.transform,
+        )
     };
     let visible_row_range = if field_zoom > 0.0 {
-        crate::note_placement::expand_range(travel.visible_row_range())
+        // Native NoteField uses the searched rows without padding. A later
+        // note may re-enter the pixel window through reversed SCROLLS while
+        // remaining outside that row range; pixel clipping alone admits it.
+        travel.visible_row_range()
     } else {
         None
     };
     let cue_visible_row_range = measure_cue_range_search_enabled(
-        options.frame_features.measure_cues,
+        settings.measure_cues,
         scroll_speed,
         request.chart.displayed_beat_monotonic,
     )
@@ -394,22 +489,17 @@ fn compose_field_contents<S, F>(
     })
     .flatten();
 
-    let measure_line_mode = if request.view.edit_beat_bars {
-        MeasureLineMode::Edit
-    } else {
-        options.frame_features.measure_line_mode
-    };
     compose_measure_lines(
         actors,
         flat_draws,
         MeasureComposeRequest {
-            mode: measure_line_mode,
-            show_cues: options.frame_features.measure_cues,
+            mode: prepared.frame_plan.measure_line_mode,
+            show_cues: settings.measure_cues,
             hud_style: style,
             column_xs: &note_inputs.measure_column_xs,
             column_dirs: &column_dirs,
             column_receptor_ys: &column_receptor_ys,
-            lane_offset: lane_offsets[0],
+            lane_offset: lane_effects[0].offset_y,
             num_cols,
             spacing_multiplier: spacing_mult,
             field_zoom,
@@ -430,7 +520,7 @@ fn compose_field_contents<S, F>(
             travel,
         },
     );
-    crate::timing_labels::compose_timing_labels(actors, request, prepared);
+    crate::timing_labels::compose_timing_labels(actors, request, prepared, lane_effects[0].transform);
     compose_notefield_feedback(
         flat_draws,
         cue_hud_draws,
@@ -438,8 +528,7 @@ fn compose_field_contents<S, F>(
         request,
         prepared,
         &frame.feedback,
-        &lane_move_y_offsets[..num_cols],
-        &lane_tipsy_offsets[..num_cols],
+        &lane_effects[..num_cols],
         sprite_source,
     );
 
@@ -507,17 +596,21 @@ fn compose_field_contents<S, F>(
         let col_dir = column_dirs[local_col];
         let dir = col_dir;
         let lane_receptor_y = column_receptor_ys[local_col];
-        let lane_offset = lane_offsets[local_col];
+        let lane = &lane_effects[local_col];
+        let lane_offset = lane.offset_y;
         let lane_frame = *hold_lane_frames[local_col].get_or_insert_with(|| {
-            hold_lane_frame(
-                lane_receptor_y,
-                target_arrow_px * column_zoom,
-                lane_move_y_offsets[local_col],
-                lane_tipsy_offsets[local_col],
-                visual,
-                lane_effect_params[local_col],
-                lane_transform_caches[local_col],
-            )
+            let mut frame = hold_lane_frame(lane_receptor_y, target_arrow_px * column_zoom, visual, lane);
+            if frame.use_legacy_sprites
+                && static_note_x_offsets.is_some()
+                && lane.transform.depth_is_static()
+                && appearance_note_alpha_is_identity(alpha_params[local_col])
+            {
+                frame.static_body_position = Some(StaticHoldBodyPosition {
+                    center_x: lane_center_x_from_adjusted_travel(local_col, 0.0),
+                    world_z: world_z_for_adjusted_travel(local_col, 0.0),
+                });
+            }
+            frame
         });
         let receptor_draw_y = lane_frame.receptor_draw_y
             + beat_wave_offset(
@@ -529,37 +622,28 @@ fn compose_field_contents<S, F>(
         let head_travel_offset = if is_head_dynamic {
             travel.raw_beat(head_beat)
         } else {
-            travel.raw_note(
-                note,
-                false,
-                request.chart.cached_note_time_ns(note_index, false),
-                request.chart.cached_displayed_beat(note_index, false),
-            )
+            travel.raw_note_endpoint(&request.chart, note_index, note.beat, false)
         };
-        let tail_travel_offset = travel.raw_note(
-            note,
-            true,
-            request.chart.cached_note_time_ns(note_index, true),
-            request.chart.cached_displayed_beat(note_index, true),
+        let tail_travel_offset =
+            travel.raw_note_endpoint(&request.chart, note_index, hold.end_beat, true);
+        let (head_adjusted_travel, head_before_peak) = travel.adjusted_note_with_peak_for_row(
+            head_travel_offset,
+            || {
+                if is_head_dynamic {
+                    deadsync_core::timing::beat_to_note_row(head_beat)
+                } else {
+                    request.chart.itg_note_row(note_index, head_beat)
+                }
+            },
+            local_col,
         );
-        let head_note_row = if is_head_dynamic {
-            deadsync_core::timing::beat_to_note_row(head_beat)
-        } else {
-            request
-                .chart
-                .note_itg_rows
-                .get(note_index)
-                .copied()
-                .unwrap_or_else(|| deadsync_core::timing::beat_to_note_row(head_beat))
-        };
-        let head_adjusted_travel =
-            travel.adjusted_note_for_row(head_travel_offset, head_note_row, local_col);
-        let tail_adjusted_travel =
-            travel.adjusted_note(tail_travel_offset, hold.end_beat, local_col);
+        let (tail_adjusted_travel, tail_before_peak) = travel.adjusted_note_with_peak_for_row(
+            tail_travel_offset,
+            || deadsync_core::timing::beat_to_note_row(hold.end_beat),
+            local_col,
+        );
         // NoteDisplay::DrawHoldsInRange includes holds crossing the range or
         // the Boomerang peak even when neither endpoint is visible.
-        let (_, head_before_peak) = travel.adjusted_with_peak(head_travel_offset);
-        let (_, tail_before_peak) = travel.adjusted_with_peak(tail_travel_offset);
         if !draw_range.hold_visible(
             head_adjusted_travel,
             tail_adjusted_travel,
@@ -595,7 +679,7 @@ fn compose_field_contents<S, F>(
                 visual.beat_y,
                 visual.beat_y_period,
             );
-        let note_display = ns.note_display_metrics;
+        let note_display = &ns.note_display_metrics;
         let lane_reverse = col_dir < 0.0;
         let active_state = frame.feedback.lanes[local_col]
             .active_hold
@@ -603,22 +687,14 @@ fn compose_field_contents<S, F>(
         let (engaged, use_active) = hold_head_render_flags(active_state, current_beat, note.beat);
         let visuals = ns.hold_visuals_for_col(local_col, matches!(note.note_type, NoteType::Roll));
         let hold_parts = hold_parts_for_note_type(note.note_type);
-        let hold_part_phase = note_part_phase_cached(
-            note.beat,
-            note_inputs.part_phase_caches[hold_parts.head as usize],
-        );
-        let hold_body_phase = note_part_phase_cached(
-            note.beat,
-            note_inputs.part_phase_caches[hold_parts.body as usize],
-        );
-        let hold_topcap_phase = note_part_phase_cached(
-            note.beat,
-            note_inputs.part_phase_caches[hold_parts.topcap as usize],
-        );
-        let hold_bottomcap_phase = note_part_phase_cached(
-            note.beat,
-            note_inputs.part_phase_caches[hold_parts.bottomcap as usize],
-        );
+        let hold_part_phase =
+            note_inputs.part_phases[hold_parts.head as usize].phase_for_note(note.beat);
+        let hold_body_phase =
+            note_inputs.part_phases[hold_parts.body as usize].phase_for_note(note.beat);
+        let hold_topcap_phase =
+            note_inputs.part_phases[hold_parts.topcap as usize].phase_for_note(note.beat);
+        let hold_bottomcap_phase =
+            note_inputs.part_phases[hold_parts.bottomcap as usize].phase_for_note(note.beat);
         let hold_plan = hold_entry_plan(HoldEntryPlanRequest {
             note_type: note.note_type,
             head_travel: head_travel_offset,
@@ -663,33 +739,47 @@ fn compose_field_contents<S, F>(
             tail_adjusted_travel,
         );
         let hold_parts = hold_plan.parts;
-        let transform_cache = lane_transform_caches[local_col];
-        let note_rotation_x = transform_cache.confusion_rotation_x_deg;
-        let note_rotation_y = transform_cache.confusion_rotation_y_deg
-            + visual_note_rotation_y(head_anchor_adjusted_travel, visual.twirl);
+        let transform_cache = lane.transform;
+        let spline_head_beat = if engaged { current_beat } else { note.beat };
+        let [note_rotation_x, note_rotation_y, hold_head_rot] = prepared.spline_rotation(
+            local_col,
+            Some(spline_head_beat),
+            [
+                transform_cache.confusion_rotation_x_deg,
+                transform_cache.confusion_rotation_y_deg
+                    + visual_note_rotation_y(head_anchor_adjusted_travel, visual.twirl),
+                column_rotations_deg[local_col]
+                    + visual_hold_head_rotation_z_cached(note.beat, transform_cache),
+            ],
+        );
         let flat_tap_face_rotation_y = note_rotation_y;
         let head_layers = hold_plan.head_layers;
         let head_slot = hold_plan.head_slot;
 
-        let note_hides = request.song_lua.note_hides;
-        let has_zoom_spline = note_hides.has_column_hides(local_col);
-        // NoteDisplay interpolates the beat along the body's original endpoints,
-        // then samples only the spline's X scale for each strip vertex.
+        let splines = prepared.column_splines(local_col);
+        let position_spline = splines.filter(|lane| lane.position.enabled).map(|lane| &lane.position);
+        let rotation_spline = splines.filter(|lane| lane.rotation.enabled).map(|lane| &lane.rotation);
+        let zoom_spline_enabled = splines.is_some_and(|lane| lane.zoom.enabled);
+        let has_body_spline = splines.is_some_and(|lane| lane.has_position())
+            || rotation_spline.is_some()
+            || zoom_spline_enabled;
+        let note_hides = request
+            .song_lua
+            .note_hides
+            .filter(|hides| !zoom_spline_enabled && hides.has_column_hides(local_col));
+        let needs_body_beat = has_body_spline || note_hides.is_some();
+        // NoteDisplay interpolates the beat along the body's original endpoints.
         let body_head_beat = if engaged { current_beat } else { note.beat };
-        let body_zoom_offset_at_y = |y: f32| {
-            if !has_zoom_spline {
-                return 0.0;
-            }
-            let beat = if (y_tail - y_head).abs() <= f32::EPSILON {
+        let body_beat_at_y = |y: f32| {
+            if (y_tail - y_head).abs() <= f32::EPSILON {
                 body_head_beat
             } else {
                 body_head_beat
                     + (hold.end_beat - body_head_beat) * ((y - y_head) / (y_tail - y_head))
-            };
-            note_hides.zoom_offset(local_col, beat)
+            }
         };
         let hold_target_arrow_px = lane_frame.target_arrow_px;
-        let hold_head_zoom = prepared.spline_zoom(
+        let (hold_head_zoom, spline_zoom) = crate::compose::split_spline_zoom(prepared.spline_zoom_xyz(
             local_col,
             if engaged { current_beat } else { note.beat },
             column_zoom
@@ -697,17 +787,13 @@ fn compose_field_contents<S, F>(
                     head_anchor_adjusted_travel / field_zoom,
                     transform_cache,
                     1.0,
-                ) + if has_zoom_spline {
-                    note_hides.zoom_offset(local_col, note.beat)
-                } else {
-                    0.0
-                }),
-        );
+                ) + note_hides.map_or(0.0, |hides| hides.zoom_offset(local_col, note.beat))),
+        ));
         let hold_head_target_arrow_px = target_arrow_px * hold_head_zoom;
         let hold_note_scale = field_zoom * hold_head_zoom;
         let use_legacy_hold_sprites = lane_frame.use_legacy_sprites
-            && !has_zoom_spline
-            && !position_splines[local_col].enabled;
+            && note_hides.is_none()
+            && !has_body_spline;
         let sample_hold_path = |screen_y: f32, spline_y: f32| {
             // Native GetYOffsetFromYPos inverts Reverse/Tipsy, not AttenuateY/BeatY.
             // NoteDisplay uses that same offset to sample the hold strip.
@@ -717,14 +803,28 @@ fn compose_field_contents<S, F>(
                 screen_y,
                 lane_offset,
             );
-            let beat = if (y_tail - y_head).abs() <= f32::EPSILON {
-                body_head_beat
-            } else {
-                body_head_beat
-                    + (hold.end_beat - body_head_beat) * ((spline_y - y_head) / (y_tail - y_head))
-            };
             let center_x = lane_center_x_from_adjusted_travel(local_col, adjusted_travel);
             let world_z = world_z_for_adjusted_travel(local_col, adjusted_travel);
+            let beat = if needs_body_beat {
+                body_beat_at_y(spline_y)
+            } else {
+                body_head_beat
+            };
+            let base_zoom = column_zoom
+                * (visual_arrow_effect_zoom_cached(
+                    adjusted_travel / field_zoom,
+                    transform_cache,
+                    1.0,
+                ) + note_hides.map_or(0.0, |hides| hides.zoom_offset(local_col, beat)));
+            if !has_body_spline {
+                return HoldPathSample {
+                    adjusted_travel,
+                    center_x,
+                    world_z,
+                    arrow_px: target_arrow_px * base_zoom,
+                    ..HoldPathSample::default()
+                };
+            }
             let base = [center_x, screen_y, world_z];
             let (position, derivative) = prepared.spline_path(local_col, beat, base);
             let offset = std::array::from_fn(|axis| position[axis] - base[axis]);
@@ -734,39 +834,38 @@ fn compose_field_contents<S, F>(
                 world_z,
                 position_offset: offset,
                 spline_derivative: derivative,
-                spline_absolute: position_splines[local_col].absolute,
-                spline_step: if position_splines[local_col].enabled {
+                rotation_y_deg: rotation_spline.map(|rotation_spline| {
+                    // Native strips twist by the sampled Y rotation about the path tangent.
+                    let angle = rotation_spline.sample(current_beat, beat).0[1].to_degrees();
+                    let arrow = transform_cache.confusion_rotation_y_deg
+                        + visual_note_rotation_y(adjusted_travel, visual.twirl);
+                    if rotation_spline.absolute { -angle } else { arrow - angle }
+                }),
+                spline_absolute: position_spline.is_some_and(|spline| spline.absolute),
+                spline_step: if position_spline.is_some() {
                     field_zoom
                 } else {
                     0.0
                 },
                 cap_step: 0.0,
-                arrow_px: target_arrow_px
-                    * prepared.spline_zoom(
-                        local_col,
-                        beat,
-                        column_zoom
-                            * (visual_arrow_effect_zoom_cached(
-                                adjusted_travel / field_zoom,
-                                transform_cache,
-                                1.0,
-                            ) + body_zoom_offset_at_y(spline_y)),
-                    ),
+                arrow_px: target_arrow_px * prepared.spline_zoom(local_col, beat, base_zoom),
             }
         };
         // Native normalization of an identical-point Offset spline produces
         // no finite hold strip. Keep the head, and omit its body/caps.
-        let position_spline = position_splines[local_col];
-        let constant = if position_spline.coefficients.is_empty() {
-            position_spline.points[0] == position_spline.points[1]
-        } else {
-            position_spline.constant
-        };
-        if !position_spline.enabled || !constant {
+        let degenerate_position_spline = position_spline.is_some_and(|spline| {
+            if spline.coefficients.is_empty() {
+                spline.points[0] == spline.points[1]
+            } else {
+                spline.constant
+            }
+        });
+        if !degenerate_position_spline {
             compose_hold_body_caps(
                 flat_draws,
                 hold_mesh_scratch,
                 HoldBodyCapRequest {
+                    animation: Some(&model_cache.note_animation),
                     body_slot: hold_plan.body_slot,
                     top_cap_slot: hold_plan.top_cap_slot,
                     bottom_cap_slot: hold_plan.bottom_cap_slot,
@@ -779,33 +878,35 @@ fn compose_field_contents<S, F>(
                     body_phase: hold_plan.body_phase,
                     top_cap_phase: hold_plan.top_cap_phase,
                     bottom_cap_phase: hold_plan.bottom_cap_phase,
-                    body_uv_translation: note_part_uv_translation_for_quantization(
+                    body_uv_translation: note_display.part_uv_translation_for_quantization(
+                        hold_parts.body,
                         note.beat,
                         note.quantization_idx,
-                        ns.note_display_metrics.part_texture_translate[hold_parts.body as usize],
                         false,
                     ),
-                    top_cap_uv_translation: note_part_uv_translation_for_quantization(
+                    top_cap_uv_translation: note_display.part_uv_translation_for_quantization(
+                        hold_parts.topcap,
                         note.beat,
                         note.quantization_idx,
-                        ns.note_display_metrics.part_texture_translate[hold_parts.topcap as usize],
                         false,
                     ),
-                    bottom_cap_uv_translation: note_part_uv_translation_for_quantization(
+                    bottom_cap_uv_translation: note_display.part_uv_translation_for_quantization(
+                        hold_parts.bottomcap,
                         note.beat,
                         note.quantization_idx,
-                        ns.note_display_metrics.part_texture_translate
-                            [hold_parts.bottomcap as usize],
                         false,
                     ),
                     target_arrow_px: hold_target_arrow_px,
                     diffuse: hold_diffuse,
                     elapsed_s: elapsed_screen,
-                    lane_offset: lane_tipsy_offsets[local_col],
+                    lane_offset: lane.tipsy_y,
                     fade_travel_scale,
                     appearance: alpha_params[local_col],
                     appearance_cache: appearance_caches[local_col],
                     use_legacy_sprites: use_legacy_hold_sprites,
+                    static_body_position: lane_frame
+                        .static_body_position
+                        .filter(|_| use_legacy_hold_sprites),
                     rotation_y_deg: transform_cache.confusion_rotation_y_deg,
                     twirl: visual.twirl,
                     depth_test: hold_depth_test,
@@ -831,10 +932,6 @@ fn compose_field_contents<S, F>(
         if head_alpha <= f32::EPSILON && head_glow <= f32::EPSILON {
             return;
         }
-        // DrawHold passes the original note beat to GetRotationZ even while
-        // engaged or letting go; the advancing head beat controls travel only.
-        let hold_head_rot = column_rotations_deg[local_col]
-            + visual_hold_head_rotation_z_cached(note.beat, transform_cache);
         let note_idx = local_col * NUM_QUANTIZATIONS + note.quantization_idx as usize;
         let head_center_x =
             lane_center_x_from_adjusted_travel(local_col, head_anchor_adjusted_travel);
@@ -858,41 +955,38 @@ fn compose_field_contents<S, F>(
         let hold_part_phase = if head_part == hold_parts.head {
             hold_plan.head_phase
         } else {
-            note_part_phase_cached(note.beat, note_inputs.part_phase_caches[head_part as usize])
+            note_inputs.part_phases[head_part as usize].phase_for_note(note.beat)
         };
-        let hold_head_translation = note_part_uv_translation_for_quantization(
+        let hold_head_translation = note_display.part_uv_translation_for_quantization(
+            head_part,
             note.beat,
             note.quantization_idx,
-            ns.note_display_metrics.part_texture_translate[head_part as usize],
             false,
         );
         let head_slot = head_slot.and_then(|slot| {
-            let draw = song_lua_note_model_draw(
-                model_cache.draw_at(slot, elapsed, current_beat),
-                [note_rotation_x, note_rotation_y],
-            );
+            let (draw, slot_index) = model_cache.sample_slot(slot, None, elapsed, current_beat);
+            let draw = song_lua_note_model_draw(draw, [note_rotation_x, note_rotation_y]);
             if !draw.visible {
                 return None;
             }
             let note_scale = hold_note_scale;
-            let model = slot.model();
-            let base_size = note_slot_base_size(slot, model, note_scale);
+            let (base_size, is_model) = model_cache.note_layer_geometry(slot, slot_index);
+            let base_size = base_size.map(|size| size * note_scale);
             ((base_size[0] * draw.zoom[0].max(0.0)).abs() > f32::EPSILON
                 && (base_size[1] * draw.zoom[1].max(0.0)).abs() > f32::EPSILON)
-                .then_some((slot, draw, note_scale, base_size, model))
+                .then_some((slot, slot_index, draw, note_scale, base_size, is_model))
         });
-        if let Some((head_slot, draw, note_scale, base_size, model)) = head_slot {
-            let frame_index = head_slot.frame_index_from_phase(hold_part_phase);
-            let uv_elapsed = if head_slot.uv_uses_phase() {
-                hold_part_phase
-            } else {
-                elapsed
-            };
-            let uv = head_slot.uv_for_note_at(frame_index, uv_elapsed, hold_head_translation);
+        if let Some((head_slot, slot_index, draw, note_scale, base_size, is_model)) = head_slot {
+            let uv = model_cache.note_animation.note_uv(
+                head_slot,
+                hold_part_phase,
+                elapsed,
+                hold_head_translation,
+            );
             let local_offset = [draw.pos[0] * note_scale, draw.pos[1] * note_scale];
             let local_offset_rot_sin_cos = head_slot.base_rot_sin_cos();
             let model_center =
-                model_center(model, head_center, local_offset, local_offset_rot_sin_cos);
+                model_center(is_model, head_center, local_offset, local_offset_rot_sin_cos);
             let size = [
                 base_size[0] * draw.zoom[0].max(0.0),
                 base_size[1] * draw.zoom[1].max(0.0),
@@ -921,6 +1015,8 @@ fn compose_field_contents<S, F>(
                 model_cache,
                 NoteLayerRequest {
                     slot: head_slot,
+                    slot_index,
+                    slot_pose_is_unmodified: [note_rotation_x, note_rotation_y] == [0.0; 2],
                     draw: deadsync_noteskin::ModelDrawState {
                         texture_seconds: if head_slot.actor_frame_child() {
                             draw.texture_seconds
@@ -945,6 +1041,7 @@ fn compose_field_contents<S, F>(
                     blend,
                     z: crate::style::NOTE_Z,
                     world_z: head_world_z,
+                    spline_zoom,
                     prefer_sprite: prefer_sprite_note_path,
                 },
                 sprite_source,
@@ -955,12 +1052,16 @@ fn compose_field_contents<S, F>(
                 .map(std::convert::AsRef::as_ref)
         }) {
             let note_scale = hold_note_scale;
-            for note_slot in note_slots {
+            let bindings = layer_plan.as_deref().and_then(|plan| plan.bindings_for(note_slots));
+            let groups = bindings.map(|binding| binding.groups);
+            compose_flat_note_layers(flat_draws, note_slots, groups, |index, note_slot, flat_draws| {
                 compose_flat_noteskin_layer(
                     flat_draws,
                     model_cache,
                     note_slot,
+                    bindings.and_then(|binding| binding.slot(index)),
                     head_center,
+                    spline_zoom,
                     note_scale,
                     hold_part_phase,
                     hold_head_translation,
@@ -982,26 +1083,25 @@ fn compose_field_contents<S, F>(
                     prefer_sprite_note_path,
                     sprite_source,
                 );
-            }
+            });
         } else if let Some(note_slot) = ns.notes.get(note_idx) {
-            let frame_index = note_slot.frame_index_from_phase(hold_part_phase);
-            let uv_elapsed = if note_slot.uv_uses_phase() {
-                hold_part_phase
-            } else {
-                elapsed
-            };
-            let uv = note_slot.uv_for_note_at(frame_index, uv_elapsed, hold_head_translation);
-            let size = scale_sprite_to_arrow(note_slot.size(), hold_head_target_arrow_px);
-            let draw = song_lua_note_model_draw(
-                model_cache.draw_at(note_slot, elapsed, current_beat),
-                [note_rotation_x, note_rotation_y],
+            let uv = model_cache.note_animation.note_uv(
+                note_slot,
+                hold_part_phase,
+                elapsed,
+                hold_head_translation,
             );
+            let size = scale_sprite_to_arrow(note_slot.size(), hold_head_target_arrow_px);
+            let (draw, slot_index) = model_cache.sample_slot(note_slot, None, elapsed, current_beat);
+            let draw = song_lua_note_model_draw(draw, [note_rotation_x, note_rotation_y]);
             let rotation = -note_slot.sprite_def().rotation_deg as f32;
             compose_flat_note_layer(
                 flat_draws,
                 model_cache,
                 NoteLayerRequest {
                     slot: note_slot,
+                    slot_index,
+                    slot_pose_is_unmodified: [note_rotation_x, note_rotation_y] == [0.0; 2],
                     draw: deadsync_noteskin::ModelDrawState {
                         texture_seconds: if note_slot.actor_frame_child() {
                             draw.texture_seconds
@@ -1027,6 +1127,7 @@ fn compose_field_contents<S, F>(
                     blend: BlendMode::Alpha,
                     z: crate::style::NOTE_Z,
                     world_z: head_world_z,
+                    spline_zoom,
                     prefer_sprite: prefer_sprite_note_path,
                 },
                 sprite_source,
@@ -1063,15 +1164,12 @@ fn compose_field_contents<S, F>(
         request,
         prepared,
         note_inputs,
+        layer_plan.as_deref(),
         frame.completed_rows,
         &visible_note_bounds[..num_cols],
-        &lane_transform_caches[..num_cols],
-        &lane_offsets[..num_cols],
-        &lane_tipsy_offsets[..num_cols],
+        &lane_effects[..num_cols],
         fade_travel_scale,
-        note_x_params,
-        note_x_is_static,
-        &static_note_x_offsets[..num_cols],
+        static_note_x_offsets.as_ref(),
         &appearance_caches[..num_cols],
         &scale_mine_slot,
         sprite_source,
@@ -1093,6 +1191,16 @@ pub const fn measure_cue_range_search_enabled(
         )
 }
 
+struct NoteHeadPose {
+    center: [f32; 2],
+    world_z: f32,
+    effect_zoom: f32,
+    spline_zoom: [f32; 3],
+    rotation: [f32; 3],
+    alpha: f32,
+    glow_alpha: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compose_visible_notes<S, F>(
     flat_draws: &mut Vec<FlatDraw>,
@@ -1100,15 +1208,12 @@ fn compose_visible_notes<S, F>(
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
     notes: &PreparedNotefieldNotes<'_, S>,
+    layer_plan: Option<&NoteLayerPlan>,
     completed_rows: CompletedRowVisibility<'_>,
     visible_note_bounds: &[(usize, usize)],
-    lane_transform_caches: &[LaneNoteTransformCache],
-    lane_offsets: &[f32],
-    lane_tipsy_offsets: &[f32],
+    lane_effects: &[PreparedLaneEffects],
     fade_travel_scale: f32,
-    note_x_params: NoteXParams,
-    note_x_is_static: bool,
-    static_note_x_offsets: &[f32],
+    static_note_x_offsets: Option<&[f32; MAX_COLS]>,
     appearance_caches: &[crate::NoteAppearanceCache],
     scale_mine_slot: &impl Fn(&S) -> [f32; 2],
     sprite_source: &F,
@@ -1125,14 +1230,24 @@ fn compose_visible_notes<S, F>(
     let travel = &notes.travel;
     let ns = notes.base;
     let mine_ns = notes.mine;
+    let uses_base_mines = std::ptr::eq(ns, mine_ns);
+    let custom_mine_plan = (!uses_base_mines)
+        .then(|| model_cache.note_layer_plan(mine_ns))
+        .flatten();
+    let mine_plan = if uses_base_mines {
+        layer_plan
+    } else {
+        custom_mine_plan.as_deref()
+    };
     let note_display_time = elapsed * notes.note_display_time_scale;
     let mine_fill_phase = current_beat.rem_euclid(1.0);
-    let draw_hold_same_row = ns.note_display_metrics.draw_hold_head_for_taps_on_same_row;
-    let draw_roll_same_row = ns.note_display_metrics.draw_roll_head_for_taps_on_same_row;
-    let tap_same_row_means_hold = ns.note_display_metrics.tap_hold_roll_on_row_means_hold;
+    let skin_uses_row_flags = ns.note_display_metrics.draw_hold_head_for_taps_on_same_row
+        || ns.note_display_metrics.draw_roll_head_for_taps_on_same_row;
     let prefer_sprite_note_path = false;
 
     for local_col in 0..num_cols {
+        let column_plan = layer_plan.and_then(|plan| plan.column(local_col));
+        let uses_row_flags = column_plan.map_or(skin_uses_row_flags, |plan| plan.uses_row_flags());
         let mine_layers = mine_ns
             .mine_layers
             .get(local_col)
@@ -1141,206 +1256,303 @@ fn compose_visible_notes<S, F>(
             .mine_fill_slots
             .get(local_col)
             .and_then(|slot| slot.as_ref());
+        let mine_bindings = mine_plan.and_then(|plan| plan.bindings_for(mine_layers));
+        let mine_bindings_after_gradient = fill_gradient_slot
+            .and(mine_layers.get(1..))
+            .and_then(|tail| mine_plan.and_then(|plan| plan.bindings_for(tail)));
         let col = col_start + local_col;
         let direction = prepared.field.column_dirs[local_col];
         let receptor_y = prepared.field.column_receptor_ys[local_col];
-        let lane_offset = lane_offsets[local_col];
-        let lane_has_hides = request.song_lua.note_hides.has_column_hides(local_col);
-        for_each_lane_index(
-            request.chart.lane_note_rows(col),
-            visible_note_bounds[local_col],
-            |note_index| {
-                let note = &request.chart.notes[note_index];
-                if matches!(note.note_type, NoteType::Hold | NoteType::Roll)
-                    || (lane_has_hides
-                        && song_lua_note_hidden(request.song_lua.note_hides, local_col, note.beat))
-                {
-                    return;
-                }
-                if !note.is_fake {
-                    if matches!(note.note_type, NoteType::Mine) {
-                        if mine_hides_after_resolution(note.mine_result) {
-                            return;
-                        }
-                    } else if note.result.is_some() && completed_rows.hides_note(note_index) {
-                        return;
-                    }
-                }
-                let note_row = request
-                    .chart
-                    .note_itg_rows
-                    .get(note_index)
-                    .copied()
-                    .unwrap_or_else(|| deadsync_core::timing::beat_to_note_row(note.beat));
-                let adjusted_travel = travel.adjusted_note_for_row(
-                    travel.raw_note(
-                        note,
-                        false,
-                        request.chart.cached_note_time_ns(note_index, false),
-                        request.chart.cached_displayed_beat(note_index, false),
-                    ),
-                    note_row,
-                    local_col,
-                );
-                if !prepared.draw_range.contains(adjusted_travel) {
-                    return;
-                }
-                let y_offset = adjusted_travel * fade_travel_scale;
-                let (note_alpha, glow_alpha) = appearance_note_alpha_glow_cached(
-                    y_offset + lane_tipsy_offsets[local_col],
-                    y_offset,
-                    &appearance_caches[local_col],
-                );
-                if note_alpha <= f32::EPSILON && glow_alpha <= f32::EPSILON {
-                    return;
-                }
-                let (spline_offset, _) = prepared.spline_offsets(local_col, note.beat);
-                let mut column_center_x = prepared.field.playfield_center_x
+        let lane = &lane_effects[local_col];
+        let lane_offset = lane.offset_y;
+        let splines = prepared.column_splines(local_col);
+        let has_position_spline = splines.is_some_and(|lane| lane.has_position());
+        let absolute_position = splines.is_some_and(|lane| lane.position.absolute);
+        let zoom_spline_enabled = splines.is_some_and(|lane| lane.zoom.enabled);
+        let rotation_spline = splines.filter(|lane| lane.rotation.enabled);
+        let transform_cache = lane.transform;
+        let move_z = lane.move_z;
+        let static_world_z = transform_cache.depth_is_static().then(|| {
+            if field_zoom == 0.0 {
+                0.0
+            } else {
+                (move_z + 0.0) * field_zoom
+            }
+        });
+        let static_center_x =
+            static_note_x_offsets
+                .filter(|_| !has_position_spline)
+                .map(|offsets| {
+                    prepared.field.playfield_center_x
+                        + 0.0
+                        + prepared.column_x_offsets[local_col]
+                        + offsets[local_col]
+                });
+        let static_zoom = transform_cache
+            .static_zoom()
+            .filter(|_| !zoom_spline_enabled)
+            .map(|zoom| {
+                crate::compose::split_spline_zoom([prepared.column_zooms[local_col] * zoom; 3])
+            });
+        let can_use_plain_model_notes = !prefer_sprite_note_path
+            && layer_plan.is_some_and(|plan| plan.has_fixed_model_notes)
+            && static_zoom.is_some_and(|(_, spline_zoom)| spline_zoom == [1.0; 3]);
+        let lane_hides = request
+            .song_lua
+            .note_hides
+            .filter(|hides| !zoom_spline_enabled && hides.has_column_hides(local_col));
+        let note_is_visible = |note_index, note: &Note| {
+            if matches!(note.note_type, NoteType::Hold | NoteType::Roll)
+                || lane_hides.is_some_and(|hides| song_lua_note_hidden(hides, local_col, note.beat))
+            {
+                return false;
+            }
+            if note.is_fake {
+                return true;
+            }
+            if matches!(note.note_type, NoteType::Mine) {
+                !mine_hides_after_resolution(note.mine_result)
+            } else {
+                note.result.is_none() || !completed_rows.hides_note(note_index)
+            }
+        };
+        let appearance_cache = &appearance_caches[local_col];
+        let sample_pose = |note_beat: f32, adjusted_travel| {
+            let y_offset = adjusted_travel * fade_travel_scale;
+            let (note_alpha, glow_alpha) = appearance_note_alpha_glow_cached(
+                y_offset + lane.tipsy_y,
+                y_offset,
+                appearance_cache,
+            );
+            if note_alpha <= f32::EPSILON && glow_alpha <= f32::EPSILON {
+                return None;
+            }
+            let spline_offset = if has_position_spline {
+                prepared.spline_offsets(local_col, note_beat).0
+            } else {
+                [0.0; 3]
+            };
+            let mut column_center_x = static_center_x.unwrap_or_else(|| {
+                prepared.field.playfield_center_x
                     + spline_offset[0]
                     + prepared.column_x_offsets[local_col]
-                    + if note_x_is_static {
-                        static_note_x_offsets[local_col]
+                    + if let Some(offsets) = static_note_x_offsets {
+                        offsets[local_col]
                     } else {
-                        canonical_note_x_offset_cached(
+                        note_x_offset_with_field_zoom_cached(
                             local_col,
                             adjusted_travel,
+                            field_zoom,
                             notes.beat_factor,
                             travel.arrow_effect_time_s(),
-                            &notes.col_offsets[..num_cols],
+                            &notes.unzoomed_col_offsets[..num_cols],
                             &notes.invert_distances[..num_cols],
                             &notes.tornado_bounds[..num_cols],
                             &notes.tornado_lane_caches[..num_cols],
                             &notes.move_x_offsets[..num_cols],
-                            note_x_params,
+                            notes.note_x_params,
                             notes.tiny_spacing_scale,
                         )
-                    };
-                let mut y_pos = direction.mul_add(adjusted_travel, receptor_y)
-                    + lane_offset
-                    + spline_offset[1]
-                    + attenuate_offset(
-                        adjusted_travel,
-                        notes.col_offsets[local_col],
-                        visual.attenuate_y,
-                    )
-                    + beat_wave_offset(
-                        adjusted_travel,
-                        notes.beat_y_factor,
-                        visual.beat_y,
-                        visual.beat_y_period,
-                    );
-                let transform_cache = lane_transform_caches[local_col];
-                let mut world_z = move_col_extra(&visual.move_z_cols, local_col)
-                    + note_world_z_cached(
-                        adjusted_travel,
-                        notes.note_depth_frame_cache,
-                        transform_cache,
-                    ) + spline_offset[2];
-                if prepared.column_position_splines[local_col].absolute {
-                    [column_center_x, y_pos, world_z] = prepared.spline_position(
-                        local_col,
-                        note.beat,
-                        [column_center_x, y_pos, world_z],
-                    );
-                }
-                let effect_zoom = prepared.spline_zoom(
+                    }
+            });
+            let mut y_pos = direction.mul_add(adjusted_travel, receptor_y)
+                + lane_offset
+                + spline_offset[1]
+                + attenuate_offset(
+                    adjusted_travel,
+                    notes.col_offsets[local_col],
+                    visual.attenuate_y,
+                )
+                + beat_wave_offset(
+                    adjusted_travel,
+                    notes.beat_y_factor,
+                    visual.beat_y,
+                    visual.beat_y_period,
+                );
+            let mut world_z = static_world_z.unwrap_or_else(|| {
+                note_world_z_with_field_zoom(
+                    adjusted_travel,
+                    field_zoom,
+                    move_z,
+                    notes.note_depth_frame_cache,
+                    transform_cache,
+                )
+            }) + spline_offset[2];
+            if absolute_position {
+                [column_center_x, y_pos, world_z] = prepared.spline_position(
                     local_col,
-                    note.beat,
+                    note_beat,
+                    [column_center_x, y_pos, world_z],
+                );
+            }
+            let (effect_zoom, spline_zoom) = static_zoom.unwrap_or_else(|| {
+                crate::compose::split_spline_zoom(prepared.spline_zoom_xyz(
+                    local_col,
+                    note_beat,
                     prepared.column_zooms[local_col]
                         * visual_arrow_effect_zoom_cached(
                             adjusted_travel / field_zoom,
                             transform_cache,
                             1.0,
                         ),
-                );
-                let note_scale = field_zoom * effect_zoom;
-                let target_arrow_px = notes.target_arrow_px * effect_zoom;
-                let scale_mine_for_note = |slot: &S| -> [f32; 2] {
-                    let size = scale_mine_slot(slot);
-                    let scale = field_zoom * effect_zoom * request.options.mine_size_scale;
-                    [size[0] * scale, size[1] * scale]
-                };
-                let note_rotation_x = transform_cache.confusion_rotation_x_deg
-                    + visual_note_rotation_x(adjusted_travel, visual.roll);
-                let note_rotation_y = transform_cache.confusion_rotation_y_deg
-                    + visual_note_rotation_y(adjusted_travel, visual.twirl);
-                let flat_tap_face_rotation_y = note_rotation_y;
-                let note_rotation_z = prepared.column_rotations_deg[local_col]
-                    + calc_note_rotation_z(note.beat, transform_cache);
-
-                if matches!(note.note_type, NoteType::Mine) {
-                    if mine_layers.is_empty() {
-                        return;
-                    }
-                    let mine_part = mine_part();
-                    let mine_uv_phase = note_part_phase_cached(note.beat, notes.mine_phase_cache);
-                    let mine_translation = note_part_uv_translation_for_quantization(
-                        note.beat,
-                        note.quantization_idx,
-                        mine_ns.note_display_metrics.part_texture_translate[mine_part as usize],
-                        false,
-                    );
-                    compose_flat_mine_layers(
-                        flat_draws,
-                        model_cache,
-                        MineLayerRequest {
-                            layers: mine_layers,
-                            gradient_slot: fill_gradient_slot,
-                            gradient_size_ratio: crate::style::MINE_CORE_SIZE_RATIO,
-                            center: [column_center_x, y_pos],
-                            mine_uv_phase,
-                            mine_fill_phase,
-                            elapsed_s: elapsed,
-                            display_time_s: note_display_time,
-                            current_beat,
-                            uv_translation: mine_translation,
-                            rotation_x_deg: note_rotation_x,
-                            rotation_y_deg: note_rotation_y,
-                            note_rotation_z_deg: note_rotation_z,
-                            alpha: note_alpha,
-                            glow_alpha,
-                            note_z: crate::style::NOTE_Z,
-                            world_z,
-                            prefer_sprite: prefer_sprite_note_path,
-                        },
-                        &scale_mine_for_note,
-                        sprite_source,
-                    );
+                ))
+            });
+            let rotation = [
+                transform_cache.confusion_rotation_x_deg
+                    + visual_note_rotation_x(adjusted_travel, visual.roll),
+                transform_cache.confusion_rotation_y_deg
+                    + visual_note_rotation_y(adjusted_travel, visual.twirl),
+                prepared.column_rotations_deg[local_col]
+                    + calc_note_rotation_z(note_beat, transform_cache),
+            ];
+            let rotation = rotation_spline.map_or(rotation, |lane| {
+                lane.apply_rotation(current_beat, Some(note_beat), rotation)
+            });
+            Some(NoteHeadPose {
+                center: [column_center_x, y_pos],
+                world_z,
+                effect_zoom,
+                spline_zoom,
+                rotation,
+                alpha: note_alpha,
+                glow_alpha,
+            })
+        };
+        let mut draw_note = |note_index, note: &Note, pose: NoteHeadPose| {
+            let NoteHeadPose {
+                center,
+                world_z,
+                effect_zoom,
+                spline_zoom,
+                rotation: [note_rotation_x, note_rotation_y, note_rotation_z],
+                alpha: note_alpha,
+                glow_alpha,
+            } = pose;
+            let note_scale = field_zoom * effect_zoom;
+            let target_arrow_px = notes.target_arrow_px * effect_zoom;
+            let scale_mine_for_note = |slot: &S| -> [f32; 2] {
+                let size = scale_mine_slot(slot);
+                let scale = field_zoom * effect_zoom * request.settings.mine_size_scale;
+                [size[0] * scale, size[1] * scale]
+            };
+            if matches!(note.note_type, NoteType::Mine) {
+                if mine_layers.is_empty() {
                     return;
                 }
-
-                let tap_part = tap_part_for_note_type(note.note_type);
-                let tap_row_flags = request.chart.tap_row_flags(note_index);
-                if let Some(replacement) = tap_replacement_head(
-                    note.note_type,
-                    tap_row_flags & 0b01 != 0,
-                    tap_row_flags & 0b10 != 0,
-                    draw_hold_same_row,
-                    draw_roll_same_row,
-                    tap_same_row_means_hold,
-                ) {
-                    let visuals = ns.hold_visuals_for_col(local_col, replacement.is_roll);
-                    let part = replacement.part;
-                    let phase =
-                        note_part_phase_cached(note.beat, notes.part_phase_caches[part as usize]);
-                    let translation = note_part_uv_translation_for_quantization(
+                let mine_part = mine_part();
+                let mine_uv_phase = notes.part_phases[mine_part as usize].phase_for_note(note.beat);
+                let mine_translation = mine_ns
+                    .note_display_metrics
+                    .part_uv_translation_for_quantization(
+                        mine_part,
                         note.beat,
                         note.quantization_idx,
-                        ns.note_display_metrics.part_texture_translate[part as usize],
                         false,
                     );
-                    let center = [column_center_x, y_pos];
-                    if let Some(head_slots) = visuals
-                        .head_inactive_layers
-                        .as_deref()
-                        .or(visuals.head_active_layers.as_deref())
-                    {
-                        for head_slot in head_slots {
+                compose_flat_mine_layers(
+                    flat_draws,
+                    model_cache,
+                    MineLayerRequest {
+                        layers: mine_layers,
+                        bindings: mine_bindings,
+                        bindings_after_gradient: mine_bindings_after_gradient,
+                        gradient_slot: fill_gradient_slot,
+                        gradient_size_ratio: crate::style::MINE_CORE_SIZE_RATIO,
+                        center,
+                        mine_uv_phase,
+                        mine_fill_phase,
+                        elapsed_s: elapsed,
+                        display_time_s: note_display_time,
+                        current_beat,
+                        uv_translation: mine_translation,
+                        rotation_x_deg: note_rotation_x,
+                        rotation_y_deg: note_rotation_y,
+                        note_rotation_z_deg: note_rotation_z,
+                        alpha: note_alpha,
+                        glow_alpha,
+                        note_z: crate::style::NOTE_Z,
+                        world_z,
+                        spline_zoom,
+                        prefer_sprite: prefer_sprite_note_path,
+                    },
+                    &scale_mine_for_note,
+                    sprite_source,
+                );
+                return;
+            }
+
+            let note_start = flat_draws.len();
+            let row_flags = if uses_row_flags && note.note_type != NoteType::Fake {
+                request.chart.tap_row_flags(note_index)
+            } else {
+                0
+            };
+            let Some(selected) = select_tap_layers(
+                ns,
+                layer_plan,
+                column_plan,
+                local_col,
+                note.note_type,
+                note.quantization_idx,
+                row_flags,
+            ) else {
+                return;
+            };
+            let phase = notes.part_phases[selected.part as usize].phase_for_note(note.beat);
+            let translation = ns
+                .note_display_metrics
+                .part_uv_translation_for_quantization(
+                    selected.part,
+                    note.beat,
+                    note.quantization_idx,
+                    false,
+                );
+            let tint = note
+                .participant
+                .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
+                    routine_note_tint(owner, note_alpha)
+                });
+            match selected.layers {
+                TapLayers::Layers(slots) => {
+                    let bindings = selected.bindings;
+                    let groups = bindings.map(|binding| binding.groups);
+                    let plain_pose = can_use_plain_model_notes
+                        && note_rotation_x == 0.0
+                        && note_rotation_y == 0.0
+                        && note_rotation_z.to_bits() == 0
+                        && tint == [1.0; 4]
+                        && glow_alpha == 0.0;
+                    compose_flat_note_layers(
+                        flat_draws,
+                        slots,
+                        groups,
+                        |index, slot, flat_draws| {
+                            let slot_index = bindings.and_then(|binding| binding.slot(index));
+                            if plain_pose
+                                && let Some(binding) = slot_index
+                                && compose_plain_model_note(
+                                    flat_draws,
+                                    model_cache,
+                                    slot,
+                                    binding,
+                                    center,
+                                    note_scale,
+                                    phase,
+                                    translation,
+                                    elapsed,
+                                    crate::style::NOTE_Z,
+                                    world_z,
+                                )
+                            {
+                                return;
+                            }
                             compose_flat_noteskin_layer(
                                 flat_draws,
                                 model_cache,
-                                head_slot,
+                                slot,
+                                slot_index,
                                 center,
+                                spline_zoom,
                                 note_scale,
                                 phase,
                                 translation,
@@ -1348,120 +1560,64 @@ fn compose_visible_notes<S, F>(
                                 current_beat,
                                 note_rotation_x,
                                 note_rotation_y,
-                                flat_tap_face_rotation_y,
+                                note_rotation_y,
                                 note_rotation_z,
-                                note.participant
-                                    .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
-                                        routine_note_tint(owner, note_alpha)
-                                    }),
+                                tint,
                                 glow_alpha,
                                 crate::style::NOTE_Z,
                                 world_z,
                                 prefer_sprite_note_path,
                                 sprite_source,
                             );
-                        }
-                        return;
-                    }
-                    if let Some(head_slot) = visuals
-                        .head_inactive
-                        .as_ref()
-                        .or(visuals.head_active.as_ref())
-                    {
-                        compose_flat_single_slot(
-                            flat_draws,
-                            model_cache,
-                            head_slot,
-                            center,
-                            note_scale,
-                            phase,
-                            translation,
-                            elapsed,
-                            current_beat,
-                            note_rotation_x,
-                            note_rotation_y,
-                            flat_tap_face_rotation_y,
-                            note_rotation_z,
-                            note.participant
-                                .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
-                                    routine_note_tint(owner, note_alpha)
-                                }),
-                            glow_alpha,
-                            crate::style::NOTE_Z,
-                            world_z,
-                            prefer_sprite_note_path,
-                            sprite_source,
-                        );
-                        return;
-                    }
+                        },
+                    );
                 }
-
-                let note_idx = local_col * NUM_QUANTIZATIONS + note.quantization_idx as usize;
-                let translation = note_part_uv_translation_for_quantization(
-                    note.beat,
-                    note.quantization_idx,
-                    ns.note_display_metrics.part_texture_translate[tap_part as usize],
-                    false,
-                );
-                let lift_layers = (note.note_type == NoteType::Lift)
-                    .then(|| ns.lift_note_layers.get(note_idx))
-                    .flatten();
-                if let Some(note_slots) = lift_layers.or_else(|| ns.note_layers.get(note_idx)) {
-                    let center = [column_center_x, y_pos];
-                    let phase = note_part_phase_cached(
-                        note.beat,
-                        notes.part_phase_caches[tap_part as usize],
+                TapLayers::HeadSlot(slot) => {
+                    compose_flat_single_slot(
+                        flat_draws,
+                        model_cache,
+                        slot,
+                        selected.slot_index,
+                        center,
+                        spline_zoom,
+                        note_scale,
+                        phase,
+                        translation,
+                        elapsed,
+                        current_beat,
+                        note_rotation_x,
+                        note_rotation_y,
+                        note_rotation_y,
+                        note_rotation_z,
+                        tint,
+                        glow_alpha,
+                        crate::style::NOTE_Z,
+                        world_z,
+                        prefer_sprite_note_path,
+                        sprite_source,
                     );
-                    for note_slot in note_slots.iter() {
-                        compose_flat_noteskin_layer(
-                            flat_draws,
-                            model_cache,
-                            note_slot,
-                            center,
-                            note_scale,
-                            phase,
-                            translation,
-                            elapsed,
-                            current_beat,
-                            note_rotation_x,
-                            note_rotation_y,
-                            flat_tap_face_rotation_y,
-                            note_rotation_z,
-                            note.participant
-                                .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
-                                    routine_note_tint(owner, note_alpha)
-                                }),
-                            glow_alpha,
-                            crate::style::NOTE_Z,
-                            world_z,
-                            prefer_sprite_note_path,
-                            sprite_source,
-                        );
-                    }
-                } else if let Some(note_slot) = ns.notes.get(note_idx) {
-                    let phase = note_part_phase_cached(
-                        note.beat,
-                        notes.part_phase_caches[tap_part as usize],
-                    );
-                    let frame_index = note_slot.frame_index_from_phase(phase);
-                    let uv_elapsed = if note_slot.uv_uses_phase() {
-                        phase
-                    } else {
-                        elapsed
-                    };
-                    let uv = note_slot.uv_for_note_at(frame_index, uv_elapsed, translation);
+                }
+                TapLayers::Slot(note_slot) => {
+                    let uv =
+                        model_cache
+                            .note_animation
+                            .note_uv(note_slot, phase, elapsed, translation);
                     let size = scale_sprite_to_arrow(note_slot.size(), target_arrow_px);
-                    let center = [column_center_x, y_pos];
-                    let draw = song_lua_note_model_draw(
-                        model_cache.draw_at(note_slot, elapsed, current_beat),
-                        [note_rotation_x, note_rotation_y],
+                    let (draw, slot_index) = model_cache.sample_slot(
+                        note_slot,
+                        selected.slot_index,
+                        elapsed,
+                        current_beat,
                     );
+                    let draw = song_lua_note_model_draw(draw, [note_rotation_x, note_rotation_y]);
                     let rotation = -note_slot.sprite_def().rotation_deg as f32;
                     compose_flat_note_layer(
                         flat_draws,
                         model_cache,
                         NoteLayerRequest {
                             slot: note_slot,
+                            slot_index,
+                            slot_pose_is_unmodified: [note_rotation_x, note_rotation_y] == [0.0; 2],
                             draw: deadsync_noteskin::ModelDrawState {
                                 texture_seconds: if note_slot.actor_frame_child() {
                                     draw.texture_seconds
@@ -1474,25 +1630,87 @@ fn compose_visible_notes<S, F>(
                             sprite_center: center,
                             size,
                             uv,
-                            rotation_y_deg: flat_tap_face_rotation_y,
+                            rotation_y_deg: note_rotation_y,
                             model_rotation_z_deg: rotation + note_rotation_z,
                             sprite_rotation_z_deg: rotation + note_rotation_z,
-                            tint: note
-                                .participant
-                                .map_or([1.0, 1.0, 1.0, note_alpha], |owner| {
-                                    routine_note_tint(owner, note_alpha)
-                                }),
+                            tint,
                             glow_alpha,
                             blend: BlendMode::Alpha,
                             z: crate::style::NOTE_Z,
                             world_z,
+                            spline_zoom,
                             prefer_sprite: prefer_sprite_note_path,
                         },
                         sprite_source,
                     );
                 }
-            },
-        );
+            }
+            // Depth is shared by a note's own materials, not by nearby notes.
+            if !request.fast_note_rendering {
+                isolate_note_depth(&mut flat_draws[note_start..]);
+            }
+        };
+
+        // Select once per lane so the note loop only needs the live Y position.
+        if splines.is_none()
+            && lane_hides.is_none()
+            && appearance_cache.identity
+            && visual.attenuate_y == 0.0
+            && visual.beat_y == 0.0
+            && visual.roll == 0.0
+            && visual.twirl == 0.0
+            && transform_cache.note_z_rotation_is_identity()
+            && let (Some(center_x), Some(world_z), Some((effect_zoom, spline_zoom))) =
+                (static_center_x, static_world_z, static_zoom)
+        {
+            let world_z = world_z + 0.0;
+            let rotation = [
+                transform_cache.confusion_rotation_x_deg + 0.0,
+                transform_cache.confusion_rotation_y_deg + 0.0,
+                prepared.column_rotations_deg[local_col] + 0.0,
+            ];
+            travel.visit_note_heads(
+                &request.chart,
+                col,
+                local_col,
+                visible_note_bounds[local_col],
+                note_is_visible,
+                |note_index, note, adjusted_travel| {
+                    if prepared.draw_range.contains(adjusted_travel) {
+                        // Match the generic path's addition of the zero Y effects.
+                        let y = direction.mul_add(adjusted_travel, receptor_y) + lane_offset + 0.0;
+                        draw_note(
+                            note_index,
+                            note,
+                            NoteHeadPose {
+                                center: [center_x, y],
+                                world_z,
+                                effect_zoom,
+                                spline_zoom,
+                                rotation,
+                                alpha: 1.0,
+                                glow_alpha: 0.0,
+                            },
+                        );
+                    }
+                },
+            );
+        } else {
+            travel.visit_note_heads(
+                &request.chart,
+                col,
+                local_col,
+                visible_note_bounds[local_col],
+                note_is_visible,
+                |note_index, note, adjusted_travel| {
+                    if prepared.draw_range.contains(adjusted_travel)
+                        && let Some(pose) = sample_pose(note.beat, adjusted_travel)
+                    {
+                        draw_note(note_index, note, pose);
+                    }
+                },
+            );
+        }
     }
 }
 
@@ -1501,7 +1719,9 @@ fn compose_flat_noteskin_layer<S, F>(
     draws: &mut Vec<FlatDraw>,
     model_cache: &mut ModelMeshCache,
     slot: &S,
+    slot_index: Option<SlotCacheIndex>,
     center: [f32; 2],
+    spline_zoom: [f32; 3],
     scale: f32,
     phase: f32,
     translation: [f32; 2],
@@ -1521,29 +1741,16 @@ fn compose_flat_noteskin_layer<S, F>(
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
-    let draw = song_lua_note_model_draw(
-        model_cache.draw_at(slot, elapsed, current_beat),
-        [rotation_x_deg, rotation_y_deg],
-    );
+    let (draw, slot_index) = model_cache.sample_slot(slot, slot_index, elapsed, current_beat);
+    let draw = song_lua_note_model_draw(draw, [rotation_x_deg, rotation_y_deg]);
     if !draw.visible {
         return;
     }
-    let model = slot.model();
-    let base_size = note_slot_base_size(slot, model, scale);
-    let size = [
-        base_size[0] * draw.zoom[0].max(0.0),
-        base_size[1] * draw.zoom[1].max(0.0),
-    ];
-    if !size[0].is_finite()
-        || !size[1].is_finite()
-        || size[0].abs() <= f32::EPSILON
-        || size[1].abs() <= f32::EPSILON
-    {
+    let (base_size, is_model) = model_cache.note_layer_geometry(slot, slot_index);
+    let Some(size) = scaled_note_layer_size(base_size, scale, draw) else {
         return;
-    }
-    let frame_index = slot.frame_index_from_phase(phase);
-    let uv_elapsed = if slot.uv_uses_phase() { phase } else { elapsed };
-    let uv = slot.uv_for_note_at(frame_index, uv_elapsed, translation);
+    };
+    let uv = model_cache.note_animation.note_uv(slot, phase, elapsed, translation);
     let local_offset = [draw.pos[0] * scale, draw.pos[1] * scale];
     let rotation_sin_cos = slot.base_rot_sin_cos();
     let blend = if draw.blend_add {
@@ -1563,6 +1770,8 @@ fn compose_flat_noteskin_layer<S, F>(
         model_cache,
         NoteLayerRequest {
             slot,
+            slot_index,
+            slot_pose_is_unmodified: [rotation_x_deg, rotation_y_deg] == [0.0; 2],
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -1571,7 +1780,7 @@ fn compose_flat_noteskin_layer<S, F>(
                 },
                 ..draw
             },
-            model_center: model_center(model, center, local_offset, rotation_sin_cos),
+            model_center: model_center(is_model, center, local_offset, rotation_sin_cos),
             sprite_center: offset_center(center, local_offset, rotation_sin_cos),
             size,
             uv,
@@ -1583,6 +1792,7 @@ fn compose_flat_noteskin_layer<S, F>(
             blend,
             z,
             world_z,
+            spline_zoom,
             prefer_sprite,
         },
         sprite_source,
@@ -1594,7 +1804,9 @@ fn compose_flat_single_slot<S, F>(
     draws: &mut Vec<FlatDraw>,
     model_cache: &mut ModelMeshCache,
     slot: &S,
+    slot_index: Option<SlotCacheIndex>,
     center: [f32; 2],
+    spline_zoom: [f32; 3],
     scale: f32,
     phase: f32,
     translation: [f32; 2],
@@ -1614,21 +1826,19 @@ fn compose_flat_single_slot<S, F>(
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
-    let frame_index = slot.frame_index_from_phase(phase);
-    let model = slot.model();
-    let uv_elapsed = if slot.uv_uses_phase() { phase } else { elapsed };
-    let uv = slot.uv_for_note_at(frame_index, uv_elapsed, translation);
-    let size = note_slot_base_size(slot, model, scale);
-    let draw = song_lua_note_model_draw(
-        model_cache.draw_at(slot, elapsed, current_beat),
-        [rotation_x_deg, rotation_y_deg],
-    );
+    let uv = model_cache.note_animation.note_uv(slot, phase, elapsed, translation);
+    let (draw, slot_index) = model_cache.sample_slot(slot, slot_index, elapsed, current_beat);
+    let (base_size, _) = model_cache.note_layer_geometry(slot, slot_index);
+    let size = base_size.map(|size| size * scale);
+    let draw = song_lua_note_model_draw(draw, [rotation_x_deg, rotation_y_deg]);
     let rotation = -slot.sprite_def().rotation_deg as f32;
     compose_flat_note_layer(
         draws,
         model_cache,
         NoteLayerRequest {
             slot,
+            slot_index,
+            slot_pose_is_unmodified: [rotation_x_deg, rotation_y_deg] == [0.0; 2],
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -1649,6 +1859,7 @@ fn compose_flat_single_slot<S, F>(
             blend: BlendMode::Alpha,
             z,
             world_z,
+            spline_zoom,
             prefer_sprite,
         },
         sprite_source,
@@ -1656,35 +1867,16 @@ fn compose_flat_single_slot<S, F>(
 }
 
 #[inline(always)]
-fn note_slot_base_size<S: NoteskinSlot>(
-    slot: &S,
-    model: Option<&deadsync_noteskin::ModelMesh>,
-    scale: f32,
-) -> [f32; 2] {
-    if let Some(model) = model {
-        let size = model.size();
-        if size[0] > f32::EPSILON && size[1] > f32::EPSILON {
-            return [size[0] * scale, size[1] * scale];
-        }
-    }
-    let logical = slot.logical_size();
-    [logical[0] * scale, logical[1] * scale]
-}
-
-#[inline(always)]
 fn model_center(
-    model: Option<&deadsync_noteskin::ModelMesh>,
+    is_model: bool,
     center: [f32; 2],
     local_offset: [f32; 2],
-    [sin_r, cos_r]: [f32; 2],
+    rotation_sin_cos: [f32; 2],
 ) -> [f32; 2] {
-    if model.is_none() {
+    if !is_model {
         return center;
     }
-    let offset = [
-        local_offset[1].mul_add(-sin_r, local_offset[0] * cos_r),
-        local_offset[1].mul_add(cos_r, local_offset[0] * sin_r),
-    ];
+    let offset = rotated_model_note_offset(local_offset, rotation_sin_cos);
     [center[0] + offset[0], center[1] + offset[1]]
 }
 
@@ -1819,20 +2011,18 @@ fn hold_body_needs_z_buffer(visual: &VisualEffects) -> bool {
 fn hold_lane_frame(
     receptor_y: f32,
     target_arrow_px: f32,
-    move_y_offset: f32,
-    tipsy_y_offset: f32,
     visual: VisualEffects,
-    effect_params: VisualEffectParams,
-    transform_cache: LaneNoteTransformCache,
+    lane: &PreparedLaneEffects,
 ) -> HoldLaneFrame {
     HoldLaneFrame {
-        receptor_draw_y: receptor_y + move_y_offset + tipsy_y_offset,
+        receptor_draw_y: receptor_y + lane.move_y + lane.tipsy_y,
         target_arrow_px: target_arrow_px
-            * visual_arrow_effect_zoom_cached(0.0, transform_cache, 1.0),
+            * visual_arrow_effect_zoom_cached(0.0, lane.transform, 1.0),
+        static_body_position: None,
         use_legacy_sprites: !visual.z_buffer
             && visual.twirl == 0.0
             && visual.confusion_y == 0.0
-            && visual.confusion_y_offset == 0.0
+            && lane.confusion_y_offset == 0.0
             && visual.shrink_linear == 0.0
             && visual.shrink_mult == 0.0
             && visual.parabola_x == 0.0
@@ -1861,7 +2051,7 @@ fn hold_lane_frame(
             && visual.tan_bumpy_x == 0.0
             && visual.tan_bumpy == 0.0
             && visual_use_legacy_hold_sprites(
-                effect_params.bumpy,
+                lane.bumpy,
                 visual.drunk,
                 visual.tornado,
                 visual.beat,
@@ -1896,15 +2086,10 @@ mod hold_lane_frame_cache_tests {
                 ..VisualEffects::default()
             };
             let params = VisualEffectParams::default();
-            let frame = hold_lane_frame(
-                240.0,
-                64.0,
-                0.0,
-                0.0,
-                visual,
-                params,
-                lane_note_transform_cache(0.0, params),
+            let lane = PreparedLaneEffects::new(
+                params, lane_note_transform_cache(0.0, params), [0.0; 2], 0.0,
             );
+            let frame = hold_lane_frame(240.0, 64.0, visual, &lane);
             assert!(!frame.use_legacy_sprites);
             assert_eq!(hold_body_needs_z_buffer(&visual), axis == 2 || axis == 11);
         }
@@ -1928,15 +2113,13 @@ mod hold_lane_frame_cache_tests {
             visual.tipsy_speed,
         );
         let effect_params = VisualEffectParams::default();
-        let frame = hold_lane_frame(
-            240.0,
-            64.0,
-            move_y_offset,
-            tipsy_y_offset,
-            visual,
+        let lane = PreparedLaneEffects::new(
             effect_params,
             lane_note_transform_cache(0.0, effect_params),
+            [tipsy_y_offset, move_y_offset],
+            0.0,
         );
+        let frame = hold_lane_frame(240.0, 64.0, visual, &lane);
 
         assert_eq!(
             frame.receptor_draw_y.to_bits(),
@@ -1954,11 +2137,21 @@ fn resolve_field_camera<S>(
     cache: &mut NotefieldCameraCache,
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
-) -> Option<glam::Mat4> {
+) -> Option<deadlib_math::Mat4> {
     let field = prepared.field;
     let center_y = f32::midpoint(field.receptor_y_normal, field.receptor_y_reverse);
     let perspective = request.visual.perspective;
     cache.set_wrapper(request.song_lua.wrapper);
+    // The receptor midline follows the Player's Y; the layout Player sits at
+    // the screen's vertical center.
+    cache.set_vanish_center(request.song_lua.player_position.map(|position| {
+        [
+            position
+                .x
+                .map_or(field.playfield_center_x, |x| field.playfield_center_x + x - field.layout_center_x),
+            center_y + position.y - 0.5 * request.geometry.screen_height,
+        ]
+    }));
     cache.resolve(
         request.geometry.screen_width,
         request.geometry.screen_height,
@@ -1984,6 +2177,7 @@ pub fn actor_from_flat_draw(draw: FlatDraw) -> Actor {
             size: [SizeSpec::Px(sprite.size[0]), SizeSpec::Px(sprite.size[1])],
             source: sprite.source,
             tint: sprite.tint,
+            vertex_color_encoding: sprite.vertex_color_encoding,
             glow: sprite.glow,
             z: sprite.z,
             cell: None,
@@ -2027,6 +2221,7 @@ pub fn actor_from_flat_draw(draw: FlatDraw) -> Actor {
                 local_transform: mesh.local_transform,
                 texture: mesh.texture,
                 tint: mesh.tint,
+                vertex_color_encoding: mesh.vertex_color_encoding,
                 glow: mesh.glow,
                 vertices,
                 geom_cache_key: mesh.geom_cache_key,
@@ -2052,6 +2247,7 @@ pub fn actor_from_flat_draw(draw: FlatDraw) -> Actor {
                 local_transform: mesh.local_transform,
                 texture: mesh.texture,
                 tint: mesh.tint,
+                vertex_color_encoding: mesh.vertex_color_encoding,
                 glow: mesh.glow,
                 vertices,
                 geom_cache_key: mesh.geom_cache_key,
@@ -2142,6 +2338,7 @@ fn prepared_text_actor(
         jitter: false,
         distortion: 0.0,
         clip: None,
+        glyph_crop: [0.0; 2],
         mask_dest: false,
         blend,
         shadow_len,
@@ -2166,6 +2363,7 @@ fn finish_field_camera(
 #[cfg(test)]
 mod note_layer_tests {
     use super::*;
+    use crate::note_animation::NoteFrameClock;
     use deadsync_noteskin::{ModelDrawState, ModelMesh, SpriteDefinition};
     use std::cell::Cell;
     use std::sync::Arc;
@@ -2197,18 +2395,17 @@ mod note_layer_tests {
         fn base_rot_sin_cos(&self) -> [f32; 2] {
             [0.0, 1.0]
         }
-        fn frame_index(&self, _time: f32, _beat: f32) -> usize {
-            0
+        fn frame_index(&self, time: f32, beat: f32) -> usize {
+            self.frame_samples.set(self.frame_samples.get() + 1);
+            ((time + beat) * 4.0) as usize
         }
         fn frame_index_from_phase(&self, phase: f32) -> usize {
-            assert_eq!(phase, 0.25);
             self.frame_samples.set(self.frame_samples.get() + 1);
-            2
+            (phase * 8.0) as usize
         }
         fn uv_for_frame_at(&self, frame: usize, elapsed: f32) -> [f32; 4] {
-            assert_eq!((frame, elapsed), (2, 3.0));
             self.uv_samples.set(self.uv_samples.get() + 1);
-            [0.125, 0.25, 0.5, 0.75]
+            [frame as f32 * 0.0625, elapsed / 12.0, 0.5, 0.75]
         }
         fn model_draw_at(&self, _time: f32, _beat: f32) -> ModelDrawState {
             self.draw
@@ -2225,6 +2422,64 @@ mod note_layer_tests {
         fn model_uv_params(&self, uv: [f32; 4]) -> ([f32; 2], [f32; 2], [f32; 2]) {
             ([uv[2] - uv[0], uv[3] - uv[1]], [uv[0], uv[1]], [0.0; 2])
         }
+    }
+
+    #[test]
+    fn visible_note_samples_match_direct_uvs_and_expire_with_the_frame() {
+        let make_slot = || TestSlot {
+            def: SpriteDefinition::default(),
+            draw: ModelDrawState::default(),
+            model: None,
+            frame_samples: Cell::new(0),
+            uv_samples: Cell::new(0),
+        };
+        let slot = make_slot();
+        let other_slot = make_slot();
+        let mut cache = ModelMeshCache::default();
+        cache.note_animation = crate::note_animation::NoteAnimationSamples::new();
+        cache.begin_frame();
+        let phase = NoteFrameClock::Phase(0.25);
+        let other_phase = NoteFrameClock::Phase(0.5);
+        let base_offset = Some([0.0, 0.0]);
+        for clock in [phase, other_phase, phase, other_phase] {
+            cache.note_animation.uv(&slot, clock, 3.0, base_offset);
+        }
+        assert_eq!(slot.uv_samples.get(), 2);
+        cache.begin_frame();
+        let cases = [
+            (&slot, phase, 3.0, base_offset),
+            (&slot, other_phase, 3.0, base_offset),
+            (&slot, phase, 4.0, base_offset),
+            (&slot, phase, 3.0, Some([0.125, -0.25])),
+            (&slot, phase, 3.0, Some([-0.0, 0.0])),
+            (&slot, phase, 3.0, None),
+            (
+                &slot,
+                NoteFrameClock::Actor { seconds: 0.25, beat: 0.0 },
+                3.0,
+                None,
+            ),
+            (
+                &slot,
+                NoteFrameClock::Actor { seconds: 0.25, beat: 1.0 },
+                3.0,
+                None,
+            ),
+            (&other_slot, phase, 3.0, base_offset),
+        ];
+        for (slot, clock, elapsed, translation) in cases {
+            let before = slot.uv_samples.get();
+            let expected = clock.sample_uv(slot, elapsed, translation).map(f32::to_bits);
+            for _ in 0..2 {
+                let uv = cache.note_animation.uv(slot, clock, elapsed, translation);
+                assert_eq!(uv.map(f32::to_bits), expected);
+            }
+            assert_eq!(slot.uv_samples.get(), before + 2);
+            assert_eq!(slot.frame_samples.get(), before + 2);
+        }
+        cache.begin_frame();
+        cache.note_animation.uv(&other_slot, phase, 3.0, base_offset);
+        assert_eq!(other_slot.uv_samples.get(), 3);
     }
 
     #[test]
@@ -2265,7 +2520,9 @@ mod note_layer_tests {
                 &mut draws,
                 &mut ModelMeshCache::default(),
                 &slot,
+                None,
                 [120.0, 180.0],
+                [1.0; 3],
                 scale,
                 0.25,
                 [-0.125, 0.125],
@@ -2307,14 +2564,28 @@ mod note_layer_tests {
                     (sprite.rot_y_deg, sprite.rot_z_deg, sprite.world_z, sprite.z),
                     (13.0, 22.0, 2.0, 140)
                 );
-                assert!(sprite.flip_x && !sprite.flip_y);
+                // Presentation keeps positive dimensions and encodes signed
+                // parent scale in UV flips, composed with the authored mirror.
+                let signed_size = [
+                    if sprite.flip_x ^ slot.def.mirror_h {
+                        -sprite.size[0]
+                    } else {
+                        sprite.size[0]
+                    },
+                    if sprite.flip_y ^ slot.def.mirror_v {
+                        -sprite.size[1]
+                    } else {
+                        sprite.size[1]
+                    },
+                ];
+                assert!(sprite.size.into_iter().all(|size| size > 0.0));
                 if scale.is_finite() {
                     assert_eq!(
                         sprite.center.map(f32::to_bits),
                         [120.0 + 2.0 * scale, 180.0 - 3.0 * scale].map(f32::to_bits)
                     );
                     assert_eq!(
-                        sprite.size.map(f32::to_bits),
+                        signed_size.map(f32::to_bits),
                         [64.0 * scale * zoom[0], 64.0 * scale * zoom[1]].map(f32::to_bits)
                     );
                 }
@@ -2353,7 +2624,9 @@ mod note_layer_tests {
             &mut draws,
             &mut cache,
             &slot,
+            None,
             [120.0, 180.0],
+            [1.0; 3],
             1.0,
             0.25,
             [0.5, 0.0],
@@ -2390,7 +2663,7 @@ mod camera_wrap_tests {
     };
     use deadlib_render_core::{BlendMode, TexturedMeshVertex};
     use deadsync_rules::scroll::ScrollSpeedSetting;
-    use glam::Mat4;
+    use deadlib_math::Mat4;
     use std::sync::Arc;
 
     #[test]
@@ -2400,7 +2673,7 @@ mod camera_wrap_tests {
                 view_proj: Mat4::IDENTITY,
             },
             Actor::CameraPush {
-                view_proj: Mat4::from_scale(glam::Vec3::splat(2.0)),
+                view_proj: Mat4::from_scale(deadlib_math::Vec3::splat(2.0)),
             },
         ];
         finish_field_camera(&mut populated, 0, 1, true);
@@ -2421,6 +2694,7 @@ mod camera_wrap_tests {
             view_proj: Mat4::IDENTITY,
         }];
         actors.push(actor_from_flat_draw(FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::RageVColor,
             center: [12.0, 34.0],
             world_z: 5.0,
             size: [64.0, 48.0],
@@ -2446,6 +2720,7 @@ mod camera_wrap_tests {
             world_z,
             size,
             tint,
+            vertex_color_encoding,
             glow,
             uv_rect,
             flip_x,
@@ -2467,6 +2742,10 @@ mod camera_wrap_tests {
         assert_eq!(*world_z, 5.0);
         assert!(matches!(size, [SizeSpec::Px(64.0), SizeSpec::Px(48.0)]));
         assert_eq!(*tint, [0.8, 0.7, 0.6, 0.5]);
+        assert_eq!(
+            *vertex_color_encoding,
+            deadlib_present::actors::VertexColorEncoding::RageVColor
+        );
         assert_eq!(*glow, [1.0, 1.0, 1.0, 0.25]);
         assert_eq!(*uv_rect, Some([0.1, 0.2, 0.8, 0.9]));
         assert!(*flip_x);
@@ -2485,6 +2764,7 @@ mod camera_wrap_tests {
     fn capture_preserves_reusable_hold_mesh_storage() {
         let vertices = Arc::new(vec![TexturedMeshVertex::default(); 6]);
         let actor = actor_from_flat_draw(FlatDraw::TexturedMesh(FlatTexturedMesh {
+            vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::RageVColor,
             environment: Some(deadlib_present::actors::MeshEnvironment {
                 sampler: None,
                 camera: None,
@@ -2495,6 +2775,7 @@ mod camera_wrap_tests {
             offset: [12.0, 34.0],
             world_z: 5.0,
             local_transform: Mat4::IDENTITY,
+            direct_affine_placement: true,
             texture: "capture-hold".into(),
             tint: [0.8, 0.7, 0.6, 0.5],
             glow: [1.0, 1.0, 1.0, 0.25],
@@ -2517,12 +2798,17 @@ mod camera_wrap_tests {
             vertices: captured,
             environment,
             depth_test,
+            vertex_color_encoding,
             ..
         } = actor
         else {
             panic!("hold capture should retain reusable mesh ownership");
         };
         assert!(depth_test);
+        assert_eq!(
+            vertex_color_encoding,
+            deadlib_present::actors::VertexColorEncoding::RageVColor
+        );
         assert_eq!(
             environment
                 .expect("capture must preserve material")

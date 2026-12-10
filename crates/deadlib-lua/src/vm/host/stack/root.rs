@@ -42,7 +42,7 @@ impl Vm {
         // Ordinary Rust execution includes its implicit root luaD_call charge.
         // Borrowing base_ci itself has no such call.
         self.set_thread_native_bias(thread, bias.wrapping_sub(1));
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_NATIVE_WINDOW),
             pc: 0,
             base: 0,
@@ -69,6 +69,7 @@ impl Vm {
                 results: count,
                 abort: None,
                 stack_opened: true,
+                array_views: Default::default(),
             };
             let mut stack = NativeStack {
                 call: &mut call,
@@ -82,7 +83,7 @@ impl Vm {
             let result = match outcome {
                 Ok(result) => stack.call.abort.take().map_or(result, Err),
                 Err(payload) => {
-                    stack.call.vm.gc.closing = true;
+                    stack.call.vm.gc.begin_close();
                     std::panic::resume_unwind(payload);
                 }
             };

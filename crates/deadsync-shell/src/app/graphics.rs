@@ -2,29 +2,47 @@ use super::App;
 use crate::graphics::{
     GraphicsChangeContext, GraphicsDisplaySync, GraphicsRuntimeSettings,
     GraphicsRuntimeUpdate as RuntimeUpdate, GraphicsWindowPlan, RendererStartupSettings,
-    RendererSwitchRequest, RendererSwitchResourceResetPlan, apply_display_aspect_ratio,
-    apply_graphics_runtime_settings, apply_recreate_display_change,
-    apply_renderer_switch_restore_display, apply_runtime_display_mode, apply_runtime_resolution,
-    available_monitor_specs, begin_renderer_switch, graphics_change_context, graphics_change_plan,
-    graphics_runtime_updates, recreate_display_sync, refresh_present_config,
-    renderer_startup_config, renderer_switch_begin_plan, renderer_switch_failure_plan,
-    renderer_switch_plan, renderer_switch_resource_reset_plan, renderer_switch_success_plan,
-    restore_display_sync, runtime_display_mode_sync, start_renderer_runtime, startup_display_sync,
-    sync_renderer_window_size,
+    RendererSwitchRequest, apply_display_aspect_ratio, apply_graphics_runtime_settings,
+    apply_recreate_display_change, apply_renderer_switch_restore_display,
+    apply_runtime_display_mode, apply_runtime_resolution, available_monitor_specs,
+    begin_renderer_switch, graphics_change_context, graphics_change_plan, graphics_runtime_updates,
+    recreate_display_sync, refresh_present_config, renderer_startup_config,
+    renderer_switch_begin_plan, renderer_switch_failure_plan, renderer_switch_plan,
+    renderer_switch_success_plan, restore_display_sync, runtime_display_mode_sync,
+    start_renderer_runtime, startup_display_sync, sync_renderer_window_size,
 };
+use crate::{ActiveTheme, Command};
+use deadlib_log::{debug, error, info};
 use deadlib_platform::display::FullscreenType;
 use deadlib_render_core::{BackendType, PresentModePolicy};
+use deadlib_window::{dpi::PhysicalSize, event_loop::ActiveEventLoop};
 use deadsync_config as config;
 use deadsync_config::app_config::DisplayMode;
+use deadsync_theme::select_music::DensityGraphSlot;
 use deadsync_theme::views::{GraphicsMonitorView, GraphicsOptionsView, GraphicsVideoModeView};
 use deadsync_theme::{
     DisplayModeChoice, FullscreenChoice, GraphicsRequest, PresentPolicyChoice, RendererChoice,
+    ThemeResources,
 };
 use deadsync_theme_simply_love::screens::{options, select_music};
-use log::{debug, error, info};
 use std::error::Error;
 use std::time::Instant;
-use winit::{dpi::PhysicalSize, event_loop::ActiveEventLoop};
+
+fn renderer_switch_resource_reset_commands() -> Vec<Command> {
+    vec![
+        Command::SetBanner(None),
+        Command::SetCdTitle(None),
+        Command::SetDensityGraph {
+            slot: DensityGraphSlot::SelectMusicP1,
+            chart_opt: None,
+        },
+        Command::SetDensityGraph {
+            slot: DensityGraphSlot::SelectMusicP2,
+            chart_opt: None,
+        },
+        Command::SetDynamicBackground(None),
+    ]
+}
 
 #[inline(always)]
 const fn runtime_backend_type(choice: RendererChoice) -> BackendType {
@@ -32,16 +50,19 @@ const fn runtime_backend_type(choice: RendererChoice) -> BackendType {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         RendererChoice::Vulkan => BackendType::Vulkan,
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        RendererChoice::VulkanWgpu => BackendType::VulkanWgpu,
+        RendererChoice::VulkanPreview => BackendType::VulkanPreview,
         #[cfg(target_os = "macos")]
         RendererChoice::Metal => BackendType::Metal,
         #[cfg(target_os = "macos")]
-        RendererChoice::MetalWgpu => BackendType::MetalWgpu,
+        RendererChoice::MetalPreview => BackendType::MetalPreview,
+
         RendererChoice::OpenGl => BackendType::OpenGL,
-        RendererChoice::OpenGlWgpu => BackendType::OpenGLWgpu,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        RendererChoice::OpenGlPreview => BackendType::OpenGLPreview,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        RendererChoice::DirectXPreview => BackendType::DirectXPreview,
+
         RendererChoice::Software => BackendType::Software,
-        #[cfg(target_os = "windows")]
-        RendererChoice::DirectX => BackendType::DirectX,
     }
 }
 
@@ -72,16 +93,19 @@ const fn theme_renderer_choice(backend: BackendType) -> RendererChoice {
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         BackendType::Vulkan => RendererChoice::Vulkan,
         #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-        BackendType::VulkanWgpu => RendererChoice::VulkanWgpu,
+        BackendType::VulkanPreview => RendererChoice::VulkanPreview,
         #[cfg(target_os = "macos")]
         BackendType::Metal => RendererChoice::Metal,
         #[cfg(target_os = "macos")]
-        BackendType::MetalWgpu => RendererChoice::MetalWgpu,
+        BackendType::MetalPreview => RendererChoice::MetalPreview,
+
         BackendType::OpenGL => RendererChoice::OpenGl,
-        BackendType::OpenGLWgpu => RendererChoice::OpenGlWgpu,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        BackendType::OpenGLPreview => RendererChoice::OpenGlPreview,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        BackendType::DirectXPreview => RendererChoice::DirectXPreview,
+
         BackendType::Software => RendererChoice::Software,
-        #[cfg(target_os = "windows")]
-        BackendType::DirectX => RendererChoice::DirectX,
     }
 }
 
@@ -266,14 +290,27 @@ impl App {
                 software_renderer_threads: self.software_renderer_threads,
             },
         );
-        let startup = start_renderer_runtime(
+        let mut manifest = ActiveTheme::asset_manifest();
+        let supplemental = &self.theme_resources;
+        if !supplemental.embedded_pngs.is_empty() {
+            manifest.embedded_pngs = supplemental.embedded_pngs;
+        }
+        let mut startup = start_renderer_runtime(
             &mut self.state.shell,
             event_loop,
             startup_config,
             &mut self.asset_manager,
             &mut self.dynamic_media,
+            manifest,
             Instant::now(),
         )?;
+        if !supplemental.fonts.is_empty() {
+            deadsync_assets::fonts::load_initial_fonts(
+                &mut self.asset_manager,
+                &mut startup.backend,
+                supplemental.fonts,
+            )?;
+        }
         self.apply_graphics_display_sync(startup_display_sync(
             &self.state.shell,
             startup.fullscreen_type,
@@ -292,7 +329,7 @@ impl App {
         // to assign focus, so use the platform fallback there; managed desktops
         // still decide whether a background launch should remain unfocused.
         let focused_now = window.has_focus()
-            || deadlib_platform::window_focus::focus_unmanaged_startup_window(&window);
+            || deadlib_window::window_focus::focus_unmanaged_startup_window(&window);
         self.apply_window_focus_change(focused_now, Instant::now(), Some(&window));
         self.request_redraw(&window, "init_graphics");
 
@@ -360,10 +397,10 @@ impl App {
                     deadlib_present::runtime::clear_all();
                 }
                 if success.reset_dynamic_assets {
-                    self.reset_dynamic_assets_after_renderer_switch(
-                        renderer_switch_resource_reset_plan(),
-                        event_loop,
-                    )?;
+                    self.run_commands(renderer_switch_resource_reset_commands(), event_loop);
+                    select_music::trigger_immediate_refresh(
+                        &mut self.state.screens.select_music_state,
+                    );
                 }
                 if success.request_redraw
                     && let Some(window) = self.window.clone()
@@ -494,19 +531,6 @@ impl App {
         Ok(())
     }
 
-    fn reset_dynamic_assets_after_renderer_switch(
-        &mut self,
-        reset: RendererSwitchResourceResetPlan,
-        event_loop: &ActiveEventLoop,
-    ) -> Result<(), Box<dyn Error>> {
-        self.run_commands(reset.commands, event_loop);
-
-        if reset.refresh_select_music {
-            select_music::trigger_immediate_refresh(&mut self.state.screens.select_music_state);
-        }
-        Ok(())
-    }
-
     pub(super) fn update_options_monitor_specs(&mut self, event_loop: &ActiveEventLoop) {
         options::update_monitor_specs(
             &mut self.state.screens.options_state,
@@ -599,6 +623,49 @@ impl App {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn embedded_judgment_atlases_match_the_gameplay_frame_grids() {
+        for flag in deadsync_config::theme::ThemeFlag::CHOICES {
+            let mount = crate::theme_registry::mount(flag);
+            let Some(hud) = mount.stage.gameplay_hud() else {
+                continue;
+            };
+            let tap = hud.default_tap_atlas;
+            let hold = hud.default_hold_atlas;
+            for (key, [width, height], cols, rows) in [
+                (
+                    tap.key,
+                    tap.frame_size,
+                    tap.frame_cols as u32,
+                    tap.frame_rows as u32,
+                ),
+                (hold.key, hold.frame_size, 1, 2),
+            ] {
+                let png = mount
+                    .resources
+                    .embedded_pngs
+                    .iter()
+                    .find(|png| png.key == key)
+                    .unwrap();
+                let atlas = image::load_from_memory_with_format(png.bytes, image::ImageFormat::Png)
+                    .expect("embedded judgment atlas decodes")
+                    .into_rgba8();
+                let cell_width = (2.0 * width) as u32;
+                let cell_height = (2.0 * height) as u32;
+                assert_eq!(atlas.dimensions(), (cell_width * cols, cell_height * rows));
+                for row in 0..rows {
+                    for col in 0..cols {
+                        let x = col * cell_width;
+                        let y = row * cell_height;
+                        assert!((y..y + cell_height).any(|y| {
+                            (x..x + cell_width).any(|x| atlas.get_pixel(x, y)[3] != 0)
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn software_thread_choices_include_auto_and_available_range() {
         let choices = super::build_software_thread_choices();
         assert_eq!(choices.first().copied(), Some(0));
@@ -610,7 +677,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn renderer_switch_resource_reset_commands_cover_dynamic_media() {
+        assert!(matches!(
+            renderer_switch_resource_reset_commands().as_slice(),
+            [
+                Command::SetBanner(None),
+                Command::SetCdTitle(None),
+                Command::SetDensityGraph {
+                    slot: DensityGraphSlot::SelectMusicP1,
+                    chart_opt: None,
+                },
+                Command::SetDensityGraph {
+                    slot: DensityGraphSlot::SelectMusicP2,
+                    chart_opt: None,
+                },
+                Command::SetDynamicBackground(None),
+            ]
+        ));
+    }
+
+    #[test]
     fn neutral_graphics_choices_map_to_runtime_types() {
+        for &choice in RendererChoice::ALL {
+            assert_eq!(theme_renderer_choice(runtime_backend_type(choice)), choice);
+        }
         assert_eq!(
             runtime_backend_type(RendererChoice::OpenGl),
             BackendType::OpenGL

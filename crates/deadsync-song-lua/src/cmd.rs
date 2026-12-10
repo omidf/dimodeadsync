@@ -3,7 +3,7 @@ pub(crate) fn lua_newline_count(text: &str) -> usize {
     if text.len() < 16 {
         text.bytes().filter(|&byte| byte == b'\n').count()
     } else {
-        memchr::memchr_iter(b'\n', text.as_bytes()).count()
+        deadlib_text::bytes::count(b'\n', text.as_bytes())
     }
 }
 
@@ -14,24 +14,7 @@ pub(crate) fn append_lua_newlines(out: &mut String, text: &str) {
 
 #[inline]
 fn lua_special_offset(bytes: &[u8]) -> usize {
-    // A scalar prefix handles tightly packed markers. Fixed-size search
-    // windows keep the two delimiter sets linear even when one set is absent.
-    // Every returned position is an ASCII marker or EOF, hence a UTF-8 boundary.
-    let prefix = bytes.len().min(16);
-    if let Some(at) = bytes[..prefix]
-        .iter()
-        .position(|&byte| matches!(byte, b'-' | b'[' | b'c' | b'\'' | b'"'))
-    {
-        return at;
-    }
-    for (base, chunk) in bytes[prefix..].chunks(64).enumerate() {
-        let a = memchr::memchr3(b'-', b'[', b'c', chunk);
-        let b = memchr::memchr2(b'\'', b'"', chunk);
-        if let Some(at) = a.into_iter().chain(b).min() {
-            return prefix + base * 64 + at;
-        }
-    }
-    bytes.len()
+    deadlib_text::bytes::find_any([b'-', b'[', b'c', b'\'', b'"'], bytes).unwrap_or(bytes.len())
 }
 /// # Panics
 ///
@@ -346,21 +329,26 @@ fn lua_cmd_operand(source: &str, mut index: usize) -> Result<usize, String> {
             &source[index..]
         ));
     }
-    while suffixes {
-        let next = lua_cmd_space(source, index);
-        match bytes.get(next) {
-            Some(b'.' | b':') if !source[next..].starts_with("..") => {
-                let name = lua_cmd_space(source, next + 1);
-                let (word, _) = lua_cmd_name(&source[name..])?;
-                index = name + word.len();
+    if suffixes {
+        loop {
+            let next = lua_cmd_space(source, index);
+            match bytes.get(next) {
+                Some(b'.' | b':') if !source[next..].starts_with("..") => {
+                    let name = lua_cmd_space(source, next + 1);
+                    let (word, _) = lua_cmd_name(&source[name..])?;
+                    index = name + word.len();
+                }
+                Some(b'[') if lua_long_bracket_end(source, next).is_some() => {
+                    index = lua_long_string_end(
+                        source,
+                        next,
+                        lua_long_bracket_end(source, next).unwrap(),
+                    )?;
+                }
+                Some(b'(' | b'{' | b'[') => index = lua_cmd_group_end(source, next)?,
+                Some(b'\'' | b'"') => index = lua_quoted_end(source, next)?,
+                _ => break,
             }
-            Some(b'[') if lua_long_bracket_end(source, next).is_some() => {
-                index =
-                    lua_long_string_end(source, next, lua_long_bracket_end(source, next).unwrap())?;
-            }
-            Some(b'(' | b'{' | b'[') => index = lua_cmd_group_end(source, next)?,
-            Some(b'\'' | b'"') => index = lua_quoted_end(source, next)?,
-            _ => break,
         }
     }
     Ok(index)
@@ -398,7 +386,7 @@ fn lua_cmd_numeral_end(source: &str, mut index: usize) -> Result<usize, String> 
 
 fn lua_cmd_group_end(source: &str, open: usize) -> Result<usize, String> {
     let bytes = source.as_bytes();
-    let mut closing = smallvec::SmallVec::<[u8; 8]>::new();
+    let mut closing = deadlib_collection::SmallVec::<[u8; 8]>::new();
     let mut index = open;
     while index < bytes.len() {
         if matches!(bytes[index], b'\'' | b'"') {
@@ -529,7 +517,7 @@ pub(crate) fn lua_quoted_end(source: &str, index: usize) -> Result<usize, String
     }
     let mut dense_escapes = 0;
     while cursor < bytes.len() {
-        let Some(offset) = memchr::memchr2(b'\\', quote, &bytes[cursor..]) else {
+        let Some(offset) = deadlib_text::bytes::find2(b'\\', quote, &bytes[cursor..]) else {
             return Err("unterminated Lua string".to_string());
         };
         cursor += offset;
@@ -572,7 +560,7 @@ fn lua_long_string_end(source: &str, index: usize, open_end: usize) -> Result<us
     let bytes = source.as_bytes();
     let mut cursor = open_end;
     let mut misses = 0;
-    while let Some(offset) = memchr::memchr(b']', &bytes[cursor..]) {
+    while let Some(offset) = deadlib_text::bytes::find(b']', &bytes[cursor..]) {
         let close = cursor + offset;
         let mut end = close + 1;
         while bytes.get(end) == Some(&b'=') {
@@ -586,14 +574,17 @@ fn lua_long_string_end(source: &str, index: usize, open_end: usize) -> Result<us
         cursor = end;
         misses += 1;
         if misses == 8 && equals_len <= 14 {
-            // Dense near matches benefit from memmem's substring search.
+            // Dense near matches use the bounded native substring scan.
             // Ordinary strings never construct a terminator, even on the stack.
             let mut terminator = [b'='; 16];
             terminator[0] = b']';
             terminator[equals_len + 1] = b']';
-            return memchr::memmem::find(&bytes[cursor..], &terminator[..equals_len + 2])
-                .map(|offset| cursor + offset + equals_len + 2)
-                .ok_or_else(|| "unterminated Lua long string".to_string());
+            return deadlib_text::bytes::find_short(
+                &bytes[cursor..],
+                &terminator[..equals_len + 2],
+            )
+            .map(|offset| cursor + offset + equals_len + 2)
+            .ok_or_else(|| "unterminated Lua long string".to_string());
         }
     }
     Err("unterminated Lua long string".to_string())

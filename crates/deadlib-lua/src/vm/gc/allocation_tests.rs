@@ -78,9 +78,9 @@ fn rejected_table_traces_preserve_the_work_item_marks_and_slice_cursor() {
             let item = if slice {
                 vm.tables.mark(table.0);
                 vm.tables[slot_index(table.0)].trace = TableTrace::Pending(false, false);
-                Trace::TableSlice(table, 128)
+                Trace::TableSlice(table.slot(), 128)
             } else {
-                Trace::Value(Value::Table(table))
+                Trace::Table(table, false)
             };
             let mut work = one(vm, item);
             let trace = vm.tables[slot_index(table.0)].trace;
@@ -88,7 +88,8 @@ fn rejected_table_traces_preserve_the_work_item_marks_and_slice_cursor() {
             reject.set(start + 1);
             let error = vm.trace_some(&mut work, 1).unwrap_err();
             memory(vm, error);
-            assert_eq!(&work[..], &[item]);
+            assert_eq!(work.len(), 1);
+            assert_eq!(work.last(), Some(item));
             assert_eq!(vm.tables.marked(table.0), slice);
             assert_eq!(vm.tables[slot_index(table.0)].trace, trace);
             assert!(children.iter().all(|&child| !vm.marked_value(child)));
@@ -115,13 +116,14 @@ fn rejected_thread_scratch_and_frontier_growth_leave_registers_and_marks_unchang
             vm.registers.fill(Value::Number(17.));
             vm.top = 193;
             vm.gc.phase = Phase::Propagate;
-            let item = Trace::Value(Value::Thread(vm.thread));
+            let item = Trace::Thread(vm.thread, false);
             let mut work = one(vm, item);
             let start = attempts.get();
             reject.set(start + nth);
             let error = vm.trace_some(&mut work, 1).unwrap_err();
             memory(vm, error);
-            assert_eq!(&work[..], &[item]);
+            assert_eq!(work.len(), 1);
+            assert_eq!(work.last(), Some(item));
             assert!(!vm.threads.marked(vm.thread.0));
             assert!(
                 vm.registers
@@ -156,7 +158,7 @@ fn every_collection_reservation_is_owned_recoverable_and_resumable() {
                 children.push(child);
             }
             // Both fixtures include cold liveness storage, independently of the
-            // frontier growth required by initial tracing and atomic refresh.
+            // work reservations for seeding roots and tracing the frontier.
             vm.reserve_registers(1).unwrap();
             vm.resize_registers(1);
             vm.registers[0] = Value::Table(table);
@@ -219,7 +221,7 @@ fn every_collection_reservation_is_owned_recoverable_and_resumable() {
     let mut total = 0;
     for wide_stack in [false, true] {
         let points = run(0, wide_stack);
-        assert!(points >= 4, "wide_stack={wide_stack}, points={points}");
+        assert!(points >= 3, "wide_stack={wide_stack}, points={points}");
         for nth in 1..=points {
             run(nth, wide_stack);
         }
@@ -361,7 +363,7 @@ fn failed_pending_finalizer_root_reservation_retains_every_callback_for_retry() 
         assert!(vm.gc.work.capacity() < userdata.len());
         let start = attempts.get();
         reject.set(start + 1);
-        let error = vm.finish_gc_marking().unwrap_err();
+        let error = vm.finish_gc_marking(false).unwrap_err();
         memory(vm, error);
         assert_eq!(attempts.get(), start + 1);
         assert_eq!(vm.gc.phase, Phase::Propagate);
@@ -373,7 +375,7 @@ fn failed_pending_finalizer_root_reservation_retains_every_callback_for_retry() 
         );
         assert!(log.lock().unwrap().is_empty());
         reject.set(0);
-        vm.finish_gc_marking().unwrap();
+        vm.finish_gc_marking(false).unwrap();
         vm.sweep_gc_some(usize::MAX);
         assert!(userdata.iter().all(|id| vm.userdata.contains(id.0)));
         vm.finish_gc_cycle();
@@ -417,7 +419,7 @@ fn protected_collection_failures_bypass_handlers_and_preserve_current_and_select
         with_vm(|vm, attempts, reject| {
             // Isolate explicit collection: the protected driver must enter the
             // callback before cold tracing storage is requested.
-            vm.gc.stopped = true;
+            vm.gc.set_stopped(true);
             let function = vm
                 .new_host_function_with_data(collect, &[], entered.clone())
                 .unwrap();
@@ -542,7 +544,7 @@ fn delivering_a_protected_memory_error_defers_automatic_collection_until_allocat
     with_vm(|vm, attempts, reject| {
         vm.reserve_registers(128).unwrap();
         vm.reserve_frames(8).unwrap();
-        vm.gc.threshold = 0;
+        vm.set_absolute_gc_threshold(0);
         let error = vm.memory_failure();
         let fixed = Value::String(vm.memory_error);
         vm.with_native_stack(|stack| {
@@ -566,4 +568,41 @@ fn delivering_a_protected_memory_error_defers_automatic_collection_until_allocat
         .unwrap();
         vm.collect_garbage().unwrap();
     });
+}
+
+#[test]
+fn reserved_small_table_traces_preserve_exact_frontier_without_allocating() {
+    for mode in [b"".as_slice(), b"k", b"v", b"kv"] {
+        with_vm(|vm, attempts, reject| {
+            let table = vm.new_table();
+            let meta = vm.new_table();
+            let mode_key = vm.try_intern(b"__mode").unwrap();
+            let mode_value = vm.try_intern(mode).unwrap();
+            vm.raw_set(meta, mode_key, mode_value).unwrap();
+            vm.set_metatable(Value::Table(table), Some(meta)).unwrap();
+            for index in 1..=4 {
+                let child = vm.new_table();
+                vm.raw_set(table, Value::Number(f64::from(index)), Value::Table(child))
+                    .unwrap();
+            }
+            for (name, value) in [(b"a".as_slice(), Value::Number(1.)), (b"b", mode_value)] {
+                let key = vm.try_intern(name).unwrap();
+                vm.raw_set(table, key, value).unwrap();
+            }
+            vm.gc.phase = Phase::Propagate;
+            let item = Trace::Table(table, true);
+            let mut exact = one(vm, item);
+            assert_eq!(vm.trace_some(&mut exact, 1).unwrap(), 1);
+            assert!(exact.len() > 1);
+            let mut ready = Work::new_in(vm.functions.memory().clone());
+            ready.try_reserve_exact(24).unwrap();
+            ready.push(item);
+            let attempts_before = attempts.get();
+            reject.set(attempts_before + 1);
+            assert_eq!(vm.trace_some(&mut ready, 1).unwrap(), 1);
+            assert_eq!(attempts.get(), attempts_before);
+            assert!(ready.iter().eq(exact.iter()));
+            reject.set(0);
+        });
+    }
 }

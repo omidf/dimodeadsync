@@ -7,11 +7,10 @@
 
 use deadlib_render::*;
 use deadlib_render_core::ProjectionMatrix as Mat4;
-use image::{Rgba, RgbaImage};
+use deadlib_image::{Rgba, RgbaImage};
 use std::sync::Arc;
-use winit::{
-    dpi::PhysicalSize, event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows,
-    window::Window,
+use deadlib_window::{
+    dpi::PhysicalSize, event_loop::EventLoop, window::Window,
 };
 
 fn frame(mode: f32) -> RenderFrame {
@@ -80,11 +79,10 @@ fn sphere_material_pixels() {
         .build()
         .expect("event loop");
     for kind in [
-        BackendType::VulkanWgpu,
+        BackendType::preferred_vulkan(),
         BackendType::OpenGL,
         BackendType::Vulkan,
     ] {
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             events
                 .create_window(

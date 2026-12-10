@@ -3,6 +3,55 @@ impl<Profile, OverlayActor, CapturedActor, StateDelta>
 where
     Profile: GameplayProfileData,
 {
+    /// The meter identity belongs to P1 for routine's shared life bar. This
+    /// boundary does not itself change the meter or publish Player history.
+    pub fn notify_life_changed(&mut self, player: usize) {
+        let owner = if self.setup.session.play_style.is_routine() { 0 } else { player };
+        if let Some(mut callback) = self.life_changed_callback.take() {
+            callback(self, owner);
+            self.life_changed_callback = Some(callback);
+        }
+    }
+
+    fn apply_player_life_event(
+        &mut self,
+        player: usize,
+        seconds: f32,
+        delta: f32,
+        event: CourseLifeEvent,
+    ) {
+        // The retained Lua scene installs the synchronous Player boundary and
+        // owns failure commitment after its actor update. Ordinary gameplay
+        // has no such boundary, so it retains its permanent failure policy.
+        if self.life_changed_callback.is_none() {
+            apply_course_life_event(&mut self.players_runtime.players[player], seconds, delta, event);
+            self.share_routine_life(player);
+            return;
+        }
+        let owner = if self.setup.session.play_style.is_routine() { 0 } else { player };
+        let failed = self.players_runtime.players[owner].stage_failed;
+        let broadcast = matches!(self.players_runtime.players[player].course_life, CourseLifeState::Bar)
+            && !failed;
+        let record = apply_course_life_event_before_record(
+            &mut self.players_runtime.players[player], seconds, delta, event, failed);
+        self.share_routine_life(player);
+        if broadcast { self.notify_life_changed(player); }
+        if matches!(self.players_runtime.players[player].course_life, CourseLifeState::Bar) {
+            let runtime = &mut self.players_runtime.players[player];
+            if !runtime.stage_failed && runtime.life > 0.0 {
+                runtime.is_failing = false;
+                runtime.fail_time = None;
+            }
+            self.share_routine_life(player);
+        }
+        // A listener may have called SetLife. Player::ChangeLifeRecord reads
+        // the actual meter after the synchronous broadcast has returned.
+        if record {
+            let runtime = &mut self.players_runtime.players[player];
+            runtime.stage_life_record.record(runtime.life_record_source.value(runtime.life));
+        }
+    }
+
     /// Player::SetLife writes the meter directly, even after stage failure.
     /// Failure policy is evaluated by the normal screen update afterwards.
     pub fn set_player_life_from_script(&mut self, player: usize, life: f32) {
@@ -10,7 +59,9 @@ where
         let seconds = self.current_music_time_seconds();
         let runtime = &mut self.players_runtime.players[player];
         let old = runtime.life;
+        runtime.stage_life_record.record(runtime.life_record_source.value(old));
         runtime.life = life.clamp(0.0, 1.0);
+        runtime.stage_life_record.record(runtime.life_record_source.value(runtime.life));
         deadsync_rules::life::record_life_change(
             &mut runtime.life_history, seconds,
             runtime.life_record_source.value(old), runtime.life_record_source.value(runtime.life));
@@ -35,9 +86,13 @@ where
     pub fn record_player_life_from_script(&mut self, player: usize, life: f32) {
         if player >= self.setup.num_players.min(MAX_PLAYERS) { return; }
         let seconds = self.current_music_time_seconds();
+        let gameplay_seconds = self.boundary.gameplay_seconds;
         let runtime = &mut self.players_runtime.players[player];
         let before = runtime.life_history.last().map_or(runtime.life, |&(_, life)| life);
         deadsync_rules::life::record_life_change(&mut runtime.life_history, seconds, before, life);
+        // SM_NotesEnded records failed life against gameplay time, unlike
+        // Player::ChangeLifeRecord's accumulated steps-time axis.
+        runtime.stage_life_record.record_at(gameplay_seconds, life);
         self.display.density_graph.life_dirty[player] = true;
     }
 
@@ -122,10 +177,9 @@ where
             let mini_percent = effective_mini_percent_for_player(self, player);
             let mini = self.profiles_runtime.profiles[player]
                 .effective_mini_value_with_visual_mask(visual_mask, mini_percent);
-            let mut field_zoom = mini.mul_add(-0.5, 1.0);
-            if field_zoom.abs() < 0.01 {
-                field_zoom = 0.01;
-            }
+            // Player applies raw Mini scale. ArrowEffects clamps only the
+            // divisor used to position the reverse receptor row.
+            let field_zoom = mini.mul_add(-0.5, 1.0);
 
             let perspective = effective_perspective_effects_for_player(self, player);
             let draw_scale = self.profiles_runtime.profiles[player]
@@ -165,7 +219,7 @@ where
     }
 
     pub fn refresh_seek_dependent_state(&mut self) {
-        self.mods.attacks.reset_window_times();
+        self.attacks_mut().reset_window_times();
         // A seek reconstructs settled targets; a zero-length live update keeps
         // Current unchanged, as PlayerOptions::Approach does.
         refresh_active_attack_masks(self, f32::MAX);
@@ -431,8 +485,8 @@ where
 
                 let side_effect_plan = mine_hit_side_effect_plan(scoring_blocked);
                 if side_effect_plan.apply_life_change {
-                    apply_course_life_event(
-                        &mut self.players_runtime.players[player],
+                    self.apply_player_life_event(
+                        player,
                         current_music_time,
                         side_effect_plan.life_delta,
                         CourseLifeEvent::Mine,
@@ -623,6 +677,10 @@ where
         let player_update =
             apply_hold_let_go_player_state(&mut player_state, update.stats_update, scoring_blocked);
         apply_hold_resolution_player_state(&mut self.players_runtime.players[player], player_state);
+        if !scoring_blocked {
+            let failed = self.players_runtime.players[player].stage_failed;
+            self.players_runtime.players[player].stage_score.hold(update.result, failed);
+        }
         if !scoring_blocked && let Some(routine) = self.players_runtime.routine.as_mut() {
             routine.hold(note_type, update.result);
         }
@@ -638,8 +696,8 @@ where
         }
         if player_update.apply_life_change {
             let current_music_time = self.current_music_time_seconds();
-            apply_course_life_event(
-                &mut self.players_runtime.players[player],
+            self.apply_player_life_event(
+                player,
                 current_music_time,
                 player_update.life_delta,
                 CourseLifeEvent::HoldLetGo,
@@ -673,7 +731,12 @@ where
         let player = self.player_for_col(column);
         let scoring_blocked = self.autoplay_blocks_scoring();
         let note_type = self.chart_runtime.notes[note_index].note_type;
-        let player_dead = self.player_score_is_blocked(player);
+        let score_before_life = self.life_changed_callback.is_some();
+        let player_dead = if score_before_life {
+            self.players_runtime.players[player].stage_failed
+        } else {
+            self.player_score_is_blocked(player)
+        };
         let Some(update) = apply_hold_success_update(
             self.chart_runtime.notes[note_index].hold.as_mut(),
             &mut self.hold_runtime.hold_decay_active,
@@ -694,13 +757,27 @@ where
             scoring_blocked,
         );
         apply_hold_resolution_player_state(&mut self.players_runtime.players[player], player_state);
+        if !scoring_blocked {
+            let failed = self.players_runtime.players[player].stage_failed;
+            self.players_runtime.players[player].stage_score.hold(update.result, failed);
+        }
         if !scoring_blocked && let Some(routine) = self.players_runtime.routine.as_mut() {
             routine.hold(note_type, update.result);
         }
+        // Native HandleHoldScore publishes actual dance points before Player
+        // changes life. A synchronous LifeChanged listener must see this Held
+        // score even though its life history still describes the prior meter.
+        if score_before_life && hold_resolution_updates_grade_totals(
+            update.result,
+            player_update.stats_update,
+            self.players_runtime.players[player].stage_failed,
+        ) {
+            update_itg_grade_totals(&mut self.players_runtime.players[player]);
+        }
         if player_update.apply_life_change {
             let current_music_time = self.current_music_time_seconds();
-            apply_course_life_event(
-                &mut self.players_runtime.players[player],
+            self.apply_player_life_event(
+                player,
                 current_music_time,
                 player_update.life_delta,
                 CourseLifeEvent::HoldHeld,
@@ -710,7 +787,7 @@ where
         if player_update.capture_failed_ex_score_inputs {
             self.capture_failed_ex_score_inputs(player, self.player_blue_window_ms(player));
         }
-        if hold_resolution_updates_grade_totals(
+        if !score_before_life && hold_resolution_updates_grade_totals(
             update.result,
             player_update.stats_update,
             self.player_score_is_blocked(player),
@@ -764,10 +841,10 @@ where
         self.record_ghost_judgment(player);
         self.display.hold_feedback.set_hold_judgment(
             column,
-            Some(HoldJudgmentRenderInfo {
-                result: HoldResult::Missed,
-                started_at_screen_s: self.boundary.total_elapsed_in_screen,
-            }),
+            Some(hold_judgment_render_info(
+                HoldResult::Missed,
+                self.boundary.total_elapsed_in_screen,
+            )),
         );
     }
 
@@ -781,30 +858,6 @@ where
             ActiveHoldResolution::Success { note_index } => {
                 self.handle_hold_success(column, note_index);
             }
-        }
-    }
-
-    #[inline(always)]
-    pub fn settle_due_autoplay_active_holds(&mut self, cutoff_time_ns: SongTimeNs) {
-        if self.setup.session.play_style.is_pump() {
-            return;
-        }
-        let active_mask = self.hold_runtime.active_hold_mask();
-        if active_mask == 0 {
-            return;
-        }
-        let mut events = [None; MAX_COLS];
-        let update = collect_due_autoplay_active_hold_resolutions_masked(
-            &mut self.hold_runtime.active_holds,
-            active_mask,
-            self.setup.num_cols,
-            cutoff_time_ns,
-            &mut events,
-        );
-        self.hold_runtime
-            .set_active_hold_mask(update.remaining_mask);
-        for event in events.iter().take(update.event_count).flatten() {
-            self.resolve_active_hold(event.column, event.resolution);
         }
     }
 
@@ -1132,6 +1185,7 @@ where
             player_runtime.checkpoints_missed = player_runtime.checkpoints_missed.saturating_add(1);
         }
         let mut combo_state = player_combo_state(player_runtime);
+        let previous_combo = combo_state.combo;
         let combo_update = combo::apply_row_combo_state(
             &mut combo_state,
             grade,
@@ -1140,14 +1194,19 @@ where
         );
         write_player_combo_state(player_runtime, combo_state);
         update_itg_grade_totals(player_runtime);
+        // Native checkpoint handling updates ComboList before ChangeLife;
+        // PlayerStageStats:MaxCombo reads that list during the notification.
+        let checkpoint_second =
+            song_time_ns_to_seconds(self.hold_runtime.pump_events[row_start].time_ns);
+        player_runtime.record_combo(previous_combo, checkpoint_second);
         let life_delta = if checkpoint_hit {
             deadsync_rules::life::LIFE_HELD
         } else {
             deadsync_rules::life::LIFE_LET_GO
         };
-        apply_course_life_event(
-            player_runtime,
-            song_time_ns_to_seconds(self.hold_runtime.pump_events[row_start].time_ns),
+        self.apply_player_life_event(
+            player,
+            checkpoint_second,
             life_delta,
             if checkpoint_hit {
                 CourseLifeEvent::CheckpointHit
@@ -1155,9 +1214,8 @@ where
                 CourseLifeEvent::CheckpointMiss
             },
         );
+        let player_runtime = &mut self.players_runtime.players[player];
         apply_combo_update(player_runtime, combo_update, combo_milestones_enabled);
-        player_runtime.recorded_max_combo =
-            player_runtime.recorded_max_combo.max(player_runtime.combo);
         self.share_routine_life(player);
         if !checkpoint_hit {
             self.capture_failed_ex_score_inputs(player, self.player_blue_window_ms(player));
@@ -1281,13 +1339,7 @@ where
                 let active_matches = self.hold_runtime.active_holds[column]
                     .as_ref()
                     .is_some_and(|active| active.note_index == note_index);
-                if lane_pressed && self.chart_runtime.notes[note_index].result.is_none() {
-                    self.judge_a_tap(column, event.time_ns);
-                }
-                let active_matches_after = self.hold_runtime.active_holds[column]
-                    .as_ref()
-                    .is_some_and(|active| active.note_index == note_index);
-                if !active_matches && !active_matches_after {
+                if !active_matches {
                     self.start_unstepped_pump_hold(event, lane_pressed);
                 }
             }
@@ -1525,6 +1577,9 @@ where
             judgment,
             MAX_COLS,
         );
+        if let Some(row_entry_index) = update.ready_row_entry {
+            self.chart_runtime.row_indices.queue_judged_row(row_entry_index);
+        }
         let effects = update.effects;
         if let Some(column) = effects.trigger_miss_flash_column {
             self.trigger_column_flash_for_grade(column, judgment.grade);
@@ -1614,6 +1669,115 @@ where
         )
     }
 
+    /// Music time whose automatic misses and mine avoids can be finalized.
+    /// A live queue without a correlated drain boundary is not settled yet.
+    pub fn settled_music_time_ns(&self, music_time_ns: SongTimeNs) -> Option<SongTimeNs> {
+        if song_time_ns_invalid(music_time_ns) {
+            return None;
+        }
+        self.input_resolution_delay_ns()
+            .map(|delay| clamp_song_time_ns(i128::from(music_time_ns) - i128::from(delay)))
+    }
+
+    fn input_resolution_delay_ns(&self) -> Option<SongTimeNs> {
+        if self.progress.replay.mode
+            || self.live_autoplay_enabled()
+            || self.control.input_state.drain == GameplayInputDrain::Direct
+        {
+            return Some(0);
+        }
+        let drain_timing = self.control.input_state.drain_timing?;
+        let players = self.setup.num_players.min(MAX_PLAYERS);
+        // Setup and timing fields can change independently of the audio snapshot.
+        let key = GameplayInputSettlementKey {
+            debounce_bits: self.setup.config.input_debounce_seconds.to_bits(),
+            // Buffered audio can retain the previous rate after a rate change.
+            audio_rate_bits: drain_timing.seconds_per_second.to_bits(),
+            step_resolution_distance_ns: self.timing_runtime.step_resolution_distance_ns,
+            players,
+            press_windows: std::array::from_fn(|player| {
+                if player < players {
+                    let timing = &self.timing_runtime.player_judgment_timing[player];
+                    [
+                        timing.largest_tap_window_music_ns,
+                        timing.profile_music_ns.mine_window_ns,
+                    ]
+                } else {
+                    [0; 2]
+                }
+            }),
+        };
+        let settlement = self
+            .input_settlement
+            .get()
+            .filter(|cached| cached.key == key)
+            .unwrap_or_else(|| {
+                let settlement = GameplayInputSettlement::new(key);
+                self.input_settlement.set(Some(settlement));
+                settlement
+            });
+        Some(
+            drain_timing
+                .lag_music_ns
+                .saturating_add(settlement.debounce_music_ns)
+                .saturating_sub(settlement.margin_ns)
+                .max(0),
+        )
+    }
+
+    fn next_note_aging_rows(&self) -> [Option<usize>; MAX_PLAYERS] {
+        let active_players = self.setup.num_players.min(MAX_PLAYERS);
+        let GameplayChartRuntimeState {
+            notes,
+            note_time_cache_ns,
+            note_ranges,
+            mine_scan,
+            ..
+        } = &self.chart_runtime;
+        std::array::from_fn(|player| {
+            if player >= active_players {
+                return None;
+            }
+            let tap = next_time_based_tap_miss_row(
+                notes,
+                note_time_cache_ns.len(),
+                mine_scan.next_tap_miss_cursor[player],
+                player_note_range_for_ranges(note_ranges.ranges(), active_players, player),
+            );
+            let mine = mine_scan.mine_note_ix[player]
+                .get(mine_scan.next_mine_ix_cursor[player])
+                .map(|index| notes[index.get()].row_index);
+            [tap, mine].into_iter().flatten().min()
+        })
+    }
+
+    #[inline]
+    fn note_aging_cutoff_rows_when_due(
+        &mut self,
+        music_time_ns: SongTimeNs,
+    ) -> Option<[usize; MAX_PLAYERS]> {
+        let next_rows = self.next_note_aging_rows();
+        let timing = &mut self.timing_runtime;
+        let player_refs = timing.timing_players.each_ref().map(Arc::as_ref);
+        timing.time_to_beat_caches.note_aging_cutoff_rows_when_due(
+            &player_refs,
+            timing.step_resolution_distance_ns,
+            music_time_ns,
+            self.setup.num_players,
+            next_rows,
+        )
+    }
+
+    fn schedule_next_note_aging_deadline(&mut self, music_time_ns: SongTimeNs) {
+        let next_rows = self.next_note_aging_rows();
+        let timing = &mut self.timing_runtime;
+        let seconds = missed_note_cutoff_seconds(music_time_ns, timing.step_resolution_distance_ns);
+        let player_refs = timing.timing_players.each_ref().map(Arc::as_ref);
+        timing
+            .time_to_beat_caches
+            .schedule_note_aging_deadline(&player_refs, seconds, next_rows);
+    }
+
     #[inline(always)]
     fn missed_note_cutoff_rows(&mut self, music_time_ns: SongTimeNs) -> [usize; MAX_PLAYERS] {
         let num_players = self.setup.num_players;
@@ -1656,7 +1820,7 @@ where
             return;
         }
         let music_time_sec = song_time_ns_to_seconds(music_time_ns);
-        let log_mine_avoid = log::log_enabled!(log::Level::Trace);
+        let log_mine_avoid = deadlib_log::log_enabled!(deadlib_log::Level::Trace);
         if !self.autoplay_blocks_scoring() || self.avoided_mine_judgment_callback.is_some() {
             for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
                 let start = self.chart_runtime.mine_scan.next_mine_ix_cursor[player];
@@ -1684,7 +1848,7 @@ where
                 if log_mine_avoid {
                     let row_index = event.row_index;
                     let column = event.column;
-                    log::trace!(
+                    deadlib_log::trace!(
                         "MINE AVOIDED: Row {row_index}, Col {column}, Time: {music_time_sec:.2}s"
                     );
                 }
@@ -1767,7 +1931,7 @@ where
                 }
                 self.set_final_note_result(event.note_index, event.judgment);
                 let judgment_time_error_ms = event.judgment.time_error_ms;
-                if log::log_enabled!(log::Level::Debug) {
+                if deadlib_log::log_enabled!(deadlib_log::Level::Debug) {
                     let note_time = song_time_ns_to_seconds(event.note_time_ns);
                     let song_offset_s = self.clock.offsets.song_offset_seconds();
                     let global_offset_s = self.effective_player_global_offset_seconds(player);
@@ -1778,7 +1942,7 @@ where
                     let stream_delta_note_ms = (stream_pos_s - expected_stream_for_note_s) * 1000.0;
                     let stream_delta_miss_ms = (stream_pos_s - expected_stream_for_miss_s) * 1000.0;
 
-                    log::debug!(
+                    deadlib_log::debug!(
                         concat!(
                             "TIMING MISS: row={}, col={}, beat={:.3}, ",
                             "song_offset_s={:.4}, global_offset_s={:.4}, ",
@@ -1805,7 +1969,7 @@ where
                         stream_delta_miss_ms,
                     );
                 }
-                log::debug!("MISSED (time-based): Row {}", event.row_index);
+                deadlib_log::debug!("MISSED (time-based): Row {}", event.row_index);
             }
             if !update.stopped || update.event_count == 0 {
                 break;
@@ -1883,7 +2047,15 @@ where
             );
             let combo_milestones_enabled =
                 self.profiles_runtime.profiles[player].combo_milestones_enabled();
-            let player_dead = self.player_score_is_blocked(player);
+            // ScoreKeeperNormal::HandleTapNoteScoreInternal checks committed
+            // stage failure after JudgmentMessage. A Lua SetLife(0) in that
+            // callback must not suppress this row's dance points before the
+            // retained scene reaches its post-actor failure boundary.
+            let player_dead = if self.life_changed_callback.is_some() {
+                self.players_runtime.players[player].stage_failed
+            } else {
+                self.player_score_is_blocked(player)
+            };
             let p = &mut self.players_runtime.players[player];
             let carried_holds_down = carried_holds_down_at_row(
                 &self.chart_runtime.notes,
@@ -1892,6 +2064,7 @@ where
                 row_index,
             );
             let mut row_state = row_finalization_player_state(p);
+            let previous_combo = row_state.combo.combo;
             let update = apply_row_finalization_player_state(
                 &mut row_state,
                 &final_judgment,
@@ -1903,9 +2076,14 @@ where
                 miss_combo_multiplier,
             );
             set_row_finalization_player_state(p, row_state);
+            // Native integer scoring tests committed stage failure, which is
+            // later than reaching zero life during this judgment callback.
+            p.stage_score.tap(final_judgment.grade, p.stage_failed);
             if update.update_grade_totals {
                 update_itg_grade_totals(p);
             }
+            // Player updates its best combo before ChangeLife broadcasts.
+            p.record_combo(previous_combo, current_music_time);
             if let Some(routine) = self.players_runtime.routine.as_mut() {
                 routine.tap_row(
                     &final_judgment,
@@ -1916,15 +2094,18 @@ where
                 );
             }
             if plan.apply_life_change {
-                apply_course_life_event(
-                    p,
+                p.life_judgment_times.record(
+                    final_judgment.grade, p.stage_life_record.steps_seconds,
+                );
+                self.apply_player_life_event(
+                    player,
                     current_music_time,
                     plan.life_delta,
                     CourseLifeEvent::Tap(final_judgment.grade),
                 );
             }
+            let p = &mut self.players_runtime.players[player];
             apply_combo_update(p, update.combo_update, combo_milestones_enabled);
-            p.recorded_max_combo = p.recorded_max_combo.max(p.combo);
             self.share_routine_life(player);
         }
         if plan.show_final_visual {
@@ -1946,36 +2127,78 @@ where
             .current_music_time_ns
             .saturating_add(self.timing_runtime.step_resolution_distance_ns);
         for player in 0..self.setup.num_players {
-            let (row_start, row_end) = self.chart_runtime.row_indices.row_entry_ranges[player];
-            let row_count = row_end;
-            let mut scan_start =
-                self.chart_runtime.row_indices.judged_row_cursor[player].max(row_start);
-            let mut next_cursor = row_count;
-            let mut events = [None; 8];
-            loop {
-                let update = collect_ready_judged_row_events(
-                    &self.chart_runtime.row_entries,
-                    (row_start, row_end),
-                    scan_start,
-                    lookahead_time_ns,
-                    &mut events,
-                );
-                scan_start = update.next_scan_start;
-                next_cursor = next_cursor.min(update.next_cursor);
-                for event in events.iter().take(update.event_count).flatten() {
-                    self.finalize_row_judgment(
-                        player,
-                        event.row_index,
-                        event.row_entry_index,
-                        event.skip_life_change,
-                    );
-                }
-                if !update.stopped || update.event_count == 0 {
-                    break;
-                }
+            let mut ready = self.chart_runtime.row_indices.ready_judged_row_at_time(
+                player,
+                &self.chart_runtime.row_entries,
+                lookahead_time_ns,
+            );
+            if ready.is_none() {
+                continue;
             }
-            self.chart_runtime.row_indices.judged_row_cursor[player] = next_cursor;
+            // An out-of-order timestamp can block later rows. Autosync and
+            // judgment callbacks can also change eligibility within a batch.
+            if !self.chart_runtime.row_indices.judged_row_times_ordered[player]
+                || self.autosync_mode() != AutosyncMode::Off
+                || self.tap_row_judgment_callback.is_some()
+                || self.life_changed_callback.is_some()
+            {
+                self.scan_ready_judged_rows(player, lookahead_time_ns);
+                continue;
+            }
+            while let Some(index) = ready {
+                self.chart_runtime.row_indices.ready_judged_rows[player].pop();
+                let row = &self.chart_runtime.row_entries[index];
+                self.finalize_row_judgment(
+                    player,
+                    row.row_index.get(),
+                    index,
+                    row.had_provisional_early_hit,
+                );
+                ready = self.chart_runtime.row_indices.ready_judged_row_at_time(
+                    player,
+                    &self.chart_runtime.row_entries,
+                    lookahead_time_ns,
+                );
+            }
+            let indices = &mut self.chart_runtime.row_indices;
+            indices.judged_row_cursor[player] = advance_judged_row_cursor_for_entries(
+                &self.chart_runtime.row_entries,
+                indices.row_entry_ranges[player],
+                indices.judged_row_cursor[player],
+                lookahead_time_ns,
+            );
         }
+    }
+
+    fn scan_ready_judged_rows(&mut self, player: usize, lookahead_time_ns: SongTimeNs) {
+        let (row_start, row_end) = self.chart_runtime.row_indices.row_entry_ranges[player];
+        let mut scan_start =
+            self.chart_runtime.row_indices.judged_row_cursor[player].max(row_start);
+        let mut next_cursor = row_end;
+        let mut events = [None; 8];
+        loop {
+            let update = collect_ready_judged_row_events(
+                &self.chart_runtime.row_entries,
+                (row_start, row_end),
+                scan_start,
+                lookahead_time_ns,
+                &mut events,
+            );
+            scan_start = update.next_scan_start;
+            next_cursor = next_cursor.min(update.next_cursor);
+            for event in events.iter().take(update.event_count).flatten() {
+                self.finalize_row_judgment(
+                    player,
+                    event.row_index,
+                    event.row_entry_index,
+                    event.skip_life_change,
+                );
+            }
+            if !update.stopped || update.event_count == 0 {
+                break;
+            }
+        }
+        self.chart_runtime.row_indices.judged_row_cursor[player] = next_cursor;
     }
 
     #[inline(always)]
@@ -2033,60 +2256,15 @@ where
     }
 
     pub fn run_autoplay(&mut self, now_music_time_ns: SongTimeNs) {
-        if !self.stage_autoplay_enabled() {
+        if self.live_autoplay_enabled() {
+            self.cross_pad_stick_rows(now_music_time_ns);
+        }
+    }
+
+    fn run_autoplay_rolls(&mut self, now_music_time_ns: SongTimeNs) {
+        if !self.live_autoplay_enabled() {
             return;
         }
-
-        for player in 0..self.setup.num_players {
-            let note_range = self.note_range_for_player(player);
-            let mut cursor = self.autoplay_cursor(player).max(note_range.0);
-            // Player::CrossedRows uses the float displayed beat and truncates
-            // to the native note row. A rounded float can cross a row before
-            // its precise nanosecond deadline; waiting for that deadline loses
-            // a whole gameplay frame. Delay rows cross only after the delay.
-            let position = self.timing_runtime.timing_players[player]
-                .get_song_position(song_time_ns_to_seconds(now_music_time_ns));
-            let crossed_row = (position.beat * ROWS_PER_BEAT as f32) as i32;
-            loop {
-                while cursor < note_range.1 && self.chart_runtime.notes[cursor].result.is_some() {
-                    cursor += 1;
-                }
-                if position.is_in_delay || crossed_row < 0 || cursor >= note_range.1
-                    || beat_to_note_row(self.chart_runtime.notes[cursor].beat) > crossed_row {
-                    break;
-                }
-                let mut events = [None; MAX_COLS];
-                let update = collect_next_autoplay_row_events(
-                    &self.chart_runtime.notes,
-                    &self.chart_runtime.note_time_cache_ns,
-                    note_range,
-                    cursor,
-                    self.setup.num_cols,
-                    SongTimeNs::MAX,
-                    &mut events,
-                );
-                cursor = update.cursor;
-                if !update.row_ready {
-                    break;
-                }
-                // Finalize any already-ended autoplay holds before a new warped
-                // row on the same lane can replace the active hold slot.
-                self.settle_due_autoplay_active_holds(update.row_time_ns);
-                for event in events.iter().take(update.event_count).flatten() {
-                    self.mark_autoplay_used();
-                    match event.action {
-                        AutoplayNoteAction::Lift => {
-                            let _ = self.judge_a_lift(event.column, update.row_time_ns);
-                        }
-                        AutoplayNoteAction::Tap => {
-                            let _ = self.judge_a_tap(event.column, update.row_time_ns);
-                        }
-                    }
-                }
-            }
-            self.set_autoplay_cursor(player, cursor);
-        }
-
         let mut roll_cols = [usize::MAX; MAX_COLS];
         let roll_count = collect_active_autoplay_roll_columns_indexed(
             self.hold_runtime.active_roll_mask(),
@@ -2163,8 +2341,10 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run_pre_notes_phase(
         &mut self,
+        previous_music_time_ns: SongTimeNs,
         music_time_ns: SongTimeNs,
         display_music_time_ns: SongTimeNs,
         visual_scroll_music_time_ns: SongTimeNs,
@@ -2178,28 +2358,65 @@ where
             display_music_time_ns,
             visual_scroll_music_time_ns,
         );
-        if !self.control.paused && self.control.tick_mode == GameplayTimingTickMode::Assist {
-            let song_row = self.assist_row_no_offset_ns(music_time_ns);
-            self.run_assist_clap(
-                song_row,
-                music_time_ns,
-                seconds_per_second,
-                assist_sfx_generation,
-                assist_tick_sfx_path,
-            );
-        } else {
-            self.control
-                .assist_clap
-                .note_disabled(assist_sfx_generation);
+        match (self.control.paused, self.control.tick_mode) {
+            (false, GameplayTimingTickMode::Assist) => {
+                self.control
+                    .beat_tick
+                    .note_disabled(assist_sfx_generation);
+
+                let song_row = self.assist_row_no_offset_ns(music_time_ns);
+
+                self.run_assist_clap(
+                    song_row,
+                    music_time_ns,
+                    seconds_per_second,
+                    assist_sfx_generation,
+                    assist_tick_sfx_path,
+                );
+            }
+
+            (false, GameplayTimingTickMode::Beat) => {
+                self.control
+                    .assist_clap
+                    .note_disabled(assist_sfx_generation);
+
+                self.run_beat_tick(
+                    music_time_ns,
+                    seconds_per_second,
+                    assist_sfx_generation,
+                );
+            }
+
+            _ => {
+                self.control
+                    .assist_clap
+                    .note_disabled(assist_sfx_generation);
+
+                self.control
+                    .beat_tick
+                    .note_disabled(assist_sfx_generation);
+            }
         }
-        refresh_active_attack_masks(self, delta_time);
+        // GameState updates timed attacks before ScreenGameplay samples this
+        // frame's audio position. Lua windows still read the new visible time.
+        refresh_active_attack_masks_at_time(
+            self, delta_time, Some(song_time_ns_to_seconds(previous_music_time_ns)),
+        );
+        // Keep the native wall-clock phase even when Expand is currently off.
+        // A later attack or profile update can expose the accumulated phase.
         for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
-            let expand_period = self
-                .effective_accel_effects_for_player_with_mask(
-                    player,
-                    self.profiles_runtime.profiles[player].accel_mask_bits(),
-                )
-                .expand_period;
+            let expand_period = self.mods.settled_notefield_options[player]
+                .as_ref()
+                .map_or_else(
+                    || {
+                        let override_period = match &self.mods.song_lua_player_options[player] {
+                            Some(options) => options.accel.expand_period,
+                            None => self.mods.attacks.accel[player].expand_period,
+                        };
+                        merge_attack_value(0.0, override_period)
+                    },
+                    |options| options.accel.expand_period,
+                );
             self.mods.expand_seconds[player] = advance_expand_phase(
                 self.mods.expand_seconds[player],
                 delta_time,
@@ -2218,7 +2435,7 @@ where
     pub fn run_post_input_gameplay_phases(
         &mut self,
         previous_music_time_ns: SongTimeNs,
-        previous_roll_notes: &[Option<usize>; MAX_COLS],
+        holds_before_autoplay: bool,
         music_time_ns: SongTimeNs,
         music_time_sec: f32,
         delta_time: f32,
@@ -2230,21 +2447,24 @@ where
         } else {
             None
         };
-        let current_inputs = self.scan_held_lane_activity(previous_music_time_ns, music_time_ns);
+        // Native UpdateHoldNotes precedes CrossedRows for every preference
+        // value. A crossed head keeps its freshly reset life for this frame.
+        let previous_active_holds_us = phase_timings.active_holds_us;
+        let current_inputs = lane_inputs_from_mask(
+            self.pad_stick_pressed_lane_mask(), self.setup.num_cols.min(MAX_COLS),
+        );
         self.process_pump_hold_events(previous_music_time_ns, music_time_ns, &current_inputs);
-        if let Some(started) = held_mines_started {
-            phase_timings.held_mines_us = elapsed_us_since(started);
+        if !holds_before_autoplay {
+            let started = trace_enabled.then(Instant::now);
+            self.update_active_holds(&current_inputs, music_time_ns);
+            if let Some(started) = started {
+                phase_timings.active_holds_us = elapsed_us_since(started);
+            }
         }
-
-        let active_holds_started = if trace_enabled {
-            Some(Instant::now())
-        } else {
-            None
-        };
-        self.advance_autoplay_roll_frame(previous_roll_notes, music_time_ns, delta_time);
-        self.update_active_holds(&current_inputs, music_time_ns);
-        if let Some(started) = active_holds_started {
-            phase_timings.active_holds_us = elapsed_us_since(started);
+        self.scan_held_lane_activity(previous_music_time_ns, music_time_ns);
+        if let Some(started) = held_mines_started {
+            phase_timings.held_mines_us = elapsed_us_since(started)
+                .saturating_sub(phase_timings.active_holds_us.saturating_sub(previous_active_holds_us));
         }
         self.apply_pending_mine_hits();
 
@@ -2287,8 +2507,12 @@ where
         } else {
             None
         };
-        let cutoff_rows = self.missed_note_cutoff_rows(music_time_ns);
-        self.apply_time_based_mine_avoidance_with_cutoff(music_time_ns, &cutoff_rows);
+        let note_aging = self.settled_music_time_ns(music_time_ns).and_then(|settled| {
+            self.note_aging_cutoff_rows_when_due(settled).map(|rows| (settled, rows))
+        });
+        if let Some((settled, rows)) = &note_aging {
+            self.apply_time_based_mine_avoidance_with_cutoff(*settled, rows);
+        }
         if let Some(started) = mine_avoid_started {
             phase_timings.mine_avoid_us = elapsed_us_since(started);
         }
@@ -2298,8 +2522,13 @@ where
         } else {
             None
         };
-        self.apply_time_based_tap_misses_with_cutoff(music_time_ns, &cutoff_rows);
+        if let Some((settled, rows)) = &note_aging {
+            self.apply_time_based_tap_misses_with_cutoff(*settled, rows);
+        }
         self.resolve_pending_pump_hold_tails();
+        if let Some((settled, _)) = note_aging {
+            self.schedule_next_note_aging_deadline(settled);
+        }
         if let Some(started) = tap_miss_started {
             phase_timings.tap_miss_us = elapsed_us_since(started);
         }
@@ -2328,35 +2557,16 @@ where
     #[inline(always)]
     fn scan_held_lane_activity(
         &mut self,
-        previous_music_time_ns: SongTimeNs,
+        _previous_music_time_ns: SongTimeNs,
         music_time_ns: SongTimeNs,
     ) -> [bool; MAX_COLS] {
         let columns = self.setup.num_cols.min(MAX_COLS);
         let pressed_lane_mask =
-            self.control.input_state.pressed_lane_mask() & input_lane_mask(columns);
+            self.pad_stick_pressed_lane_mask() & input_lane_mask(columns);
         let current_inputs = lane_inputs_from_mask(pressed_lane_mask, columns);
+        self.cross_pad_stick_rows(music_time_ns);
         if pressed_lane_mask != 0 {
-            if !self.live_autoplay_enabled() {
-                let mut held_lanes = pressed_lane_mask;
-                while held_lanes != 0 {
-                    let col = held_lanes.trailing_zeros() as usize;
-                    held_lanes &= held_lanes - 1;
-                    let crossed_from_ns = self.held_mine_crossing_start_time(
-                        &current_inputs,
-                        col,
-                        previous_music_time_ns,
-                        music_time_ns,
-                    );
-                    if let Some(crossed_from_ns) = crossed_from_ns {
-                        let _ = self.try_hit_crossed_mines_while_held(
-                            col,
-                            crossed_from_ns,
-                            music_time_ns,
-                        );
-                    }
-                }
-            }
-            self.track_held_misses(&current_inputs, music_time_ns);
+            self.track_held_misses_with_mask(&current_inputs, pressed_lane_mask, music_time_ns);
         }
         self.set_previous_lane_inputs(current_inputs);
         current_inputs
@@ -2389,14 +2599,20 @@ where
     #[inline(always)]
     pub fn judge_a_tap(&mut self, column: usize, current_time_ns: SongTimeNs) -> bool {
         let hit = self.judge_a_tap_internal(column, current_time_ns);
-        if let Some(mut callback) = self.step_callback.take() {
-            callback(self, column);
-            self.step_callback = Some(callback);
-        }
+        self.dispatch_step_callback(column);
         hit
     }
 
     fn judge_a_tap_internal(&mut self, column: usize, current_time_ns: SongTimeNs) -> bool {
+        let player = self.player_for_col(column);
+        let search = self.closest_lane_note_search_cached(column, player, current_time_ns);
+        self.judge_a_tap_with_search(column, current_time_ns, search, None)
+    }
+
+    fn judge_a_tap_with_search(
+        &mut self, column: usize, current_time_ns: SongTimeNs, search: LaneNoteSearch,
+        synthetic_step: Option<SyntheticStepTiming>,
+    ) -> bool {
         let rate = normalized_song_rate(self.music_rate());
         let timing_hit_log = timing_hit_log_enabled();
         let input_log = gameplay_input_log_enabled();
@@ -2408,7 +2624,6 @@ where
         let hide_early_dw_column_flash =
             self.profiles_runtime.profiles[player].hide_early_dw_column_flash();
         let scoring_blocked = self.autoplay_blocks_scoring();
-        let search = self.closest_lane_note_search_cached(column, player, current_time_ns);
         let lane_notes = &self.chart_runtime.lane_indices.note_indices[column];
         let current_row_index = search.current_row_index;
         if let Some((note_index, _)) = search.candidate {
@@ -2468,11 +2683,26 @@ where
                 return false;
             }
 
-            let Some(mut hit) = self.note_hit_eval(
-                player,
-                self.chart_runtime.note_time_cache_ns[note_index],
-                current_time_ns,
-            ) else {
+            let note_time_ns = self.chart_runtime.note_time_cache_ns[note_index];
+            let w5_ns = self.timing_runtime.player_judgment_timing[player]
+                .profile_music_ns.windows_ns[4];
+            // Native Pump hold heads use the first enabled judgment whenever
+            // they are not too early, including synthetic steps beyond W5 late.
+            // Their measured offset remains the actual offset of that step.
+            let hit = if self.setup.session.play_style.is_pump()
+                && matches!(note_type, NoteType::Hold | NoteType::Roll)
+                && w5_ns != 0
+                && time_error_music_ns >= w5_ns.saturating_neg()
+            {
+                self.note_hit_eval(player, note_time_ns, note_time_ns)
+                    .map(|mut hit| {
+                        hit.measured_offset_music_ns = time_error_music_ns;
+                        hit
+                    })
+            } else {
+                self.note_hit_eval(player, note_time_ns, current_time_ns)
+            };
+            let Some(hit) = hit else {
                 log_tap_judge_candidate(
                     input_log,
                     "outside_tap_window",
@@ -2487,16 +2717,6 @@ where
                 );
                 return false;
             };
-            if self.setup.session.play_style.is_pump()
-                && matches!(note_type, NoteType::Hold | NoteType::Roll)
-                && let Some(max_hit) = self.note_hit_eval(
-                    player,
-                    self.chart_runtime.note_time_cache_ns[note_index],
-                    self.chart_runtime.note_time_cache_ns[note_index],
-                )
-            {
-                hit = max_hit;
-            }
             let (song_offset_s, global_offset_s, lead_in_s, stream_pos_s) = if timing_hit_log {
                 (
                     self.clock.offsets.song_offset_seconds(),
@@ -2589,8 +2809,8 @@ where
                         self.register_provisional_early_result(note_index, judgment);
                         let current_music_time = self.current_music_time_seconds();
                         if plan.apply_life_change {
-                            apply_course_life_event(
-                                &mut self.players_runtime.players[player],
+                            self.apply_player_life_event(
+                                player,
                                 current_music_time,
                                 plan.life_delta,
                                 CourseLifeEvent::Tap(judgment.grade),
@@ -2631,7 +2851,9 @@ where
                             lead_in_s,
                         );
 
-                        self.start_active_hold_for_hit(note_index, note_col, hit, current_time_ns);
+                        self.start_active_hold_after_step(
+                            note_index, note_col, hit, current_time_ns, synthetic_step,
+                        );
                     }
                     return true;
                 }
@@ -2705,11 +2927,13 @@ where
             if let Some(window_key) = hit_plan.receptor_window {
                 self.trigger_receptor_score_pulse(note_col, window_key);
             }
-            self.start_active_hold_for_hit(note_index, note_col, hit, current_time_ns);
+            self.start_active_hold_after_step(
+                note_index, note_col, hit, current_time_ns, synthetic_step,
+            );
             return true;
         }
         if input_log {
-            log::debug!(
+            deadlib_log::debug!(
                 concat!(
                     "GAMEPLAY TAP JUDGE: reason=no_candidate, player={}, lane={}, ",
                     "current_row={}, search_rows={}..{}, search_indices={}..{}, ",
@@ -2794,8 +3018,8 @@ where
                     self.register_provisional_early_result(note_index, judgment);
                     let current_music_time = self.current_music_time_seconds();
                     if plan.apply_life_change {
-                        apply_course_life_event(
-                            &mut self.players_runtime.players[player],
+                        self.apply_player_life_event(
+                            player,
                             current_music_time,
                             plan.life_delta,
                             CourseLifeEvent::Tap(judgment.grade),
@@ -2874,17 +3098,73 @@ where
     }
 
     pub fn track_held_misses(&mut self, inputs: &[bool; MAX_COLS], music_time_ns: SongTimeNs) {
-        track_held_misses_at_note_time_for_players(
-            &self.chart_runtime.notes,
-            &self.chart_runtime.note_time_cache_ns,
-            &mut self.hold_runtime.tap_miss_held_at_note,
-            self.chart_runtime.note_ranges.ranges(),
-            &self.chart_runtime.mine_scan.next_tap_miss_cursor,
-            self.setup.num_players,
-            self.setup.cols_per_player,
-            inputs,
-            &self.control.input_state.lane_pressed_since_ns,
-            music_time_ns,
+        let mut pressed_lanes = 0;
+        for (column, &pressed) in inputs.iter().enumerate() {
+            if pressed {
+                pressed_lanes |= input_lane_bit(column);
+            }
+        }
+        self.track_held_misses_with_mask(inputs, pressed_lanes, music_time_ns);
+    }
+
+    #[inline]
+    fn track_held_misses_with_mask(
+        &mut self,
+        inputs: &[bool; MAX_COLS],
+        pressed_lanes: LaneMask,
+        music_time_ns: SongTimeNs,
+    ) {
+        let num_players = self.setup.num_players.min(MAX_PLAYERS);
+        let cols_per_player = self.setup.cols_per_player;
+        let input_state = &mut self.control.input_state;
+        let press_changes = input_state.take_held_miss_press_changes();
+        let pressed_since_ns = &input_state.lane_pressed_since_ns;
+        let tracking = &mut self.hold_runtime.held_miss_tracking;
+        tracking.update_pressed_lanes(
+            pressed_lanes,
+            press_changes,
+            pressed_since_ns,
+            num_players,
+            cols_per_player,
         );
+        for player in 0..num_players {
+            let cursor = &mut tracking.cursors[player];
+            let tap_miss_cursor = self.chart_runtime.mine_scan.next_tap_miss_cursor[player];
+            // Aging may advance beyond the cached future note on unusual timing.
+            if music_time_ns < cursor.next_note_time_ns && tap_miss_cursor <= cursor.next_note {
+                continue;
+            }
+            let col_range = player_column_range(cols_per_player, player);
+            let player_lanes = input_lane_mask(col_range.1) & !input_lane_mask(col_range.0);
+            if pressed_lanes & player_lanes == 0 {
+                continue;
+            }
+            let note_range = player_note_range_for_ranges(
+                self.chart_runtime.note_ranges.ranges(),
+                num_players,
+                player,
+            );
+            let start = cursor.next_note.max(tap_miss_cursor).max(note_range.0);
+            let note_times = &self.chart_runtime.note_time_cache_ns;
+            cursor.next_note = track_held_misses_at_note_time_for_player(
+                &self.chart_runtime.notes,
+                note_times,
+                &mut self.hold_runtime.tap_miss_held_at_note,
+                note_range,
+                col_range,
+                start,
+                inputs,
+                pressed_since_ns,
+                music_time_ns,
+            );
+            cursor.next_note_time_ns = if cursor.next_note < note_range.1 {
+                note_times.get(cursor.next_note).copied().unwrap_or(i64::MAX)
+            } else {
+                i64::MAX
+            };
+            if cursor.next_note > start {
+                cursor.checked_through_ns = cursor.checked_through_ns.max(music_time_ns);
+            }
+        }
     }
 }

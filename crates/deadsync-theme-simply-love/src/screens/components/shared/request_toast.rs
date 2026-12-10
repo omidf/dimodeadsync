@@ -14,7 +14,7 @@
 //! timing and picks the corner; this draws one pose.
 
 use crate::act;
-use deadlib_assets::AssetManager;
+use deadlib_assets::AssetView;
 use deadlib_present::actors::Actor;
 use deadlib_present::font;
 use deadlib_present::space::{screen_height, screen_width};
@@ -139,7 +139,7 @@ fn frame(spot: ToastSpot, w: f32, h: f32) -> Frame {
     Frame { x, y, width, from }
 }
 
-pub fn push(actors: &mut Vec<Actor>, toast: &RequestToast<'_>, assets: &AssetManager) {
+pub fn push(actors: &mut Vec<Actor>, toast: &RequestToast<'_>, assets: &dyn AssetView) {
     let shown = toast.visibility.clamp(0.0, 1.0);
     if shown <= 0.0 {
         return;

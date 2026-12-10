@@ -50,11 +50,13 @@
 //! - Worst frame cost: one mutex acquisition plus an `Arc` clone. Nothing here
 //!   touches the network or the disk on the caller's thread.
 
-use crate::pack_archive::{self, ArchiveError, PackIndex, SimfileTags, SongMatch};
+use crate::network;
+use crate::pack_archive::{
+    self, AUDIO_EXTENSIONS, ArchiveError, PackIndex, SimfileTags, SongMatch,
+};
 use crate::song_preview;
 use crate::stepmaniaonline::{self, StepManiaOnlineError};
 use deadsync_chart::song::ITG_SYNC_OFFSET_SECONDS;
-use deadsync_net as network;
 use deadsync_simfile::sync_offset;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
@@ -101,8 +103,6 @@ const SONG_DOWNLOAD_PREFIX: &str = ".deadsync-song-";
 /// skips that prefix: a half-extracted song is never found by a rescan that
 /// happens to run meanwhile.
 const SONG_STAGING_PREFIX: &str = "._deadsync-song-";
-/// What the game can play, by extension.
-const AUDIO_EXTENSIONS: [&str; 6] = ["ogg", "mp3", "wav", "flac", "opus", "oga"];
 
 /// Where every single song lands. All of it null-synced: a song from a pack
 /// taken to be ITG-synced has its offsets moved to NULL as it installs, so it
@@ -579,7 +579,7 @@ pub(crate) fn resolve_song(
                     Err(error) => {
                         // Damaged, not missing: remembered as titled nothing,
                         // so it is not fetched again.
-                        log::debug!(
+                        deadlib_log::debug!(
                             "Could not read {} in pack {}: {error}",
                             index.entries[entry].name,
                             index.pack_id
@@ -809,7 +809,7 @@ pub fn runtime_preview_start(pack_id: u64, title: &str, artist: &str, cache_dir:
         .name("content-preview".to_owned())
         .spawn(move || run_preview(&job));
     if let Err(error) = spawn {
-        log::warn!("Could not start the content preview worker: {error}");
+        deadlib_log::warn!("Could not start the content preview worker: {error}");
         fail_preview(generation, "could not start the preview".to_owned());
     }
 }
@@ -869,9 +869,9 @@ fn fail_preview(generation: u64, message: String) {
         snapshot.message = Some(message.clone());
     });
     if published {
-        log::warn!("Content preview failed: {message}");
+        deadlib_log::warn!("Content preview failed: {message}");
     } else {
-        log::debug!("Discarding stale content preview generation {generation}: {message}");
+        deadlib_log::debug!("Discarding stale content preview generation {generation}: {message}");
     }
 }
 
@@ -939,17 +939,17 @@ fn run_preview(job: &PreviewJob) {
                 snapshot.audio_path = Some(path.clone());
             });
             if published {
-                log::info!(
+                deadlib_log::info!(
                     "Content preview ready for '{}' (pack {}).",
                     job.title,
                     job.pack_id
                 );
             } else if let Err(error) = stepmaniaonline::remove_temp_path(&path) {
                 // Replaced while the last bytes landed. Nothing will play it.
-                log::debug!("Could not remove a replaced preview file: {error}");
+                deadlib_log::debug!("Could not remove a replaced preview file: {error}");
             }
         }
-        Err(Failure::Stale) => log::debug!(
+        Err(Failure::Stale) => deadlib_log::debug!(
             "Discarding stale content preview generation {}.",
             job.generation
         ),
@@ -978,7 +978,7 @@ fn fetch_audio(
     let final_path = job.dir.join(name.as_str());
     let part_path = job.dir.join(format!("{name}.part"));
     if let Err(error) = stepmaniaonline::remove_temp_path(&part_path) {
-        log::debug!("Could not clear a leftover preview download: {error}");
+        deadlib_log::debug!("Could not clear a leftover preview download: {error}");
     }
 
     let generation = job.generation;
@@ -1013,7 +1013,7 @@ fn fetch_audio(
         Ok(()) => Ok(final_path),
         Err(failure) => {
             if let Err(error) = stepmaniaonline::remove_temp_path(&part_path) {
-                log::warn!("Could not remove a partial preview download: {error}");
+                deadlib_log::warn!("Could not remove a partial preview download: {error}");
             }
             // Stopped by the callback because the preview was replaced.
             let cancelled = matches!(&failure, Failure::Archive(error) if error.is_cancelled());
@@ -1043,7 +1043,7 @@ fn sweep_preview_dir(dir: &Path) {
             continue;
         }
         if let Err(error) = fs::remove_file(entry.path()) {
-            log::debug!(
+            deadlib_log::debug!(
                 "Could not remove old preview file {:?}: {error}",
                 entry.path()
             );
@@ -1154,7 +1154,7 @@ fn queue_song_record(
                 return Err("too many songs are on their way".to_owned());
             };
             let evicted = runtime.installs.remove(index);
-            log::debug!(
+            deadlib_log::debug!(
                 "Evicted content song install history for '{}' (pack {}).",
                 evicted.title,
                 evicted.pack_id
@@ -1254,7 +1254,7 @@ fn sweep_song_leftovers(job: &SongJob) {
                 && name.ends_with(".part")
                 && let Err(error) = stepmaniaonline::remove_temp_path(&entry.path())
             {
-                log::warn!("Could not remove an old song download: {error}");
+                deadlib_log::warn!("Could not remove an old song download: {error}");
             }
         }
     };
@@ -1283,7 +1283,7 @@ fn run_song_job(job: &SongJob) {
                 install.phase = SongInstallPhase::Installed;
                 install.message = Some(message);
             });
-            log::info!(
+            deadlib_log::info!(
                 "Installed '{}' from pack {} into '{}'.",
                 job.title,
                 job.pack_id,
@@ -1291,7 +1291,7 @@ fn run_song_job(job: &SongJob) {
             );
         }
         Err(message) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Could not install '{}' from pack {}: {message}",
                 job.title,
                 job.pack_id
@@ -1393,10 +1393,10 @@ fn install_song(job: &SongJob) -> Result<PathBuf, String> {
     });
 
     if let Err(error) = stepmaniaonline::remove_temp_path(&download) {
-        log::warn!("Could not remove a song download: {error}");
+        deadlib_log::warn!("Could not remove a song download: {error}");
     }
     if let Err(error) = stepmaniaonline::remove_temp_path(&staging) {
-        log::warn!("Could not remove a song staging folder: {error}");
+        deadlib_log::warn!("Could not remove a song staging folder: {error}");
     }
     result
 }
@@ -1434,7 +1434,7 @@ fn write_pack_ini_if_absent(group_dir: &Path) {
         Ok(true) => return,
         Ok(false) => {}
         Err(error) => {
-            log::warn!("Could not look for the singles Pack.ini: {error}");
+            deadlib_log::warn!("Could not look for the singles Pack.ini: {error}");
             return;
         }
     }
@@ -1446,7 +1446,7 @@ fn write_pack_ini_if_absent(group_dir: &Path) {
     match written {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => log::warn!("Could not write the singles Pack.ini: {error}"),
+        Err(error) => deadlib_log::warn!("Could not write the singles Pack.ini: {error}"),
     }
 }
 
@@ -1675,6 +1675,28 @@ mod tests {
         );
         let silent = one_song_pack(&["song.ssc", "bg.png"]);
         assert_eq!(audio_entry(&silent, 0, &song_data("song.ogg", "")), None);
+    }
+
+    #[test]
+    fn wave_aliases_select_named_music_and_preview_before_fallback_audio() {
+        let index = one_song_pack(&[
+            "song.ssc",
+            "fallback.ogg",
+            "music.wave",
+            "clips/preview.WaVe",
+        ]);
+        assert_eq!(
+            audio_entry(&index, 0, &song_data("MUSIC.WAVE", "clips\\PREVIEW.wave")),
+            Some((3, true)),
+        );
+        assert_eq!(
+            audio_entry(&index, 0, &song_data("MUSIC.WAVE", "missing.wave")),
+            Some((2, false)),
+        );
+        assert_eq!(
+            audio_entry(&index, 0, &song_data("missing.wave", "")),
+            Some((1, false)),
+        );
     }
 
     #[test]

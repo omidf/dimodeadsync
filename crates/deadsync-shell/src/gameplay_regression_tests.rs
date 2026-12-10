@@ -1,10 +1,8 @@
-use deadsync_core::input::{MAX_COLS, MAX_PLAYERS};
+use deadsync_core::input::MAX_PLAYERS;
 use deadsync_gameplay::{
     ActiveComboMilestone, ComboMilestoneKind, CourseDisplayCarry, CourseDisplayTiming,
     CourseDisplayTotals, GameplayConfig, GameplayMiniIndicatorData, GameplayNoteskinData,
-    GameplayNoteskinEffects, GameplayReceptorGlowBehavior, GameplayReceptorStepBehavior,
-    GameplaySession, GameplayTween, GameplayViewport, LeadInTiming, MINE_EXPLOSION_DURATION,
-    RECEPTOR_STEP_WINDOWS, ReplayInputEdge, ReplayOffsetSnapshot, TAP_EXPLOSION_WINDOWS,
+    GameplaySession, GameplayViewport, LeadInTiming, ReplayInputEdge, ReplayOffsetSnapshot,
     cached_hold_end_time_ns, refresh_active_attack_masks,
 };
 use deadsync_rules::scroll::ScrollSpeedSetting;
@@ -16,13 +14,15 @@ mod song_fixture;
 
 use deadsync_profile_gameplay::GameplayProfile;
 
-type State = deadsync_theme_simply_love::screens::gameplay::GameplayCoreState;
+type State = deadsync_assets::gameplay_stage::GameplayCoreState;
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::gameplay_entry::SONG_LUA_MEDIA_PROBES;
 
-    use super::{MAX_COLS, MAX_PLAYERS, ScrollSpeedSetting, refresh_active_attack_masks};
+    use super::{MAX_PLAYERS, ScrollSpeedSetting, refresh_active_attack_masks};
+    use crate::graphics::RenderAssets;
     use deadlib_present::{
         actors::{Actor, SpriteSource},
         compose::{self, TextureContext, TextureMeta},
@@ -32,18 +32,30 @@ pub(crate) mod tests {
         DrawOp,
         frame_compare::{compare_render_frames, compare_render_frames_semantic},
     };
-    use deadsync_assets::noteskin::{self, Noteskin};
+    use deadsync_assets::gameplay_noteskin::{GameplayNoteskinAssets, gameplay_noteskin_assets};
+    use deadsync_assets::gameplay_stage::{
+        ActiveGameplayStage, GameplayHost, GameplayStageInput, GameplayStagePresenter,
+        PracticeEditorPresentation, PracticeLivePresentation, PracticeStagePresenter,
+        PreparedGameplayStage, prepare_gameplay_stage,
+    };
+    use deadsync_assets::noteskin;
     use deadsync_assets::song_lua::compile_song_lua;
     use deadsync_chart::SongData;
     use deadsync_chart::{ChartData, GameplayChartData};
     use deadsync_core::note::NoteType;
-    use deadsync_noteskin::{
-        NoteskinSlot, ReceptorGlowBehavior, ReceptorStepBehavior, Style, TweenType,
-    };
+    use deadsync_noteskin::{NoteskinSlot, Style};
     use deadsync_profile as profile_data;
     use deadsync_profile::compat as profile;
     use deadsync_rules::judgment::{JudgeGrade, Judgment, TimingWindow};
+    use deadsync_song_lua::gameplay_presentation::{
+        FieldHudBuffers, FieldPresentation, FramePresentationContext, GameplayFrameBuffers,
+        GameplayFramePresenter, GameplayFrameView, SongFrameContent, compose_stage_frame,
+    };
+    use deadsync_song_lua::playback::{
+        FieldFrame, FieldLayout, FrameScratch, GameplayActorSegments, ScreenLayer,
+    };
     use deadsync_theme_simply_love::screens::gameplay as screen_gameplay;
+    use deadsync_theme_simply_love::views::GameplayInitView;
 
 
     use std::sync::{Arc, LazyLock, Mutex};
@@ -53,6 +65,10 @@ pub(crate) mod tests {
     };
 
     static SESSION_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+    include!("looping_rooms_regression_tests.rs");
+    include!("paperclip_regression_tests.rs");
+    include!("native_gameplay_regression_tests.rs");
 
 
     #[test]
@@ -68,7 +84,7 @@ pub(crate) mod tests {
                     .unwrap_or_else(|error| panic!("dance/{name} should load: {error}")),
             )
         };
-        let assets = screen_gameplay::GameplayNoteskinAssets {
+        let assets = GameplayNoteskinAssets {
             noteskin: [Some(load("lambda")), None],
             mine_noteskin: [Some(load("cel")), None],
             receptor_noteskin: [Some(load("ddr-note")), None],
@@ -199,171 +215,6 @@ pub(crate) mod tests {
         f()
     }
 
-    #[inline(always)]
-    fn test_gameplay_tween(tween: TweenType) -> super::GameplayTween {
-        match tween {
-            TweenType::Linear => super::GameplayTween::Linear,
-            TweenType::Accelerate => super::GameplayTween::Accelerate,
-            TweenType::Decelerate => super::GameplayTween::Decelerate,
-            TweenType::Smooth => super::GameplayTween::Smooth,
-        }
-    }
-
-    #[inline(always)]
-    fn test_gameplay_receptor_glow_behavior(
-        behavior: ReceptorGlowBehavior,
-    ) -> super::GameplayReceptorGlowBehavior {
-        super::GameplayReceptorGlowBehavior {
-            press_duration: behavior.press_duration,
-            press_alpha_start: behavior.press_alpha_start,
-            press_alpha_end: behavior.press_alpha_end,
-            press_zoom_start: behavior.press_zoom_start,
-            press_zoom_end: behavior.press_zoom_end,
-            press_tween: test_gameplay_tween(behavior.press_tween),
-            lift_finishes_press: behavior.lift_finishes_press,
-            lift_interrupts_press: behavior.lift_interrupts_press,
-            lift_alpha_start: behavior.lift_alpha_start,
-            lift_zoom_start: behavior.lift_zoom_start,
-            duration: behavior.duration,
-            alpha_start: behavior.alpha_start,
-            alpha_end: behavior.alpha_end,
-            zoom_start: behavior.zoom_start,
-            zoom_end: behavior.zoom_end,
-            tween: test_gameplay_tween(behavior.tween),
-            blend_add: behavior.blend_add,
-        }
-    }
-
-    #[inline(always)]
-    fn test_gameplay_receptor_step_behavior(
-        behavior: ReceptorStepBehavior,
-    ) -> super::GameplayReceptorStepBehavior {
-        super::GameplayReceptorStepBehavior {
-            duration: behavior.duration,
-            zoom_start: behavior.zoom_start,
-            zoom_end: behavior.zoom_end,
-            tween: test_gameplay_tween(behavior.tween),
-            interrupts: behavior.interrupts,
-        }
-    }
-
-    fn test_noteskin_data(
-        cols_per_player: usize,
-        num_players: usize,
-        player_profiles: &[profile_data::Profile; MAX_PLAYERS],
-        session: &super::GameplaySession,
-    ) -> super::GameplayNoteskinData {
-        let style = Style {
-            num_cols: cols_per_player,
-            num_players: 1,
-        };
-        let mut runtime_profiles = (*player_profiles).clone();
-        if session.p2_runtime_player() {
-            runtime_profiles[0] = runtime_profiles[1].clone();
-        }
-        let noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS] = std::array::from_fn(|player| {
-            if player >= num_players {
-                return None;
-            }
-            let skin = runtime_profiles[player].noteskin.to_string();
-            noteskin::load_itg_skin_cached(&style, &skin).ok()
-        });
-        let mine_noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS] = std::array::from_fn(|player| {
-            if player >= num_players {
-                return None;
-            }
-            let skin = runtime_profiles[player]
-                .resolved_mine_noteskin()
-                .to_string();
-            noteskin::load_itg_skin_cached(&style, &skin)
-                .ok()
-                .or_else(|| noteskin[player].clone())
-        });
-        let receptor_noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS] =
-            std::array::from_fn(|player| {
-                if player >= num_players {
-                    return None;
-                }
-                let skin = runtime_profiles[player]
-                    .resolved_receptor_noteskin()
-                    .to_string();
-                noteskin::load_itg_skin_cached(&style, &skin)
-                    .ok()
-                    .or_else(|| noteskin[player].clone())
-            });
-        let tap_explosion_noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS] =
-            std::array::from_fn(|player| {
-                if player >= num_players {
-                    return None;
-                }
-                let Some(skin) = runtime_profiles[player].resolved_tap_explosion_noteskin() else {
-                    return None;
-                };
-                noteskin::load_itg_skin_cached(&style, skin.as_str())
-                    .ok()
-                    .or_else(|| noteskin[player].clone())
-            });
-        let mut effects = super::GameplayNoteskinEffects::default();
-        let cols = cols_per_player.min(MAX_COLS);
-        for player in 0..num_players.min(MAX_PLAYERS) {
-            let receptor_ns = receptor_noteskin[player]
-                .as_deref()
-                .or_else(|| noteskin[player].as_deref());
-            if let Some(ns) = receptor_ns {
-                effects.set_receptor_glow_behavior(
-                    player,
-                    test_gameplay_receptor_glow_behavior(ns.receptor_glow_behavior),
-                );
-                for col in 0..cols {
-                    for window in super::RECEPTOR_STEP_WINDOWS {
-                        effects.set_receptor_step_behavior(
-                            player,
-                            col,
-                            window,
-                            test_gameplay_receptor_step_behavior(
-                                ns.receptor_step_behavior_for_col(col, window),
-                            ),
-                        );
-                    }
-                }
-            }
-
-            let tap_ns = if runtime_profiles[player].tap_explosion_noteskin_hidden() {
-                None
-            } else {
-                tap_explosion_noteskin[player]
-                    .as_deref()
-                    .or_else(|| noteskin[player].as_deref())
-            };
-            if let Some(ns) = tap_ns {
-                for col in 0..cols {
-                    for window in super::TAP_EXPLOSION_WINDOWS {
-                        for bright in [false, true] {
-                            effects.set_tap_explosion_duration(
-                                player,
-                                col,
-                                window,
-                                bright,
-                                ns.tap_explosion_for_col_with_bright(col, window, bright)
-                                    .map(deadsync_noteskin::TapExplosion::duration),
-                            );
-                        }
-                    }
-                }
-            }
-
-            let duration = mine_noteskin[player]
-                .as_deref()
-                .or_else(|| noteskin[player].as_deref())
-                .and_then(|ns| ns.mine_hit_explosion.as_ref())
-                .map_or(super::MINE_EXPLOSION_DURATION, |explosion| {
-                    explosion.duration()
-                });
-            effects.set_mine_explosion_duration(player, duration);
-        }
-        super::GameplayNoteskinData { effects }
-    }
-
     fn test_dir(name: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("deadsync-gameplay-{name}-{}", std::process::id()));
@@ -404,7 +255,7 @@ pub(crate) mod tests {
 
     const FIXTURE_TEXTURES: FixtureTextureContext = FixtureTextureContext;
 
-    fn actor_tree_has_text(actors: &[Actor], expected: &str) -> bool {
+    pub(crate) fn actor_tree_has_text(actors: &[Actor], expected: &str) -> bool {
         actors.iter().any(|actor| match actor {
             Actor::Text { content, .. } => content.as_str() == expected,
             Actor::Frame { children, .. } | Actor::Camera { children, .. } => {
@@ -531,8 +382,8 @@ pub(crate) mod tests {
             .max()
     }
 
-    fn fixture_assets() -> deadlib_assets::AssetManager {
-        let mut assets = deadlib_assets::AssetManager::new();
+    pub(crate) fn fixture_assets() -> RenderAssets {
+        let mut assets = RenderAssets::new();
         let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let asset_root = project_root.join("assets");
         for spec in deadsync_theme_simply_love::asset_manifest().fonts {
@@ -579,6 +430,62 @@ pub(crate) mod tests {
             &deadlib_render_core::BackendType::Software.to_string(), Some(32.0))
     }
 
+    pub(crate) type MountedStageFixture = GameplayHost<
+        deadsync_online::gameplay_lobby::GameplayLobbySession,
+        crate::mounted_theme::MountedGameplay,
+    >;
+
+    pub(crate) fn build_mounted_test_state(
+        simfile: &Path,
+        viewport: GameplayViewport,
+        session: GameplaySession,
+        profiles: [profile_data::Profile; MAX_PLAYERS],
+        presentation: crate::mounted_theme::GameplayPresentationMount,
+    ) -> MountedStageFixture {
+        use deadsync_theme::views::{GameplayStageIntro, GameplayStageView};
+
+        let (mut prepared, scene, init) = prepare_stage_fixture(
+            simfile, viewport, session, profiles, "Software", Some(32.0), false, None, None, false,
+        );
+        let config = deadsync_config::app_config::Config {
+            arrowcloud_regular_boards: Some(init.runtime.policy.scorebox_pane_filter.arrowcloud_regular),
+            ..Default::default()
+        };
+        (presentation.prepare)(&mut prepared);
+        crate::gameplay_runtime::present_stage(
+            prepared, scene, None,
+            crate::gameplay_runtime::GameplayStartup {
+                mini_indicator: Default::default(),
+                lobby_session: deadsync_online::gameplay_lobby::GameplayLobbySession::new(
+                    Default::default(), init.runtime.joined, init.runtime.player_side,
+                ),
+                score_refresh: Default::default(),
+                scores: init.scores,
+            },
+            |stage, assets, scores| {
+                (presentation.build)(
+                    stage,
+                    assets,
+                    &GameplayStageView {
+                        intro: GameplayStageIntro::Song {
+                            round: Some(1),
+                            event_name: deadsync_simfile::event_intro::song_event_name(stage.song())
+                                .map(Arc::from),
+                        },
+                        replay: None,
+                        course: None,
+                    },
+                    &config,
+                    Some(deadsync_assets::gameplay_presentation::GameplayPresentationInit {
+                        hud: init.hud,
+                        judgment_palettes: init.judgment_palettes,
+                    }),
+                    scores,
+                )
+            },
+        )
+    }
+
     fn build_test_state_with_renderer(
         simfile: &Path,
         viewport: GameplayViewport,
@@ -617,11 +524,99 @@ pub(crate) mod tests {
         until_beat: Option<f32>,
         live_diagnostic: bool,
     ) -> screen_gameplay::State {
-        // Fixture charts are loaded at zero global offset below. Compile and
-        // play with that same clock rather than the cabinet default (-8 ms).
-        let config = GameplayConfig { global_offset_seconds: 0.0, ..Default::default() };
+        build_test_state_with_lua_mode_and_clocks(
+            simfile,
+            viewport,
+            session,
+            player_profiles,
+            renderer,
+            until_beat,
+            live_diagnostic,
+            None,
+            None,
+        )
+    }
+
+    fn build_test_state_with_lua_mode_and_clocks(
+        simfile: &Path,
+        viewport: GameplayViewport,
+        session: GameplaySession,
+        player_profiles: [profile_data::Profile; MAX_PLAYERS],
+        renderer: &str,
+        until_beat: Option<f32>,
+        live_diagnostic: bool,
+        configure_compile_clocks: Option<&dyn Fn(&mut deadsync_song_lua::SongLuaCompileContext)>,
+        config_override: Option<GameplayConfig>,
+    ) -> screen_gameplay::State {
+        build_test_state_with_lua_preparation(
+            simfile, viewport, session, player_profiles, renderer, until_beat,
+            live_diagnostic, configure_compile_clocks, config_override, false,
+        )
+    }
+
+    // Bounded gameplay fixtures can exercise the same dependency fallback as
+    // production without changing tests that explicitly verify finite capture.
+    fn build_test_state_with_lua_preparation(
+        simfile: &Path,
+        viewport: GameplayViewport,
+        session: GameplaySession,
+        player_profiles: [profile_data::Profile; MAX_PLAYERS],
+        renderer: &str,
+        until_beat: Option<f32>,
+        live_diagnostic: bool,
+        configure_compile_clocks: Option<&dyn Fn(&mut deadsync_song_lua::SongLuaCompileContext)>,
+        config_override: Option<GameplayConfig>,
+        runtime_fallback: bool,
+    ) -> screen_gameplay::State {
+        let (mut prepared, scene, mut init) = prepare_stage_fixture(
+            simfile, viewport, session, player_profiles, renderer, until_beat,
+            live_diagnostic, configure_compile_clocks, config_override, runtime_fallback,
+        );
+        prepared.configure_density_graph(deadsync_theme_simply_love::step_stats::density_graph_layout);
+        let scores = std::mem::take(&mut init.scores);
+        crate::gameplay_runtime::present_stage(
+            prepared,
+            scene,
+            None,
+            crate::gameplay_runtime::GameplayStartup {
+                mini_indicator: Default::default(),
+                lobby_session: deadsync_online::gameplay_lobby::GameplayLobbySession::new(
+                    Default::default(),
+                    init.runtime.joined,
+                    init.runtime.player_side,
+                ),
+                score_refresh: Default::default(),
+                scores,
+            },
+            move |stage, assets, scores| {
+                init.scores = scores;
+                screen_gameplay::GameplayPresentation::from_stage(
+                    stage, assets, Arc::from("EVENT"), None, None, None, init,
+                )
+            },
+        )
+    }
+
+    fn prepare_stage_fixture(
+        simfile: &Path,
+        viewport: GameplayViewport,
+        session: GameplaySession,
+        player_profiles: [profile_data::Profile; MAX_PLAYERS],
+        renderer: &str,
+        until_beat: Option<f32>,
+        live_diagnostic: bool,
+        configure_compile_clocks: Option<&dyn Fn(&mut deadsync_song_lua::SongLuaCompileContext)>,
+        config_override: Option<GameplayConfig>,
+        runtime_fallback: bool,
+    ) -> (PreparedGameplayStage, Option<deadsync_song_lua::SongLuaLiveScene>, GameplayInitView) {
+        // Ordinary fixtures use zero global offset. Native-oracle fixtures can
+        // supply recorded preferences consistently to parsing and playback.
+        let config = config_override.unwrap_or(GameplayConfig {
+            global_offset_seconds: 0.0,
+            ..Default::default()
+        });
         let song = Arc::new(
-            deadsync_simfile::app_runtime::parse_song_for_test(simfile, 0.0)
+            deadsync_simfile::app_runtime::parse_song_for_test(simfile, config.global_offset_seconds)
                 .expect("generated gameplay fixture should parse"),
         );
         let chart_ix = song
@@ -630,7 +625,9 @@ pub(crate) mod tests {
             .position(|chart| chart.difficulty.eq_ignore_ascii_case("challenge"))
             .unwrap_or(0);
         let gameplay_chart = Arc::new(
-            deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[chart_ix], 0.0)
+            crate::song_loading::load_gameplay_charts(
+                &song, &[chart_ix], config.global_offset_seconds,
+            )
                 .expect("generated gameplay fixture chart should load")
                 .remove(0),
         );
@@ -652,12 +649,13 @@ pub(crate) mod tests {
             .clone_from(&player_profiles[1].display_name);
         hud.p2.guest = false;
         hud.p2.hide_username = false;
-        let init_view = deadsync_theme_simply_love::views::GameplayInitView {
+        let init_view = GameplayInitView {
             hud,
             ..Default::default()
         };
-        let prepared = if until_beat.is_none() {
+        let prepared = if until_beat.is_none() && configure_compile_clocks.is_none() {
             crate::gameplay_entry::prepare_song_lua(
+                SONG_LUA_MEDIA_PROBES,
                 &song,
                 &charts,
                 std::array::from_fn(|p| &gameplay_charts[p].timing),
@@ -681,6 +679,7 @@ pub(crate) mod tests {
             )
         } else {
             let mut context = crate::gameplay_entry::song_lua_context(
+                SONG_LUA_MEDIA_PROBES,
                 &song,
                 &charts,
                 std::array::from_fn(|p| &gameplay_charts[p].timing),
@@ -701,41 +700,48 @@ pub(crate) mod tests {
             if let Some(beat) = until_beat {
                 context.music_length_seconds = gameplay_charts[0].timing.get_time_for_beat_exact(beat);
             }
-            deadsync_song_lua::playback::prepare_song_lua(
-                &song,
-                &context,
-                deadsync_assets::song_lua::compile_song_lua,
-                deadsync_assets::song_lua::compile_song_lua_layers,
-            )
+            if let Some(configure_clocks) = configure_compile_clocks {
+                configure_clocks(&mut context);
+            }
+            if runtime_fallback {
+                deadsync_song_lua::playback::prepare_song_lua_with_runtime_fallback(
+                    &song, &context, deadsync_assets::song_lua::compile_song_lua,
+                    deadsync_assets::song_lua::compile_song_lua_layers,
+                )
+            } else {
+                deadsync_song_lua::playback::prepare_song_lua(
+                    &song,
+                    &context,
+                    deadsync_assets::song_lua::compile_song_lua,
+                    deadsync_assets::song_lua::compile_song_lua_layers,
+                )
+            }
         };
-        screen_gameplay::init(
+        let (prepared, scene) = prepare_gameplay_stage(GameplayStageInput {
             song,
             charts,
             gameplay_charts,
             viewport,
             session,
             config,
-            5,
-            1.0,
+            active_color_index: 5,
+            music_rate: 1.0,
             scroll_speed,
             player_profiles,
-            None,
-            None,
-            None,
-            Arc::from("EVENT"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            [deadsync_gameplay::CourseLifeConfig::Bar; MAX_PLAYERS],
-            false,
-            None,
-            None,
-            [0; MAX_PLAYERS],
-            prepared,
-            init_view,
-        )
+            replay_edges: None,
+            replay_offsets: None,
+            lead_in_timing: None,
+            course_display_carry: None,
+            course_display_totals: None,
+            course_display_timing: None,
+            course_modifiers: None,
+            course_life_config: [deadsync_gameplay::CourseLifeConfig::Bar; MAX_PLAYERS],
+            include_post_fail_passes: false,
+            combo_carry: [0; MAX_PLAYERS],
+            song_lua_data: prepared,
+            mini_indicator: Default::default(),
+        });
+        (prepared, scene, init_view)
     }
 
     #[test]
@@ -852,14 +858,14 @@ pub(crate) mod tests {
                     has_music_mapping: true, valid_at_host_nanos: 1_000_000,
                     ..Default::default()
                 }, ..Default::default()
-            }, || 1_000_000, &mut Vec::new());
-            let output = state.take_song_lua_output();
+            }, 0.001, || 1_000_000, &mut Vec::new());
+            let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "fixture Lua frame failed: {:?}", output.errors);
         }
     }
 
     fn add_sprite_core_feedback(
-        state: &mut screen_gameplay::State,
+        state: &mut ActiveGameplayStage,
         player_idx: usize,
         column: usize,
         combo: u32,
@@ -888,7 +894,7 @@ pub(crate) mod tests {
 
     fn compose_fixture_frame_with_textures<T: TextureContext + ?Sized>(
         state: &mut screen_gameplay::State,
-        assets: &deadlib_assets::AssetManager,
+        assets: &RenderAssets,
         metrics: &space::Metrics,
         actors: &mut Vec<deadlib_present::actors::Actor>,
         text_cache: &mut compose::TextLayoutCache,
@@ -907,29 +913,75 @@ pub(crate) mod tests {
         )
     }
 
+    #[derive(Clone, Copy)]
+    struct FixtureFrameView {
+        presentation: screen_gameplay::ActorViewOverride,
+        preview: Option<SongFrameContent>,
+    }
+
+    impl From<screen_gameplay::ActorViewOverride> for FixtureFrameView {
+        fn from(presentation: screen_gameplay::ActorViewOverride) -> Self {
+            Self {
+                presentation,
+                preview: None,
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the render-frame fixture keeps actor composition inputs explicit"
     )]
     fn compose_fixture_frame_with_view<T: TextureContext + ?Sized>(
         state: &mut screen_gameplay::State,
-        assets: &deadlib_assets::AssetManager,
+        assets: &RenderAssets,
         metrics: &space::Metrics,
         actors: &mut Vec<deadlib_present::actors::Actor>,
         text_cache: &mut compose::TextLayoutCache,
         scratch: &mut compose::ComposeScratch,
-        view: screen_gameplay::ActorViewOverride,
+        view: impl Into<FixtureFrameView>,
         texture_ctx: &T,
     ) -> deadlib_render_core::RenderFrame {
+        compose_fixture_frame_with_view_and_clock(
+            state, assets, metrics, actors, text_cache, scratch, view, texture_ctx, None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "native frame inputs remain explicit")]
+    fn compose_fixture_frame_with_view_and_clock<T: TextureContext + ?Sized>(
+        state: &mut screen_gameplay::State,
+        assets: &RenderAssets,
+        metrics: &space::Metrics,
+        actors: &mut Vec<deadlib_present::actors::Actor>,
+        text_cache: &mut compose::TextLayoutCache,
+        scratch: &mut compose::ComposeScratch,
+        view: impl Into<FixtureFrameView>,
+        texture_ctx: &T,
+        game_time: Option<f64>,
+    ) -> deadlib_render_core::RenderFrame {
         actors.clear();
-        let segments = crate::gameplay_runtime::push_actors(
-            actors,
-            state,
-            assets,
-            view,
-            123.0,
-            deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default(),
-        );
+        let FixtureFrameView {
+            presentation: view,
+            preview,
+        } = view.into();
+        let uptime_seconds = game_time.unwrap_or(123.0);
+        let policy = deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default();
+        let segments = match preview {
+            Some(song_content) => screen_gameplay::compose_frame(
+                state,
+                actors,
+                FramePresentationContext {
+                    assets,
+                    view,
+                    uptime_seconds,
+                    policy,
+                },
+                song_content,
+            ),
+            None => {
+                crate::gameplay_runtime::push_actors(actors, state, assets, view, uptime_seconds, policy)
+            }
+        };
         let actor_segments = segments.segments(state.song_frame(), actors);
         compose::build_passes(
             actor_segments,
@@ -937,7 +989,7 @@ pub(crate) mod tests {
             [0.0, 0.0, 0.0, 1.0],
             metrics,
             assets.fonts(),
-            10.0,
+            game_time.map_or(10.0, |time| time as f32),
             text_cache,
             scratch,
             texture_ctx,
@@ -947,7 +999,7 @@ pub(crate) mod tests {
 
     fn compose_fixture_frame(
         state: &mut screen_gameplay::State,
-        assets: &deadlib_assets::AssetManager,
+        assets: &RenderAssets,
         metrics: &space::Metrics,
         actors: &mut Vec<deadlib_present::actors::Actor>,
         text_cache: &mut compose::TextLayoutCache,
@@ -966,7 +1018,7 @@ pub(crate) mod tests {
 
     fn compose_practice_fixture_frame(
         state: &mut deadsync_theme_simply_love::screens::practice::State,
-        assets: &deadlib_assets::AssetManager,
+        assets: &RenderAssets,
         metrics: &space::Metrics,
         actors: &mut Vec<deadlib_present::actors::Actor>,
         text_cache: &mut compose::TextLayoutCache,
@@ -997,7 +1049,7 @@ pub(crate) mod tests {
 
     fn prepare_fixture_frame(
         state: &mut screen_gameplay::State,
-        assets: &deadlib_assets::AssetManager,
+        assets: &RenderAssets,
         metrics: &space::Metrics,
         actors: &mut Vec<deadlib_present::actors::Actor>,
         text_cache: &mut compose::TextLayoutCache,
@@ -1032,7 +1084,7 @@ pub(crate) mod tests {
 
     fn assert_repeatable_frame(
         state: &mut screen_gameplay::State,
-        assets: &deadlib_assets::AssetManager,
+        assets: &RenderAssets,
         metrics: &space::Metrics,
         actors: &mut Vec<deadlib_present::actors::Actor>,
         text_cache: &mut compose::TextLayoutCache,
@@ -1168,7 +1220,7 @@ L000
         simfile: &Path,
     ) -> (
         screen_gameplay::State,
-        deadlib_assets::AssetManager,
+        RenderAssets,
         space::Metrics,
     ) {
         let metrics = space::Metrics::centered(640.0, 480.0);
@@ -1307,9 +1359,9 @@ end }
             let mut state = build_test_state_with_renderer(&fixture.simfile, GameplayViewport::design(),
                 GameplaySession::default(), std::array::from_fn(|_| profile_data::Profile {
                     noteskin: profile_data::NoteSkin::new("cel"), ..Default::default()
-                }), "Vulkan (wgpu)");
+                }), "Vulkan");
             assert!(state.song_lua.is_none(), "Vulkan must render compiled Lua");
-            state.background_texture_key = deadlib_assets::media_path_key(
+            state.presentation.background.media.background_texture_key = deadlib_assets::media_path_key(
                 state.song().background_path.as_deref().expect("Sharkmode background"));
             set_fixture_time(&mut state, 0.0);
             let mut gpu = SongLuaNotePixelCapture::new(&state, &metrics,
@@ -1320,6 +1372,113 @@ end }
                 assert!(gpu.capture_named(&mut state, &metrics, beat, "sharkmode") > 100,
                     "Sharkmode tap notes must reach the framebuffer at beat {beat}");
             }
+        });
+    }
+
+    #[test]
+    fn gameplay_stage_survives_replacing_presentation() {
+        with_session(profile_data::PlayStyle::Single, profile_data::PlayerSide::P1,
+            true, false, || {
+            let simfile = write_fixture("presentation-swap", "+#TITLE:Presentation swap;
+#MUSIC:music.wav;
+#BPMS:0=120;
+#NOTEDATA:;
+#STEPSTYPE:dance-single;
+#DIFFICULTY:Easy;
+#METER:1;
+#NOTES:
+1000
+0000
+0010
+0000
+;
+");
+            space::set_current_metrics(space::Metrics::centered(854.0, 480.0));
+            space::set_current_window_px(1280, 720);
+            let mut state = build_test_state(
+                &simfile,
+                GameplayViewport::design(),
+                GameplaySession::default(),
+                std::array::from_fn(|_| profile_data::Profile::default()),
+            );
+            set_fixture_time(&mut state, 0.25);
+            let time = state.stage.current_music_time_ns();
+            let chart = std::ptr::from_ref(state.stage.charts()[0].as_ref());
+            let scratch = std::ptr::from_ref(state.stage.song_frame());
+            let life = state.stage.players()[0].life;
+            let pack_group = Arc::clone(&state.pack_group);
+            let assets = fixture_assets();
+            let mut actors = Vec::new();
+            let mut render = |state: &mut screen_gameplay::State| {
+                actors.clear();
+                let segments = crate::gameplay_runtime::push_actors(
+                    &mut actors, state, &assets, Default::default(), 1.0, Default::default(),
+                );
+                assert!(segments.segments(state.song_frame(), &actors).count() > 0);
+            };
+            render(&mut state);
+            let mut score_profiles =
+                std::array::from_fn(|_| deadsync_score::GameplayScoreboxProfileSnapshot::default());
+            score_profiles[0].gs_active = true;
+            state.score_refresh = deadsync_profile_gameplay::stage_scores::GameplayScoreRefresh::new(
+                score_profiles,
+                &[Some(deadsync_score::CachedPlayerLeaderboardData::loading()), None],
+                [Some(profile_data::MiniIndicatorScoreType::Itg), None],
+            );
+            let replacement = screen_gameplay::GameplayPresentation::from_stage(
+                &state.stage,
+                deadsync_assets::gameplay_stage::GameplayStageAssets {
+                    hide_song_intro: false,
+                    pack_group: Arc::from("Presentation-only pack"),
+                    pack_banner_path: None,
+                },
+                Arc::from("REPLACEMENT"),
+                None,
+                None,
+                None,
+                Default::default(),
+            );
+            state.presentation = replacement;
+            let loading = state.score_refresh.poll(&mut state.stage.gameplay, |_, _| {
+                Some(deadsync_score::CachedPlayerLeaderboardData::loading())
+            });
+            assert!(loading.iter().all(Option::is_none));
+            assert!(state.score_refresh.has_pending());
+            let updates = state.score_refresh.poll(&mut state.stage.gameplay, |hash, _| {
+                assert!(!hash.is_empty());
+                let pane = deadsync_score::leaderboard_pane(
+                    "GrooveStats",
+                    vec![deadsync_score::LeaderboardEntry {
+                        rank: 1,
+                        name: "Rival".into(),
+                        machine_tag: None,
+                        score: 9_750.0,
+                        date: String::new(),
+                        is_rival: true,
+                        is_self: false,
+                        is_fail: false,
+                    }],
+                    false,
+                ).unwrap();
+                Some(deadsync_score::CachedPlayerLeaderboardData::ready(
+                    deadsync_score::PlayerLeaderboardData {
+                        panes: vec![pane],
+                        srpg_self_score: None,
+                        itl_self_score: None,
+                        itl_self_rank: None,
+                    },
+                ))
+            });
+            assert!(updates[0].is_some() && updates[1].is_none());
+            assert!(!state.score_refresh.has_pending());
+            assert_eq!(state.stage.mini_indicator_rival_score_percent(0), 97.5);
+            render(&mut state);
+            assert_eq!(&*state.presentation.stage_intro_text, "REPLACEMENT");
+            assert_eq!(state.stage.current_music_time_ns(), time);
+            assert_eq!(state.stage.players()[0].life, life);
+            assert_eq!(state.pack_group, pack_group);
+            assert_eq!(std::ptr::from_ref(state.stage.charts()[0].as_ref()), chart);
+            assert_eq!(std::ptr::from_ref(state.stage.song_frame()), scratch);
         });
     }
 
@@ -1406,21 +1565,21 @@ return Def.ActorFrame { Name = 'Foreground',
                 GameplaySession::default(), std::array::from_fn(|_| profile_data::Profile::default()),
                 "Software", None, true);
             assert!(state.song_lua.is_some(), "runtime mode retains its VM");
-            let startup = state.take_song_lua_output();
+            let startup = state.stage.take_output();
             assert!(startup.errors.is_empty(), "{:?}", startup.errors);
             // Foreground::HandleMessage suppresses loading-time On. Its first
             // Update at the authored start beat dispatches On instead.
             assert_eq!(startup.broadcasts.iter().filter(|event| event.1 == "LiveEntry").count(), 0);
             assert_eq!(startup.broadcasts.iter().filter(|event| event.1 == "LiveInit").count(), 1);
-            assert!(state.take_song_lua_output().broadcasts.is_empty());
+            assert!(state.stage.take_output().broadcasts.is_empty());
             state.boundary.total_elapsed_in_screen = 10.0;
             screen_gameplay::update(&mut state, 0.0, deadsync_gameplay::GameplayAudioSnapshot {
                 stream_clock: deadsync_gameplay::GameplayStreamClockSnapshot {
                     music_nanos: 0, has_music_mapping: true,
                     valid_at_host_nanos: 1_000_000, ..Default::default()
                 }, ..Default::default()
-            }, || 1_000_000, &mut Vec::new());
-            let activation = state.take_song_lua_output();
+            }, 0.001, || 1_000_000, &mut Vec::new());
+            let activation = state.stage.take_output();
             assert!(activation.errors.is_empty(), "{:?}", activation.errors);
             assert_eq!(activation.broadcasts.iter().filter(|event| event.1 == "LiveEntry").count(), 1,
                 "foreground activation at music={}, beat={}, broadcasts={:?}",
@@ -1445,14 +1604,14 @@ return Def.ActorFrame { Name = 'Foreground',
                     }, ..Default::default()
                 };
                 let mut effects = Vec::new();
-                screen_gameplay::update(&mut state, 0.1, snapshot, || 1_000_000, &mut effects);
-                let output = state.take_song_lua_output();
+                screen_gameplay::update(&mut state, 0.1, snapshot, 0.001, || 1_000_000, &mut effects);
+                let output = state.stage.take_output();
                 assert!(output.errors.is_empty(), "{:?}", output.errors);
                 assert_eq!(output.broadcasts.iter().filter(|event| event.1 == "LiveFrame").count(), 1);
                 let transition = (tick == 2).then(|| deadsync_song_lua::SongLuaLiveRequest::Transition("SM_DoNextScreen".into()));
                 assert_eq!(output.request, transition, "tick={tick}, progress={}", state.players_runtime.players[0].current_possible_points);
                 assert_eq!(output.broadcasts.iter().filter(|event| event.1 == "LiveOff").count(), usize::from(tick == 2));
-                assert!(state.take_song_lua_output().broadcasts.is_empty());
+                assert!(state.stage.take_output().broadcasts.is_empty());
                 assert_eq!(state.players_runtime.players[0].current_possible_points, progress,
                     "clock={}, autoplay={}, notes={:?}, counts={:?}", state.current_music_time_seconds(),
                     state.live_autoplay_enabled(), state.chart_runtime.notes.iter().map(|note| note.beat).collect::<Vec<_>>(),
@@ -1466,8 +1625,11 @@ return Def.ActorFrame { Name = 'Foreground',
                 for (color, x) in [([0.37, 0.19, 0.63, 1.0], 80.0 * tick as f32 + 10.0),
                     ([0.81, 0.17, 0.29, 1.0], 10.0 * progress as f32 + 10.0),
                     ([0.23, 0.71, 0.41, 1.0], 20.0 * tick as f32 + 10.0)] {
+                    // Song Lua sprites submit RageColor bytes, while the
+                    // fixture declares its identifying tint in Lua floats.
+                    let tint = color.map(|channel| f32::from((channel * 256.0) as u8) / 255.0);
                     let markers: Vec<_> = frame.sprite_instances.iter().filter(|instance|
-                        (0..4).all(|axis| (instance.tint[axis] - color[axis]).abs() < 1e-5)).collect();
+                        (0..4).all(|axis| (instance.tint[axis] - tint[axis]).abs() < 1e-5)).collect();
                     assert_eq!(markers.len(), 1, "live marker {color:?} at {now}");
                     // Renderer instances use the centered world coordinate system.
                     assert!((markers[0].center[0] + 320.0 - x).abs() < 1e-4, "rendered parent pose at {now}: {:?}", markers[0].center);
@@ -1566,7 +1728,7 @@ end
                             profiles, "Software", None, true,
                         );
                         assert!(state.song_lua.is_some(), "Runtime mode retains the Lua scene");
-                        assert!(state.take_song_lua_output().errors.is_empty());
+                        assert!(state.stage.take_output().errors.is_empty());
                         state.boundary.total_elapsed_in_screen = 10.0;
                         state.gameplay.set_live_autoplay_enabled(true);
                         for tick in 0..=540 {
@@ -1579,8 +1741,8 @@ end
                                         has_music_mapping: true, valid_at_host_nanos: host_nanos,
                                         ..Default::default()
                                     }, ..Default::default()
-                                }, || host_nanos, &mut Vec::new());
-                            let output = state.take_song_lua_output();
+                                }, host_nanos as f64 / 1e9, || host_nanos, &mut Vec::new());
+                            let output = state.stage.take_output();
                             assert!(output.errors.is_empty(), "tick {tick}: {:?}", output.errors);
                             if ![30, 300, 540].contains(&tick) { continue; }
                             // Verify the VM independently before checking the state
@@ -1634,11 +1796,11 @@ end
                 let policy =
                     deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default();
                 for restart in [false, true] {
-                    state.hide_song_intro = false;
+                    state.presentation.hide_song_intro = false;
                     let (visible, duration) =
                         screen_gameplay::in_transition(Some(&state), &assets, restart, policy);
                     assert!(!visible.is_empty());
-                    state.hide_song_intro = true;
+                    state.presentation.hide_song_intro = true;
                     let (hidden, hidden_duration) =
                         screen_gameplay::in_transition(Some(&state), &assets, restart, policy);
                     assert!(hidden.is_empty());
@@ -1705,8 +1867,10 @@ end
                             profiles,
                         );
                         set_fixture_time(&mut state, 1.0);
-                        assert!(state.song_media.refresh_foreground(&state.gameplay),
-                            "native foreground media must actually activate");
+                        assert!(
+                            state.stage.refresh_song_foreground(),
+                            "native foreground media must actually activate"
+                        );
                         assert!(!state.song_frame().uses_song_lua_compositor());
                         let assets = fixture_assets();
                         let mut actors = Vec::new();
@@ -1718,11 +1882,15 @@ end
                             (false, false, false),
                             (true, false, false),
                         ] {
-                            let view = screen_gameplay::ActorViewOverride {
-                                hide_gameplay_hud,
-                                show_song_visuals,
-                                apply_attacks,
-                                ..Default::default()
+                            let view = FixtureFrameView {
+                                presentation: screen_gameplay::ActorViewOverride {
+                                    hide_gameplay_hud,
+                                    ..Default::default()
+                                },
+                                preview: Some(SongFrameContent::preview(
+                                    apply_attacks,
+                                    show_song_visuals,
+                                )),
                             };
                             let mut expected = compose_fixture_frame_with_view(
                                 &mut state,
@@ -1781,7 +1949,7 @@ end
                 assert!(state.tap_row_judgment_callback.is_none());
                 assert!(state.hold_judgment_callback.is_none());
                 assert!(state.avoided_mine_judgment_callback.is_none());
-                state.queue_song_lua_inputs(std::iter::from_fn(|| {
+                state.stage.song_lua.queue_inputs(std::iter::from_fn(|| {
                     panic!("ordinary gameplay must not consume Lua input events")
                 }));
                 let mut input_phases = 0;
@@ -1799,11 +1967,12 @@ end
                             },
                             ..Default::default()
                         },
+                        0.001,
                         || 1_000_000,
                         &mut effects,
                         |_| input_phases += 1,
                     );
-                    let output = state.take_song_lua_output();
+                    let output = state.stage.take_output();
                     assert!(
                         output.errors.is_empty()
                             && output.sounds.is_empty()
@@ -1888,8 +2057,9 @@ end
                 );
                 compose_scratch.recycle_frame(&mut without_feedback);
 
-                state.profiles_runtime.profiles[0]
-                    .set_scroll_option(profile_data::ScrollOption::Reverse);
+                state.update_profile(0, |profile| {
+                    profile.set_scroll_option(profile_data::ScrollOption::Reverse);
+                });
                 state.refresh_live_notefield_options(120.0);
                 add_sprite_core_feedback(&mut state, 0, 0, 42);
                 let reverse = assert_repeatable_frame(
@@ -1922,8 +2092,8 @@ end
     }
 
     #[cfg(target_os = "windows")]
-    impl winit::application::ApplicationHandler for GpuCaptureApp {
-        fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+    impl deadlib_window::application::ApplicationHandler for GpuCaptureApp {
+        fn resumed(&mut self, event_loop: &deadlib_window::event_loop::ActiveEventLoop) {
             if self.result.is_some() {
                 return;
             }
@@ -1938,11 +2108,11 @@ end
 
         fn window_event(
             &mut self,
-            event_loop: &winit::event_loop::ActiveEventLoop,
-            _window_id: winit::window::WindowId,
-            event: winit::event::WindowEvent,
+            event_loop: &deadlib_window::event_loop::ActiveEventLoop,
+            _window_id: deadlib_window::window::WindowId,
+            event: deadlib_window::event::WindowEvent,
         ) {
-            if matches!(event, winit::event::WindowEvent::CloseRequested) {
+            if matches!(event, deadlib_window::event::WindowEvent::CloseRequested) {
                 event_loop.exit();
             }
         }
@@ -1961,7 +2131,7 @@ end
 
     #[cfg(target_os = "windows")]
     struct CaptureTextureContext<'a> {
-        assets: &'a deadlib_assets::AssetManager,
+        assets: &'a RenderAssets,
         keys: std::cell::RefCell<std::collections::HashSet<String>>,
     }
 
@@ -1987,7 +2157,7 @@ end
 
     #[cfg(target_os = "windows")]
     fn load_gpu_capture_assets(
-        assets: &mut deadlib_assets::AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut deadlib_render::Backend,
     ) -> Result<(), String> {
         let texture_assets = deadsync_theme_simply_love::asset_manifest()
@@ -1999,6 +2169,7 @@ end
             deadsync_theme::ThemeAssetManifest {
                 fonts: &[],
                 textures: texture_assets.iter().copied(),
+                embedded_pngs: &[],
                 texture_needs_repeat_sampler: (deadsync_theme_simply_love::asset_manifest()
                     .texture_needs_repeat_sampler),
             },
@@ -2052,7 +2223,7 @@ end
 
     #[cfg(target_os = "windows")]
     fn ensure_gpu_capture_texture(
-        assets: &mut deadlib_assets::AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut deadlib_render::Backend,
         key: &str,
         sampler: Option<deadlib_render_core::SamplerDesc>,
@@ -2112,8 +2283,8 @@ end
 
     #[cfg(target_os = "windows")]
     fn prewarm_gpu_noteskins(
-        state: &screen_gameplay::State,
-        assets: &mut deadlib_assets::AssetManager,
+        state: &ActiveGameplayStage,
+        assets: &mut RenderAssets,
         backend: &mut deadlib_render::Backend,
     ) -> Result<(), String> {
         let mut seen = std::collections::HashSet::<String>::with_capacity(128);
@@ -2164,7 +2335,7 @@ end
     }
 
     #[cfg(target_os = "windows")]
-    fn gpu_frame_hash(image: &image::RgbaImage) -> u64 {
+    fn gpu_frame_hash(image: &deadlib_image::RgbaImage) -> u64 {
         image
             .as_raw()
             .iter()
@@ -2177,7 +2348,7 @@ end
     #[cfg(target_os = "windows")]
     fn missing_capture_texture_keys(
         texture_ctx: &CaptureTextureContext,
-        assets: &deadlib_assets::AssetManager,
+        assets: &RenderAssets,
     ) -> Vec<String> {
         texture_ctx
             .keys
@@ -2194,7 +2365,7 @@ end
     #[cfg(target_os = "windows")]
     fn missing_capture_texture_report(
         missing_keys: &[String],
-        assets: &deadlib_assets::AssetManager,
+        assets: &RenderAssets,
     ) -> String {
         missing_keys
             .iter()
@@ -2220,7 +2391,7 @@ end
     fn capture_gpu_frame(
         name: &str,
         state: &mut screen_gameplay::State,
-        assets: &mut deadlib_assets::AssetManager,
+        assets: &mut RenderAssets,
         backend: &mut deadlib_render::Backend,
         metrics: &space::Metrics,
         actors: &mut Vec<deadlib_present::actors::Actor>,
@@ -2331,8 +2502,7 @@ end
         }
 
         let path = output_dir.join(format!("sprite-core-{name}.png"));
-        image
-            .save(&path)
+        deadlib_image_io::save_png(&path, &image)
             .map_err(|error| format!("failed to save '{}': {error}", path.display()))?;
         let stats = GpuFrameStats {
             hash: gpu_frame_hash(&image),
@@ -2347,16 +2517,16 @@ end
 
     #[cfg(target_os = "windows")]
     fn capture_sprite_core_gpu(
-        event_loop: &winit::event_loop::ActiveEventLoop,
+        event_loop: &deadlib_window::event_loop::ActiveEventLoop,
         backend_type: deadlib_render_core::BackendType,
         simfile: &Path,
         output_dir: &Path,
     ) -> Result<GpuCaptureArtifacts, String> {
-        let attributes = winit::window::Window::default_attributes()
+        let attributes = deadlib_window::window::Window::default_attributes()
             .with_title("DeadSync F0 GPU capture")
             .with_visible(false)
             .with_resizable(false)
-            .with_inner_size(winit::dpi::PhysicalSize::new(640, 480));
+            .with_inner_size(deadlib_window::dpi::PhysicalSize::new(640, 480));
         let window = Arc::new(
             event_loop
                 .create_window(attributes)
@@ -2379,7 +2549,7 @@ end
             true,
         )
         .map_err(|error| format!("failed to create {backend_type} backend: {error}"))?;
-        let mut assets = deadlib_assets::AssetManager::new();
+        let mut assets = RenderAssets::new();
         let result = (|| {
             load_gpu_capture_assets(&mut assets, &mut backend)?;
             let (mut state, _, metrics) = sprite_core_fixture(simfile);
@@ -2405,8 +2575,9 @@ end
                 &mut compose_scratch,
                 output_dir,
             )?;
-            state.profiles_runtime.profiles[0]
-                .set_scroll_option(profile_data::ScrollOption::Reverse);
+            state.update_profile(0, |profile| {
+                profile.set_scroll_option(profile_data::ScrollOption::Reverse);
+            });
             state.refresh_live_notefield_options(120.0);
             add_sprite_core_feedback(&mut state, 0, 0, 42);
             let (reverse_path, reverse) = capture_gpu_frame(
@@ -2468,10 +2639,9 @@ end
     #[test]
     #[ignore = "requires an explicitly selected real GPU backend and writes PNG artifacts"]
     fn sprite_core_gpu_capture_writes_baseline() {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
         let backend_name = std::env::var("DEADSYNC_F0_BACKEND")
-            .expect("set DEADSYNC_F0_BACKEND to opengl, vulkan, or vulkan-wgpu");
+            .expect("set DEADSYNC_F0_BACKEND to opengl, vulkan, or vulkan-paced");
         let backend_type = backend_name
             .parse::<deadlib_render_core::BackendType>()
             .unwrap_or_else(|error| panic!("invalid DEADSYNC_F0_BACKEND: {error}"));
@@ -2493,7 +2663,7 @@ end
             true,
             false,
             || {
-                let mut builder = winit::event_loop::EventLoop::builder();
+                let mut builder = deadlib_window::event_loop::EventLoop::builder();
                 builder.with_any_thread(true);
                 let event_loop = builder
                     .build()
@@ -2585,7 +2755,7 @@ end
                 let mut compose_scratch = compose::ComposeScratch::default();
 
                 compose_scratch.begin_frame_stats(true);
-                let checksum = prepare_fixture_frame(
+                let mut cold = compose_fixture_frame(
                     &mut state,
                     &assets,
                     &metrics,
@@ -2594,7 +2764,7 @@ end
                     &mut compose_scratch,
                 );
                 let stats = compose_scratch.frame_stats();
-                assert_ne!(checksum, 0);
+                assert!(!cold.ops.is_empty());
                 assert!(stats.sort_fallback);
                 assert_eq!(stats.sprite_gathered, 0);
                 assert_eq!(stats.sprite_runs_after, stats.sprite_runs_before);
@@ -2605,6 +2775,19 @@ end
                     stats.sprite_runs_before,
                     stats.sprite_runs_after,
                 );
+                let expected = cold.clone();
+                compose_scratch.recycle_frame(&mut cold);
+                compose_scratch.begin_frame_stats(true);
+                let warm = compose_fixture_frame(
+                    &mut state,
+                    &assets,
+                    &metrics,
+                    &mut actors,
+                    &mut text_cache,
+                    &mut compose_scratch,
+                );
+                assert!(!compose_scratch.frame_stats().sort_fallback);
+                assert_eq!(compare_render_frames(&expected, &warm), Ok(()));
             },
         );
     }
@@ -2781,6 +2964,7 @@ M000
                     player.judgment_counts = [1, 1, 0, 0, 0, 1];
                     player.scoring_counts = player.judgment_counts;
                     player.earned_grade_points = 12;
+                    player.recorded_max_combo = 27 + runtime as u32;
                     player.holds_held = 1;
                     player.holds_held_for_score = 1;
                     player.rolls_held = 1;
@@ -2788,6 +2972,9 @@ M000
                     player.mines_avoided = 2;
                     player.calories_burned = 3.25 + runtime as f32;
                     player.life_history = vec![(0.0, 1.0), (5.0, 0.75)];
+                    player.stage_life_record.steps_seconds = 5.0;
+                    player.stage_life_record.samples = vec![(0.0, 1.0), (5.0, 0.75)];
+                    player.life_judgment_times.record(JudgeGrade::Excellent, 2.0);
                     state.progress.window_counts.canonical[runtime] =
                         deadsync_rules::timing::WindowCounts {
                             w0: 1,
@@ -2811,6 +2998,7 @@ M000
                         .expect("result on physical side");
                     assert_eq!(result.judgment_counts, [1, 1, 0, 0, 0, 1]);
                     assert_eq!(result.notes_hit, 2);
+                    assert_eq!(result.max_combo, 27 + runtime as u32);
                     assert_eq!(result.calories_burned, 3.25 + runtime as f32);
                     assert_eq!(result.column_judgments[0].w0, 1);
                     assert_eq!(result.column_judgments[1].w2, 1);
@@ -2825,6 +3013,8 @@ M000
                     assert_eq!(result.rolls_held, 1);
                     assert_eq!(result.mines_avoided, 2);
                     assert_eq!(result.life_history, [(0.0, 1.0), (5.0, 0.75)]);
+                    assert_eq!(&*result.steps_life.samples, &[(0.0, 1.0), (5.0, 0.75)]);
+                    assert_eq!(result.steps_life.judgment_times.thresholds()[0], 2.0);
                     assert!(!result.disqualified);
                 }
                 let mut context = EvaluationContextView {
@@ -2835,7 +3025,17 @@ M000
                 for (player, joined) in context.players.iter_mut().zip(joined) {
                     player.joined = joined;
                 }
-                let view = crate::session_results::evaluation_view(&state, &stage, context);
+                let view = crate::session_results::evaluation_view(
+                    &state,
+                    &stage,
+                    1,
+                    &deadsync_config::app_config::Config::default(),
+                    |player| {
+                        deadsync_theme_simply_love::screens::components::gameplay::notefield::preferred_mods_text(
+                            &state, player,
+                        )
+                    },
+                );
                 for runtime in 0..state.num_players() {
                     let score = view.score_info[runtime].as_ref().expect("evaluation view");
                     let result = stage.players[profile_data::player_side_index(score.side)]
@@ -2844,19 +3044,67 @@ M000
                     assert_eq!(score.grade, result.grade);
                     assert_eq!(score.score_percent, result.score_percent);
                     assert_eq!(score.ex_score_percent, result.ex_score_percent);
+                    assert_eq!(score.max_combo, result.max_combo);
                     assert_eq!(score.column_judgments, result.column_judgments);
                     assert_eq!(score.scatter.len(), result.scatter.len());
                     assert_eq!(score.histogram.bins, result.histogram.bins);
+                    assert!(Arc::ptr_eq(&score.steps_life.samples, &result.steps_life.samples));
                 }
-                let screen = evaluation::init(view);
+                let overview = deadsync_theme::evaluation::EvaluationOverviewPage::new(
+                    &view.score_info,
+                    view.routine_shared_score_percent,
+                    view.stage_number,
+                    deadsync_theme::select_music::SessionStyleView {
+                        double: style.is_double(),
+                        versus: style.is_versus(),
+                        primary_side: profile_data::player_side_index(context.player_side),
+                    },
+                    |side| *side == profile_data::PlayerSide::P2,
+                ).expect("prepared overview");
+                let scores = Arc::clone(&view.score_info);
+                let screen = evaluation::init(view, context);
+                assert!(Arc::ptr_eq(&scores, &screen.score_info));
+                assert!(Arc::ptr_eq(&scores, &screen.clone().score_info));
                 assert_eq!(screen.stage_duration_seconds, 12.5);
                 assert!(!evaluation::all_joined_players_failed(&screen));
+                assert!(evaluation::overview_pane_selected(&screen));
+                space::with_current_metrics(space::Metrics::centered(854.0, 480.0), || {
+                    let assets = RenderAssets::new();
+                    let mut actors = Vec::new();
+                    let mut openitg = deadsync_theme_openitg::OpenItgEvaluation::default();
+                    let frame = overview.view(
+                        &assets, false, deadsync_theme_openitg::EVALUATION_OVERVIEW_SETTLED_SECONDS, None,
+                    );
+                    let player = frame.players[0].as_ref().expect("result slot zero");
+                    assert_eq!(player.p2, side == profile_data::PlayerSide::P2);
+                    assert!(std::ptr::eq(player.steps_life, &scores[0].as_ref().unwrap().steps_life));
+                    openitg.push_overview(
+                        &mut actors,
+                        &assets,
+                        frame,
+                    );
+                    assert!(actor_tree_has_text(&actors, "CHECK YOUR STATS"));
+                    assert!(actor_tree_has_text(&actors, "   27"));
+                    assert_eq!(actor_tree_has_text(&actors, "   28"), style.is_versus());
+                    let graph = actors.iter().find_map(|actor| match actor {
+                        Actor::TexturedMesh { vertices, z: 8, .. } => Some(Arc::clone(vertices)),
+                        _ => None,
+                    }).expect("overview life graph");
+                    actors.clear();
+                    openitg.push_overview(
+                        &mut actors,
+                        &assets,
+                        overview.view(&assets, false, deadsync_theme_openitg::EVALUATION_OVERVIEW_SETTLED_SECONDS, None),
+                    );
+                    assert!(actors.iter().any(|actor| matches!(actor,
+                        Actor::TexturedMesh { vertices, z: 8, .. } if Arc::ptr_eq(&graph, vertices)
+                    )));
+                });
                 // Session storage does not need the screen and remains unchanged by it.
                 drop(screen);
-                let mut session = crate::session::SessionState::<()>::new(0, [0; MAX_PLAYERS]);
+                let mut session = crate::session::SessionState::new(0, [0; MAX_PLAYERS]);
                 session.record_stage_result(stage);
                 assert_eq!(session.played_stages.len(), 1);
-                assert!(session.course_stage_eval_pages.is_empty());
                 state.players_runtime.players[0].is_failing = true;
                 state.players_runtime.players[0].fail_time = Some(3.0);
                 let failed = stage_result(&state.gameplay, Default::default());
@@ -3057,8 +3305,9 @@ M000
                     &mut compose_scratch,
                 );
 
-                state.profiles_runtime.profiles[0]
-                    .set_scroll_option(profile_data::ScrollOption::Reverse);
+                state.update_profile(0, |profile| {
+                    profile.set_scroll_option(profile_data::ScrollOption::Reverse);
+                });
                 state.refresh_live_notefield_options(120.0);
                 let reverse = assert_repeatable_frame(
                     &mut state,
@@ -3145,6 +3394,52 @@ M000
     }
 
     #[test]
+    fn dense_plain_cel_model_notes_are_structurally_repeatable() {
+        let chart = generated_model_effects_simfile();
+        let dense_measure = "1111\n".repeat(32);
+        let chart = format!(
+            "{}#NOTES:\n{};\n",
+            chart.split_once("#NOTES:").unwrap().0,
+            [dense_measure.as_str(); 4].join(",\n"),
+        );
+        let simfile = write_fixture("f0-dense-cel-models", &chart);
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1280, 720);
+                space::set_overscan(0, 0, 0, 0);
+                let mut state = build_test_state(
+                    &simfile,
+                    GameplayViewport::new(1280.0, 720.0),
+                    GameplaySession::default(),
+                    std::array::from_fn(|_| profile_data::Profile::default()),
+                );
+                let mut actors = Vec::with_capacity(512);
+                let mut text_cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+                let assets = fixture_assets();
+                for time in [2.0, 2.125] {
+                    set_fixture_time(&mut state, time);
+                    let frame = assert_repeatable_frame(
+                        &mut state,
+                        &assets,
+                        &metrics,
+                        &mut actors,
+                        &mut text_cache,
+                        &mut scratch,
+                    );
+                    assert!(frame.tmesh_instances.len() >= 16, "expected a dense model field");
+                }
+            },
+        );
+    }
+
+    #[test]
     fn model_effects_frame_is_structurally_repeatable() {
         let simfile = write_fixture("f0-model-effects", generated_model_effects_simfile());
         with_session(
@@ -3204,7 +3499,9 @@ M000
                 let mut compose_scratch = compose::ComposeScratch::default();
                 let mut render_variant =
                     |scroll_option: profile_data::ScrollOption, reverse: [f32; 4]| {
-                        state.profiles_runtime.profiles[0].set_scroll_option(scroll_option);
+                        state.update_profile(0, |profile| {
+                            profile.set_scroll_option(scroll_option);
+                        });
                         state.refresh_live_notefield_options(120.0);
                         let scroll = deadsync_gameplay::effective_scroll_effects_for_player(
                             &state.gameplay,
@@ -3242,7 +3539,7 @@ M000
     }
 
     #[test]
-    fn actor_view_can_suppress_active_attack_visuals() {
+    fn diagnostic_frame_can_suppress_active_attack_visuals() {
         let simfile = write_fixture("f0-practice-attack", generated_model_effects_simfile());
         with_session(
             profile_data::PlayStyle::Single,
@@ -3260,6 +3557,9 @@ M000
                     profile_data::Profile::default(),
                 ];
                 profiles[0].noteskin = profile_data::NoteSkin::new("vivid");
+                profiles[0].spacing_percent = 25;
+                profiles[0].appearance_effects_active_mask =
+                    profile_data::AppearanceEffectsMask::DYNAMIC_SUDDEN;
                 let mut state = build_test_state(
                     &simfile,
                     GameplayViewport::new(1280.0, 720.0),
@@ -3273,14 +3573,16 @@ M000
                 let mut actors = Vec::with_capacity(512);
                 let mut text_cache = compose::TextLayoutCache::default();
                 let mut compose_scratch = compose::ComposeScratch::default();
-                let view = screen_gameplay::ActorViewOverride {
-                    notefield: screen_gameplay::NotefieldViewOverride {
-                        hide_display_mods: true,
+                let view = FixtureFrameView {
+                    presentation: screen_gameplay::ActorViewOverride {
+                        notefield: screen_gameplay::NotefieldViewOverride {
+                            hide_display_mods: true,
+                            ..Default::default()
+                        },
+                        hide_gameplay_hud: true,
                         ..Default::default()
                     },
-                    hide_gameplay_hud: true,
-                    show_song_visuals: false,
-                    ..Default::default()
+                    preview: Some(SongFrameContent::preview(true, false)),
                 };
                 let baseline_frame =
                     assert_repeatable_composition(&mut compose_scratch, |scratch| {
@@ -3300,23 +3602,41 @@ M000
                     len_seconds: 10.0,
                     mods: "100% drunk,100% cover,80% mini,reverse".to_string(),
                 };
-                state.gameplay.mods.attacks.mask_windows[0] =
+                state.gameplay.attacks_mut().mask_windows[0] =
                     deadsync_gameplay::build_attack_mask_windows(std::slice::from_ref(&attack));
                 // Native attacks approach their targets over elapsed time.
                 refresh_active_attack_masks(&mut state.gameplay, 1.0);
                 state.refresh_live_notefield_options(120.0);
-                assert_eq!(
-                    deadsync_gameplay::effective_visual_effects_for_player(&state.gameplay, 0)
-                        .drunk,
-                    1.0
+                let (live_geometry, live_visual) = deadsync_notefield::resolve_notefield_motion(
+                    &state.gameplay,
+                    0,
+                    false,
+                    [854.0, 480.0],
+                    None,
+                    true,
                 );
-                assert_eq!(
-                    state
-                        .gameplay
-                        .effective_visibility_effects_for_player(0)
-                        .cover,
-                    1.0
+                let (edit_geometry, edit_visual) = deadsync_notefield::resolve_notefield_motion(
+                    &state.gameplay,
+                    0,
+                    true,
+                    [854.0, 480.0],
+                    Some(Default::default()),
+                    false,
                 );
+                assert_eq!(live_visual.visual.drunk, 1.0);
+                assert_eq!(live_visual.visibility.cover, 1.0);
+                assert!(live_geometry.reverse_scroll);
+                assert_eq!(live_geometry.column_dirs[0], -1.0);
+                assert_eq!(live_geometry.field_zoom, state.field_zoom_for_player(0));
+                assert_eq!(edit_visual.visual.drunk, 0.0);
+                assert_eq!(edit_visual.visibility.cover, 0.0);
+                assert!(!edit_geometry.reverse_scroll);
+                assert_eq!(edit_geometry.column_dirs, [1.0; deadsync_core::input::MAX_COLS]);
+                assert_eq!(edit_geometry.field_zoom, 1.0);
+                for visual in [live_visual, edit_visual] {
+                    assert_eq!(visual.spacing_multiplier, 1.25);
+                    assert!(visual.dynamic_sudden);
+                }
                 let suppressed_frame =
                     assert_repeatable_composition(&mut compose_scratch, |scratch| {
                         compose_fixture_frame_with_view(
@@ -3326,8 +3646,8 @@ M000
                             &mut actors,
                             &mut text_cache,
                             scratch,
-                            screen_gameplay::ActorViewOverride {
-                                apply_attacks: false,
+                            FixtureFrameView {
+                                preview: Some(SongFrameContent::preview(false, false)),
                                 ..view
                             },
                             &FIXTURE_TEXTURES,
@@ -3383,6 +3703,7 @@ mods_ease = {
 }
 
 return Def.ActorFrame{
+    OnCommand=function(self) self:sleep(20) end,
     InitCommand=function(self)
         prefix_globals.ease = {
             {4, 4, 0, 18, function(value) if player then player:rotationz(value) end end, "len", ease.inOutQuad},
@@ -3690,7 +4011,7 @@ return root
                             for slot in slots.iter() {
                                 assets.queue_texture_upload(
                                     slot.texture_key().to_owned(),
-                                    image::RgbaImage::new(16, 16),
+                                    deadlib_image::RgbaImage::new(16, 16),
                                 );
                             }
                         }
@@ -3698,7 +4019,7 @@ return root
                             for layer in layers.iter() {
                                 assets.queue_texture_upload(
                                     layer.texture_key.to_string(),
-                                    image::RgbaImage::new(16, 16),
+                                    deadlib_image::RgbaImage::new(16, 16),
                                 );
                             }
                         }
@@ -3839,6 +4160,112 @@ return root
         );
     }
 
+    #[test]
+    fn system_overlay_ignores_song_gameplay_overlay_visibility_and_tint() {
+        // ScreenManager::Draw renders ScreenSyncOverlay and ScreenSystemLayer
+        // after ScreenGameplay. Dyscontrolled Galaxy hides the latter's
+        // Overlay child; that must not hide or tint the separate system screens.
+        for (name, overlay_state) in [
+            ("tinted", "diffuse(0.1, 0.2, 0.3, 0.25)"),
+            ("hidden", "visible(false)"),
+        ] {
+            let simfile = write_fixture(
+                &format!("system-overlay-{name}"),
+                generated_pipeline_song_lua_simfile(),
+            );
+            let lua_dir = simfile.parent().unwrap().join("lua");
+            fs::create_dir_all(&lua_dir).unwrap();
+            fs::write(
+                lua_dir.join("default.lua"),
+                r#"
+return Def.ActorFrame {
+    OnCommand=function(self)
+        local screen = SCREENMAN:GetTopScreen()
+        screen:xy(100, 50):rotationz(35):zoom(0.7):diffuse(0.2, 0.3, 0.4, 0.15)
+        screen:GetChild("Underlay"):visible(false)
+        screen:GetChild("Overlay"):OVERLAY_STATE
+        self:sleep(1000)
+    end,
+}
+"#
+                .replace("OVERLAY_STATE", overlay_state),
+            )
+            .unwrap();
+            with_session(
+                profile_data::PlayStyle::Single,
+                profile_data::PlayerSide::P1,
+                true,
+                false,
+                || {
+                    space::set_current_metrics(space::Metrics::centered(854.0, 480.0));
+                    space::set_current_window_px(1280, 720);
+                    space::set_overscan(0, 0, 0, 0);
+                    let mut profiles = std::array::from_fn(|_| profile_data::Profile::default());
+                    profiles[0].display_name = "SystemPlayer".to_string();
+                    let mut state = build_compiled_test_state(
+                        &simfile,
+                        GameplayViewport::new(1280.0, 720.0),
+                        GameplaySession::default(),
+                        profiles,
+                    );
+                    set_fixture_time(&mut state, 2.5);
+                    let assets = fixture_assets();
+                    let mut actors = Vec::new();
+                    for (autoplay, hide_gameplay_hud) in
+                        [(true, false), (false, false), (true, true)]
+                    {
+                        state.set_live_autoplay_enabled(autoplay);
+                        actors.clear();
+                        crate::gameplay_runtime::push_actors(
+                            &mut actors,
+                            &mut state,
+                            &assets,
+                            screen_gameplay::ActorViewOverride {
+                                hide_gameplay_hud,
+                                ..Default::default()
+                            },
+                            123.0,
+                            deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default(
+                            ),
+                        );
+                        assert_eq!(
+                            actor_tree_has_text(&actors, "AutoPlay"),
+                            autoplay && !hide_gameplay_hud,
+                            "{name} gameplay overlay, autoplay={autoplay}, hidden HUD={hide_gameplay_hud}"
+                        );
+                        if hide_gameplay_hud {
+                            assert!(!actor_tree_has_text(&actors, "SystemPlayer"));
+                            continue;
+                        }
+                        assert_eq!(
+                            top_screen_text_draw(&actors, "SystemPlayer", 0, 1.0)
+                                .unwrap()
+                                .1,
+                            1.0,
+                            "gameplay tint must not reach the system footer"
+                        );
+                        if autoplay {
+                            let (position, color) = actors
+                                .iter()
+                                .find_map(|actor| match actor {
+                                    Actor::Text {
+                                        content,
+                                        offset,
+                                        color,
+                                        ..
+                                    } if content.as_str() == "AutoPlay" => Some((*offset, *color)),
+                                    _ => None,
+                                })
+                                .expect("Autoplay should be a separate system actor");
+                            assert_eq!(position, [427.0, 390.0]);
+                            assert_eq!(color, [1.0; 4]);
+                        }
+                    }
+                },
+            );
+        }
+    }
+
     fn write_direct_note_field_proxy_fixture() -> PathBuf {
         let simfile = write_fixture(
             "f6-direct-note-field",
@@ -3853,6 +4280,7 @@ return root
             lua_dir.join("default.lua"),
             r#"
 return Def.ActorFrame{
+    OnCommand=function(self) self:sleep(4) end,
     Def.ActorProxy{
         OnCommand=function(self)
             local nf = SCREENMAN:GetTopScreen():GetChild("PlayerP1"):GetChild("NoteField")
@@ -3880,6 +4308,7 @@ return Def.ActorFrame{
             lua_dir.join("default.lua"),
             r#"
 return Def.ActorFrame{
+    OnCommand=function(self) self:sleep(4) end,
     Def.ActorProxy{
         OnCommand=function(self)
             local player = SCREENMAN:GetTopScreen():GetChild("PlayerP1")
@@ -3923,6 +4352,7 @@ return Def.ActorFrame{
 local capture = nil
 
 return Def.ActorFrame{
+    OnCommand=function(self) self:sleep(4) end,
     Def.ActorFrameTexture{
         Name="DirectCapture",
         InitCommand=function(self)
@@ -3974,6 +4404,7 @@ return Def.ActorFrame{
 local capture = nil
 
 return Def.ActorFrame{
+    OnCommand=function(self) self:sleep(4) end,
     Def.ActorFrameTexture{
         Name="DirectPlayerCapture",
         InitCommand=function(self)
@@ -4019,8 +4450,8 @@ return Def.ActorFrame{
         simfile
     }
 
-    fn write_direct_combo_proxy_fixture() -> PathBuf {
-        let simfile = write_fixture("f6-direct-combo", generated_pipeline_song_lua_simfile());
+    fn write_direct_hud_proxy_fixture(name: &str, child: &str) -> PathBuf {
+        let simfile = write_fixture(name, generated_pipeline_song_lua_simfile());
         let lua_dir = simfile
             .parent()
             .expect("fixture simfile should have a song directory")
@@ -4030,27 +4461,90 @@ return Def.ActorFrame{
             lua_dir.join("default.lua"),
             r#"
 return Def.ActorFrame{
+    OnCommand=function(self) self:sleep(3) end,
     Def.ActorProxy{
         OnCommand=function(self)
-            local combo = SCREENMAN:GetTopScreen():GetChild("PlayerP1"):GetChild("Combo")
-            self:SetTarget(combo)
+            local hud = SCREENMAN:GetTopScreen():GetChild("PlayerP1"):GetChild("HUD_CHILD")
+            self:SetTarget(hud)
             self:x(SCREEN_CENTER_X)
             self:y(SCREEN_CENTER_Y)
         end,
     },
     Def.ActorProxy{
         OnCommand=function(self)
-            local combo = SCREENMAN:GetTopScreen():GetChild("PlayerP1"):GetChild("Combo")
-            self:SetTarget(combo)
+            local hud = SCREENMAN:GetTopScreen():GetChild("PlayerP1"):GetChild("HUD_CHILD")
+            self:SetTarget(hud)
             self:x(SCREEN_CENTER_X + 96)
             self:y(SCREEN_CENTER_Y + 48)
         end,
     },
 }
-"#,
+"#
+            .replace("HUD_CHILD", child),
         )
         .unwrap();
         simfile
+    }
+
+    #[test]
+    fn root_judgment_proxies_match_in_baked_and_runtime_playback() {
+        let simfile = write_direct_hud_proxy_fixture("direct-judgment", "Judgment");
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(854, 480);
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                for live in [false, true] {
+                    let mut state = build_test_state_with_lua_mode(
+                        &simfile,
+                        GameplayViewport::new(854.0, 480.0),
+                        GameplaySession::default(),
+                        std::array::from_fn(|_| profile_data::Profile::default()),
+                        "Software",
+                        None,
+                        live,
+                    );
+                    assert_eq!(state.song_lua.is_some(), live);
+                    set_fixture_time(&mut state, 2.5);
+                    add_sprite_core_feedback(&mut state, 0, 0, 100);
+                    for hud in [None, Some(deadsync_theme_openitg::GAMEPLAY_HUD)] {
+                        if let Some(hud) = hud {
+                            state.presentation.set_hud(hud);
+                        }
+                        actors.clear();
+                        let segments = crate::gameplay_runtime::push_actors(
+                            &mut actors,
+                            &mut state,
+                            &assets,
+                            screen_gameplay::ActorViewOverride::default(),
+                            123.0,
+                            deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default(),
+                        );
+                        assert_eq!(segments.direct_proxy_count(), 2, "live={live}");
+                    }
+                    for (seconds, expected) in [(3.0, 2), (3.5, 0)] {
+                        set_fixture_time(&mut state, seconds);
+                        add_sprite_core_feedback(&mut state, 0, 0, 100);
+                        actors.clear();
+                        let segments = crate::gameplay_runtime::push_actors(
+                            &mut actors,
+                            &mut state,
+                            &assets,
+                            screen_gameplay::ActorViewOverride::default(),
+                            123.0,
+                            deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default(),
+                        );
+                        assert_eq!(segments.direct_proxy_count(), expected, "live={live}, seconds={seconds}");
+                    }
+                }
+            },
+        );
     }
 
     #[test]
@@ -4147,26 +4641,403 @@ return Def.ActorFrame{
                 assert!(edit_segments.has_direct_field_proxy(state.song_frame()));
 
                 let mut plain_edit_actors = Vec::with_capacity(512);
-                let plain_edit_segments = crate::gameplay_runtime::push_actors(
-                    &mut plain_edit_actors,
+                let practice = deadsync_gameplay::practice::PracticeSession::new(
+                    &mut state.gameplay,
+                    Default::default(),
+                );
+                let plain_edit_segments = screen_gameplay::compose_frame(
                     &mut state,
-                    &assets,
-                    screen_gameplay::ActorViewOverride {
-                        notefield: screen_gameplay::NotefieldViewOverride {
-                            edit_beat_bars: true,
+                    &mut plain_edit_actors,
+                    FramePresentationContext {
+                        assets: &assets,
+                        view: screen_gameplay::ActorViewOverride {
+                            notefield: screen_gameplay::NotefieldViewOverride {
+                                edit_beat_bars: true,
+                                ..Default::default()
+                            },
                             ..Default::default()
                         },
-                        apply_attacks: false,
-                        show_song_visuals: false,
-                        ..Default::default()
+                        uptime_seconds: 123.0,
+                        policy: Default::default(),
                     },
-                    123.0,
-                    deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default(),
+                    SongFrameContent::for_practice(&practice),
                 );
                 assert!(!plain_edit_segments.has_direct_field_proxy(state.song_frame()));
                 assert!(state.render_targets().is_empty());
+
+                assert_alternate_stage_presentation(state, practice, &assets);
             },
         );
+    }
+
+    const ALTERNATE_GAMEPLAY_MARKER: i16 = 22_800;
+    const ALTERNATE_PRACTICE_MARKER: i16 = 22_801;
+
+    fn alternate_marker(z: i16) -> Actor {
+        deadlib_present::__act_from_builder!(
+            (xy(8.0, 8.0): setsize(12.0, 12.0): diffuse(0.2, 0.7, 0.4, 1.0): z(z))
+            deadlib_assets::present_dsl::SpriteBuilder::solid()
+        )
+    }
+
+    use deadsync_theme::Screen;
+
+    struct AlternateGameplay;
+
+    impl deadsync_theme::views::GameplayLivePresentation<State> for AlternateGameplay {}
+
+    impl GameplayFramePresenter for AlternateGameplay {
+        type Profile = GameplayProfile;
+        type Slot = noteskin::SpriteSlot;
+        type View = GameplayFrameView;
+        type Policy = ();
+        type Scratch = ();
+
+        fn draw_layers<'a>(
+            &'a self,
+            _scratch: &'a mut (),
+            _context: FramePresentationContext<'a, GameplayFrameView, ()>,
+        ) -> impl FnMut(ScreenLayer, &mut Vec<Actor>, FieldLayout) + 'a {
+            |layer, actors, _| {
+                if matches!(layer, ScreenLayer::System) {
+                    actors.push(alternate_marker(ALTERNATE_GAMEPLAY_MARKER));
+                }
+            }
+        }
+
+        fn field_presentation(
+            &self,
+            _context: FramePresentationContext<'_, GameplayFrameView, ()>,
+            _player: usize,
+        ) -> FieldPresentation<'_> {
+            FieldPresentation::default()
+        }
+
+        fn draw_field_hud(
+            &self,
+            _context: FramePresentationContext<'_, GameplayFrameView, ()>,
+            _gameplay: &State,
+            _frame: &FieldFrame<'_>,
+            _request: &deadsync_notefield::NotefieldComposeRequest<'_, Self::Slot>,
+            _prepared: &deadsync_notefield::PreparedNotefield<'_, Self::Slot>,
+            _buffers: FieldHudBuffers<'_>,
+        ) -> deadsync_notefield::NotefieldHudComposeResult {
+            Default::default()
+        }
+    }
+
+    impl<L> GameplayStagePresenter<L> for AlternateGameplay {
+        type View = GameplayFrameView;
+        type Policy = ();
+
+        fn compose_stage_frame(
+            &mut self,
+            stage: &ActiveGameplayStage,
+            _lobby: &L,
+            song: &mut FrameScratch,
+            actors: &mut Vec<Actor>,
+            context: FramePresentationContext<'_, GameplayFrameView, ()>,
+            content: SongFrameContent,
+        ) -> GameplayActorSegments {
+            compose_stage_frame(
+                actors,
+                stage,
+                self,
+                GameplayFrameBuffers {
+                    song,
+                    presentation: &mut (),
+                },
+                context,
+                content,
+            )
+        }
+    }
+
+    struct AlternatePractice {
+        overlay_visible: bool,
+    }
+
+    struct AlternatePracticeFeedback;
+
+    impl PracticeLivePresentation<AlternateGameplay> for AlternatePractice {
+        type Feedback<'a> = AlternatePracticeFeedback;
+        type Effect = deadsync_theme::ThemeEffect<Screen, ()>;
+        type EditSnapshot = bool;
+
+        fn editor_feedback(&mut self) -> Self::Feedback<'_> {
+            AlternatePracticeFeedback
+        }
+
+        fn edit_snapshot(&self) -> Self::EditSnapshot {
+            self.overlay_visible
+        }
+
+        fn restore_edit_snapshot(&mut self, visible: Self::EditSnapshot) {
+            self.overlay_visible = visible;
+        }
+    }
+
+    impl PracticeEditorPresentation<AlternateGameplay> for AlternatePracticeFeedback {
+        fn emit(&mut self, _game: &State, _feedback: deadsync_gameplay::practice::editor::PracticeEditorFeedback) {}
+    }
+
+    impl<L> PracticeStagePresenter<L, AlternateGameplay> for AlternatePractice {
+        fn frame_view(
+            &self,
+            _session: &deadsync_gameplay::practice::PracticeSession,
+        ) -> GameplayFrameView {
+            GameplayFrameView::default()
+        }
+
+        fn append_practice_overlay(
+            &mut self,
+            actors: &mut Vec<Actor>,
+            _gameplay: &GameplayHost<L, AlternateGameplay>,
+            _session: &deadsync_gameplay::practice::PracticeSession,
+        ) {
+            if self.overlay_visible {
+                actors.push(alternate_marker(ALTERNATE_PRACTICE_MARKER));
+            }
+        }
+    }
+
+    #[test]
+    fn alternate_presenter_receives_stage_facts_before_live_lua_attachment() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                with_session(
+                    profile_data::PlayStyle::Single,
+                    profile_data::PlayerSide::P1,
+                    true,
+                    false,
+                    || {
+                        let root = tempfile::tempdir().unwrap();
+                        let song = root.path().join("startup.ssc");
+                        fs::write(&song, "#TITLE:Alternate startup;\n#BPMS:0=120;\n#FGCHANGES:0=default.lua=1=0=0=1;\n#NOTEDATA:;\n#STEPSTYPE:dance-single;\n#DIFFICULTY:Challenge;\n#METER:1;\n#NOTES:\n1000\n0100\n0010\n0001\n;\n").unwrap();
+                        fs::write(root.path().join("default.lua"), "return Def.ActorFrame {}").unwrap();
+                        let (prepared, scene, init) = prepare_stage_fixture(
+                            &song,
+                            GameplayViewport::new(640.0, 480.0),
+                            GameplaySession::default(),
+                            std::array::from_fn(|_| profile_data::Profile::default()),
+                            "Software",
+                            None,
+                            true,
+                            None,
+                            None,
+                            false,
+                        );
+                        assert!(scene.is_some());
+                        let mut host = crate::gameplay_runtime::present_stage(
+                            prepared,
+                            scene,
+                            Some(""),
+                            crate::gameplay_runtime::GameplayStartup {
+                                mini_indicator: Default::default(),
+                                lobby_session: deadsync_online::gameplay_lobby::GameplayLobbySession::new(
+                                    Default::default(), init.runtime.joined, init.runtime.player_side,
+                                ),
+                                score_refresh: Default::default(),
+                                scores: deadsync_profile_gameplay::stage_scores::GameplayScoreSnapshots {
+                                    scorebox_visible: [true, false],
+                                    ..Default::default()
+                                },
+                            },
+                            |stage, _, scores| {
+                                assert_eq!(stage.song().title, "Alternate startup");
+                                assert!(stage.song_lua.is_none());
+                                assert_eq!(scores.scorebox_visible, [true, false]);
+                                AlternateGameplay
+                            },
+                        );
+                        assert_eq!(host.pack_group.as_ref(), "Untitled Course");
+                        assert!(host.song_lua.is_some());
+                        use crate::gameplay_runtime::{self, GameplayFrameEffect};
+                        use deadsync_song_lua::gameplay_session::SongLuaGameplayEffect;
+
+                        let mut audio = deadsync_audio_stream::AudioControl::without_audio();
+                        let mut clock = deadsync_audio_stream::MusicClock::without_audio();
+                        let mut score_cursor = Default::default();
+                        let mut telemetry = Default::default();
+                        let sounds = crate::gameplay_prewarm::GameplaySfx::default();
+                        gameplay_runtime::enter(&mut host, &mut telemetry, false, &mut audio, &sounds, &mut clock);
+                        // The inert audio clock never reaches a beat-zero foreground.
+                        // Seed the same request and destination the Lua screen stores.
+                        {
+                            let mut runtime = host.song_lua.scene_mut().unwrap().runtime_mut();
+                            runtime.vm_mut().with_native_stack(|stack| {
+                                let top = stack.top();
+                                stack.push_bytes(b"__songlua_top_screen")?;
+                                stack.get_table(-10002, true)?;
+                                let screen = stack.top_offset();
+                                stack.push_bytes(b"__songlua_next_screen_name")?;
+                                stack.push_bytes(b"ScreenPractice")?;
+                                stack.set_table(screen, true)?;
+                                stack.set_top(top)
+                            }).unwrap();
+                            deadsync_song_lua::test_support::seed_rust_transition(
+                                &runtime, "SM_DoNextScreen",
+                            );
+                        }
+                        assert_eq!(
+                            host.song_lua.scene().unwrap().next_screen_name().unwrap().as_deref(),
+                            Some("ScreenPractice"),
+                        );
+                        let destination = (0..20).find_map(|_| {
+                            gameplay_runtime::update(
+                                &mut host, 0.125, false, &mut audio, &sounds, &mut clock,
+                                &mut score_cursor, &mut telemetry,
+                            ).into_iter().find_map(|effect| match effect {
+                                GameplayFrameEffect::Session(SongLuaGameplayEffect::Navigate(screen)) => Some(screen),
+                                _ => None,
+                            })
+                        });
+                        assert_eq!(destination, Some(Screen::Practice));
+                        assert!(host.song_lua.is_ended());
+                        gameplay_runtime::sync_initial_scores(&mut host);
+                        let practice_init = gameplay_runtime::practice_init(
+                            &Default::default(),
+                            &profile::gameplay_hud_snapshot(),
+                        );
+                        let mut practice = gameplay_runtime::prepare_practice(host, practice_init, |stage, _, _| {
+                            assert!(stage.song_lua.is_ended());
+                            AlternatePractice { overlay_visible: true }
+                        });
+                        assert!(!practice.session.is_playing());
+                        gameplay_runtime::enter_practice(&mut practice, &mut audio, &sounds, &mut clock);
+
+                        use deadlib_platform::input::{KeyCode, RawKeyboardEvent};
+                        use deadsync_core::input::InputSource;
+                        use deadsync_input::{InputEvent, VirtualAction};
+                        use deadsync_theme::ThemeEffect;
+
+                        let mut effects = Vec::new();
+                        let timestamp = std::time::Instant::now();
+                        let mut raw_key = |code, pressed| {
+                            gameplay_runtime::handle_practice_raw_key(
+                                &mut practice,
+                                &RawKeyboardEvent { code, pressed, repeat: false, timestamp, host_nanos: 0 },
+                                &mut audio, &sounds, &mut clock, &mut effects,
+                            )
+                        };
+                        let previous_session_rate = profile::get_session_music_rate();
+                        let shifted = raw_key(KeyCode::ShiftLeft, true);
+                        let rate_changed = raw_key(KeyCode::BracketRight, true);
+                        let shift_released = raw_key(KeyCode::ShiftLeft, false);
+                        let persisted_rate = profile::get_session_music_rate();
+                        profile::set_session_music_rate(previous_session_rate);
+                        assert!(shifted && rate_changed && shift_released);
+                        assert!((persisted_rate - 1.01).abs() < 1e-6);
+                        assert_eq!(practice.gameplay.music_rate(), persisted_rate);
+                        assert!(effects.is_empty());
+
+                        let input = |action| InputEvent::new(
+                            action, 0, true, InputSource::Keyboard, timestamp, 0, timestamp, timestamp,
+                        );
+                        let editor = practice.session.editor().snapshot();
+                        let saved = gameplay_runtime::practice_edit_snapshot(&practice);
+                        practice.presentation.overlay_visible = false;
+                        gameplay_runtime::handle_practice_input(
+                            &mut practice, &input(VirtualAction::p1_menu_down), &mut audio, &sounds,
+                            &mut clock, &mut effects,
+                        );
+                        assert_ne!(practice.session.editor().snapshot().cursor_beat, editor.cursor_beat);
+                        gameplay_runtime::restore_practice_edit_snapshot(&mut practice, saved);
+                        assert_eq!(practice.session.editor().snapshot(), editor);
+                        assert!(practice.presentation.overlay_visible);
+                        for action in [VirtualAction::p1_start, VirtualAction::p1_start] {
+                            gameplay_runtime::handle_practice_input(
+                                &mut practice, &input(action), &mut audio, &sounds, &mut clock, &mut effects,
+                            );
+                        }
+                        assert!(practice.session.is_playing());
+                        gameplay_runtime::update_practice(
+                            &mut practice, 0.016, &mut audio, &sounds, &mut clock, &mut score_cursor, &mut effects,
+                        );
+                        assert!(practice.session.is_playing());
+                        for action in [
+                            VirtualAction::p1_back,
+                            VirtualAction::p1_start,
+                            VirtualAction::p1_menu_up,
+                            VirtualAction::p1_start,
+                        ] {
+                            gameplay_runtime::handle_practice_input(
+                                &mut practice, &input(action), &mut audio, &sounds, &mut clock, &mut effects,
+                            );
+                        }
+                        assert!(!practice.session.is_playing());
+                        assert_eq!(effects, vec![ThemeEffect::Navigate(Screen::SelectMusic)]);
+                    },
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn assert_alternate_stage_presentation(
+        state: screen_gameplay::State,
+        session: deadsync_gameplay::practice::PracticeSession,
+        assets: &RenderAssets,
+    ) {
+        let GameplayHost {
+            stage,
+            lobby_session,
+            pack_group,
+            score_refresh,
+            ..
+        } = state;
+        let mut alternate = deadsync_gameplay::practice::PracticeHost {
+            gameplay: GameplayHost {
+                stage,
+                lobby_session,
+                pack_group,
+                score_refresh,
+                presentation: AlternateGameplay,
+            },
+            session,
+            presentation: AlternatePractice { overlay_visible: true },
+        };
+        let gameplay_snapshot = |stage: &ActiveGameplayStage| {
+            let player = &stage.players()[0];
+            (
+                stage.current_music_time_display(),
+                player.life,
+                player.combo,
+                player.earned_grade_points,
+            )
+        };
+        let initial = gameplay_snapshot(&alternate.gameplay.stage);
+        let mut actors = Vec::new();
+        let segments = crate::gameplay_runtime::push_actors(
+            &mut actors,
+            &mut alternate.gameplay,
+            assets,
+            GameplayFrameView::default(),
+            123.0,
+            (),
+        );
+        assert!(segments.has_direct_field_proxy(alternate.gameplay.song_frame()));
+        assert!(actors.iter().any(|actor| matches!(
+            actor,
+            Actor::Sprite { z: ALTERNATE_GAMEPLAY_MARKER, .. }
+        )));
+
+        actors.clear();
+        let segments = crate::gameplay_runtime::push_practice_actors(
+            &mut actors,
+            &mut alternate,
+            assets,
+            123.0,
+            (),
+        );
+        assert!(!segments.has_direct_field_proxy(alternate.gameplay.song_frame()));
+        assert!(matches!(
+            actors.last(),
+            Some(Actor::Sprite { z: ALTERNATE_PRACTICE_MARKER, .. })
+        ));
+        assert_eq!(gameplay_snapshot(&alternate.gameplay.stage), initial);
     }
 
     fn assert_proxy_note_draws(simfile: &Path, skin: &str, music_time: f32) {
@@ -4269,6 +5140,7 @@ return Def.ActorFrame{
 local player
 return Def.ActorFrame{
     OnCommand=function(self)
+        self:sleep(3)
         player = SCREENMAN:GetTopScreen():GetChild("PlayerP1")
         player:visible(false)
         SCREENMAN:GetTopScreen():GetChild("Underlay"):visible(false)
@@ -4292,9 +5164,8 @@ return Def.ActorFrame{
         }
     }
 
-    #[test]
-    fn hidden_score_proxy_keeps_overlay_fade() {
-        let simfile = write_fixture("hidden-score-fade", generated_pipeline_song_lua_simfile());
+    fn write_hidden_score_proxy_fixture(name: &str) -> PathBuf {
+        let simfile = write_fixture(name, generated_pipeline_song_lua_simfile());
         let dir = simfile.parent().expect("song directory").join("lua");
         fs::create_dir_all(&dir).expect("Lua directory");
         fs::write(
@@ -4303,6 +5174,7 @@ return Def.ActorFrame{
 local player, score
 return Def.ActorFrame{
     OnCommand=function(self)
+        self:sleep(4)
         local top = SCREENMAN:GetTopScreen()
         player = top:GetChild("PlayerP1")
         player:visible(false)
@@ -4324,6 +5196,12 @@ return Def.ActorFrame{
 "#,
         )
         .expect("score/fade Lua");
+        simfile
+    }
+
+    #[test]
+    fn hidden_score_proxy_keeps_overlay_fade() {
+        let simfile = write_hidden_score_proxy_fixture("hidden-score-fade");
         with_session(
             profile_data::PlayStyle::Single,
             profile_data::PlayerSide::P1,
@@ -4334,7 +5212,7 @@ return Def.ActorFrame{
                 space::set_current_window_px(1280, 720);
                 let mut profiles = std::array::from_fn(|_| profile_data::Profile::default());
                 profiles[0].noteskin = profile_data::NoteSkin::new("lambda");
-                profiles[0].display_name = "OverlayFooter".into();
+                profiles[0].display_name = "SystemFooter".into();
                 let mut state = build_compiled_test_state(
                     &simfile,
                     GameplayViewport::new(1280.0, 720.0),
@@ -4342,8 +5220,20 @@ return Def.ActorFrame{
                     profiles,
                 );
                 let assets = fixture_assets();
+                let prompt = deadsync_theme_simply_love::i18n::tr(
+                    "Gameplay",
+                    "ContinueHoldingStartGiveUp",
+                );
+                let prompt = deadlib_present::font::replace_markers(&prompt);
                 for (time, alpha) in [(0.0, 1.0), (0.75, 0.5), (2.5, 0.0), (0.75, 0.5)] {
                     set_fixture_time(&mut state, time);
+                    // The exit prompt belongs to ScreenGameplay's Overlay. Keep
+                    // its own fade settled while seeking through the Lua tween.
+                    let input = &mut state.gameplay.control.exit_input;
+                    input.hold_to_exit_key = Some(deadsync_gameplay::HoldToExitKey::Start);
+                    input.hold_to_exit_start = Some(
+                        std::time::Instant::now() - std::time::Duration::from_secs(1),
+                    );
                     let mut actors = Vec::new();
                     let segments = crate::gameplay_runtime::push_actors(
                         &mut actors,
@@ -4358,15 +5248,463 @@ return Def.ActorFrame{
                     if time > 0.0 {
                         assert!(actor_tree_has_text(&actors, "."));
                     }
-                    let actual = top_screen_text_draw(&actors, "OverlayFooter", 0, 1.0)
+                    let actual = top_screen_text_draw(&actors, &prompt, 0, 1.0)
                         .map_or(0.0, |(_, alpha)| alpha);
                     assert!(
                         (actual - alpha).abs() < 0.02,
-                        "footer fade at {time}: {actual} != {alpha}"
+                        "exit prompt fade at {time}: {actual} != {alpha}"
                     );
-                    // Simply Love's Event label belongs to In, a sibling of
-                    // Overlay. The score proxy must not make Overlay own it.
+                    // The system footer and the In child's Event label draw
+                    // independently of the song's Overlay.
+                    assert_eq!(
+                        top_screen_text_draw(&actors, "SystemFooter", 0, 1.0).unwrap().1,
+                        1.0,
+                    );
                     assert_eq!(top_screen_text_draw(&actors, "EVENT", 0, 1.0).unwrap().1, 1.0);
+                }
+            },
+        );
+    }
+
+    fn set_mounted_fixture_time(stage: &mut ActiveGameplayStage, seconds: f32) {
+        let time = deadsync_core::song_time::song_time_ns_from_seconds(seconds);
+        stage.boundary.total_elapsed_in_screen = 10.0;
+        stage.set_current_music_time_ns(time);
+        stage.update(
+            0.0,
+            deadsync_gameplay::GameplayAudioSnapshot {
+                stream_clock: deadsync_gameplay::GameplayStreamClockSnapshot {
+                    music_nanos: time,
+                    has_music_mapping: true,
+                    valid_at_host_nanos: 1_000_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            0.001,
+            || 1_000_000,
+            crate::navigation::song_lua_presentation_screen,
+            |_| {},
+            |_, _| {},
+        );
+        let output = stage.take_output();
+        assert!(output.errors.is_empty(), "fixture Lua frame failed: {:?}", output.errors);
+    }
+
+    #[test]
+    fn openitg_hud_uses_live_score_in_lua_proxy() {
+        use deadsync_theme::views::GameplayHudMotion;
+        use deadsync_assets::gameplay_presentation::GameplayRenderView;
+
+        let simfile = write_hidden_score_proxy_fixture("openitg-score-proxy");
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(854.0, 480.0));
+                space::set_current_window_px(1280, 720);
+                let mut profiles = std::array::from_fn(|_| profile_data::Profile::default());
+                profiles[0].noteskin = profile_data::NoteSkin::new("lambda");
+                let mode = deadsync_profile_gameplay::score_display_mode_from_profile(
+                    profiles[0].score_display_mode,
+                );
+                let mut state = build_mounted_test_state(
+                    &simfile,
+                    GameplayViewport::new(1280.0, 720.0),
+                    GameplaySession::default(),
+                    profiles,
+                    crate::theme_registry::mount(deadsync_config::theme::ThemeFlag::OpenItg).gameplay,
+                );
+                set_mounted_fixture_time(&mut state.stage, 0.75);
+                let score = state.gameplay.display_gameplay_itg_score_percent(0, mode);
+                let expected = format!("{:.2}%", (score * 100.0).trunc() / 100.0);
+                let mut actors = Vec::new();
+                let segments = crate::gameplay_runtime::push_actors(
+                    &mut actors,
+                    &mut state,
+                    &fixture_assets(),
+                    GameplayRenderView {
+                        hud_motion: GameplayHudMotion::Leaving { elapsed_seconds: 0.4 },
+                        ..Default::default()
+                    },
+                    123.0,
+                    (),
+                );
+                assert_eq!(segments.direct_field_proxy_count(state.song_frame()), 1);
+                assert!(actor_tree_has_text(&actors, &expected));
+                assert!(!actor_tree_has_text(&actors, &state.song().title));
+                assert_eq!(state.gameplay.display_gameplay_itg_score_percent(0, mode), score);
+            },
+        );
+    }
+
+    #[test]
+    fn stepmania_hud_uses_live_numeric_score_in_lua_proxy() {
+        let simfile = write_hidden_score_proxy_fixture("stepmania-score-proxy");
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+                space::set_current_window_px(640, 480);
+                let profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("lambda"),
+                    show_ex_score: false,
+                    ..Default::default()
+                });
+                let mut state = build_mounted_test_state(
+                    &simfile,
+                    GameplayViewport::new(640.0, 480.0),
+                    GameplaySession::default(),
+                    profiles,
+                    crate::theme_registry::mount(deadsync_config::theme::ThemeFlag::StepMania395)
+                        .gameplay,
+                );
+                set_mounted_fixture_time(&mut state.stage, 0.75);
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                for (score, earlier) in [(123_450, 0), (678_900, 123_450)] {
+                    state.gameplay.update_player(0, |player| player.stage_score.score = score);
+                    actors.clear();
+                    let segments = crate::gameplay_runtime::push_actors(
+                        &mut actors,
+                        &mut state,
+                        &assets,
+                        Default::default(),
+                        123.0,
+                        (),
+                    );
+                    assert_eq!(segments.direct_field_proxy_count(state.song_frame()), 1);
+                    assert!(actor_tree_has_text(&actors, &format!("{score:09}")));
+                    assert!(!actor_tree_has_text(&actors, &format!("{earlier:09}")));
+                    assert!(!actors.iter().any(|actor| matches!(actor,
+                        Actor::Sprite { source, .. }
+                            if source.texture_key() == Some("stepmania-395/gameplay-score-frame")
+                    )));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn simply_love_and_openitg_produce_identical_gameplay_results() {
+        use deadlib_present::actors::SizeSpec;
+        use deadsync_core::input::InputSource;
+        use deadsync_gameplay::{
+            GameplayAction, GameplayAudioSnapshot, GameplayExit, GameplayStreamClockSnapshot,
+        };
+        use deadsync_input::{InputEvent, VirtualAction};
+        use deadsync_profile_gameplay::results::stage_result;
+        use deadsync_score::{
+            Grade,
+            stage_stats::{PlayerStageSummary, all_players_failed},
+        };
+        use deadsync_theme::ThemeEffect;
+        use deadsync_theme::app_requests::RuntimeRequest;
+        use std::time::{Duration, Instant};
+
+        let simfile = write_fixture(
+            "theme-gameplay-parity",
+            "\
+#TITLE:Theme gameplay parity;
+#MUSIC:music.wav;
+#OFFSET:0;
+#BPMS:0=120;
+#NOTEDATA:;
+#STEPSTYPE:dance-single;
+#DIFFICULTY:Challenge;
+#METER:5;
+#NOTES:
+0000
+1000
+0100
+0010
+,
+1000
+0100
+0010
+0001
+,
+1000
+0100
+0010
+0001
+,
+1000
+0100
+0010
+0001
+;",
+        );
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                space::set_current_metrics(space::Metrics::centered(640.0, 480.0));
+                space::set_current_window_px(640, 480);
+                let assets = fixture_assets();
+                let actions = [
+                    VirtualAction::p1_left,
+                    VirtualAction::p1_down,
+                    VirtualAction::p1_up,
+                    VirtualAction::p1_right,
+                ];
+                let now = Instant::now();
+                let epoch = now.checked_sub(Duration::from_secs(30)).unwrap_or(now);
+                let host_epoch = 1_000_000_000_000;
+
+                for should_fail in [false, true] {
+                    let build = || {
+                        build_test_state(
+                            &simfile,
+                            GameplayViewport::new(640.0, 480.0),
+                            GameplaySession::default(),
+                            std::array::from_fn(|_| profile_data::Profile {
+                                noteskin: profile_data::NoteSkin::new("lambda"),
+                                lifemeter_type: profile_data::LifeMeterType::Standard,
+                                ..Default::default()
+                            }),
+                        )
+                    };
+                    let mut states = [Box::new(build()), Box::new(build())];
+                    states[1]
+                        .presentation
+                        .set_hud(deadsync_theme_openitg::GAMEPLAY_HUD);
+                    let chart: Vec<_> = states[0]
+                        .notes()
+                        .iter()
+                        .zip(states[0].note_time_cache_ns())
+                        .map(|(note, &time)| (time, note.column))
+                        .collect();
+                    assert_eq!(chart.len(), 15);
+
+                    let mut previous = chart[0].0 - 60_000_000;
+                    for state in &mut states {
+                        state.set_current_music_time_ns(previous);
+                    }
+                    let mut actors = Vec::new();
+                    let mut effects = Vec::new();
+                    let mut completed = false;
+                    let mut tick = |states: &mut [Box<screen_gameplay::State>; 2],
+                                    music_ns: i64,
+                                    edge: Option<(usize, bool, i64)>,
+                                    check_presenters: bool| {
+                        let dt = (music_ns - previous) as f32 / 1_000_000_000.0;
+                        assert!(dt > 0.0);
+                        previous = music_ns;
+                        let host_ns = host_epoch + music_ns as u64;
+                        let audio = GameplayAudioSnapshot {
+                            stream_clock: GameplayStreamClockSnapshot {
+                                music_nanos: music_ns,
+                                music_seconds_per_second: 1.0,
+                                has_music_mapping: true,
+                                valid_at_host_nanos: host_ns,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        let mut completion = [false; 2];
+                        for (theme, state) in states.iter_mut().enumerate() {
+                            effects.clear();
+                            if let Some((column, pressed, captured_ns)) = edge {
+                                let timestamp = epoch + Duration::from_nanos(captured_ns as u64);
+                                let event = InputEvent {
+                                    action: actions[column],
+                                    input_slot: column as u32,
+                                    pressed,
+                                    source: InputSource::Keyboard,
+                                    timestamp,
+                                    timestamp_host_nanos: host_epoch + captured_ns as u64,
+                                    stored_at: timestamp,
+                                    emitted_at: timestamp,
+                                };
+                                screen_gameplay::handle_input(state, &event, &mut effects);
+                            }
+                            screen_gameplay::update(state, dt, audio, host_ns as f64 / 1e9, || host_ns, &mut effects);
+                            completion[theme] = effects.iter().any(|effect| {
+                                matches!(
+                                    effect,
+                                    ThemeEffect::Runtime(RuntimeRequest::GameplayAction(
+                                        GameplayAction::Navigate(GameplayExit::Complete)
+                                            | GameplayAction::NavigateNoFade(
+                                                GameplayExit::Complete
+                                            )
+                                    ))
+                                )
+                            });
+                            assert_eq!(state.current_music_time_ns(), music_ns);
+                            assert!(state.stage.take_output().errors.is_empty());
+
+                            actors.clear();
+                            let segments = crate::gameplay_runtime::push_actors(
+                                &mut actors,
+                                state,
+                                &assets,
+                                Default::default(),
+                                host_ns as f64 / 1_000_000_000.0,
+                                Default::default(),
+                            );
+                            assert!(segments.segments(state.song_frame(), &actors).count() > 0);
+                            if check_presenters {
+                                let openitg_life = actors.iter().any(|actor| matches!(actor,
+                                Actor::Sprite { offset, size: [SizeSpec::Px(w), SizeSpec::Px(h)], z: 92, .. }
+                                    if *offset == [24.0, 270.0] && *w == 314.0 && *h == 40.0
+                            ));
+                                assert_eq!(
+                                    openitg_life,
+                                    theme == 1,
+                                    "both concrete HUDs must render"
+                                );
+                            }
+                        }
+                        assert_eq!(completion[0], completion[1], "completion at {music_ns}");
+                        completed |= completion[0];
+
+                        let [left, right] = states;
+                        let judgment = |result: Option<Judgment>| {
+                            result.map(|hit| {
+                                (
+                                    hit.grade,
+                                    hit.window,
+                                    hit.time_error_music_ns,
+                                    hit.miss_because_held,
+                                )
+                            })
+                        };
+                        assert_eq!(left.notes().len(), right.notes().len());
+                        for (index, (a, b)) in left.notes().iter().zip(right.notes()).enumerate() {
+                            assert_eq!(
+                                judgment(a.result),
+                                judgment(b.result),
+                                "note {index} at {music_ns}"
+                            );
+                        }
+                        let l = &left.players()[0];
+                        let r = &right.players()[0];
+                        assert_eq!(l.life.to_bits(), r.life.to_bits(), "life at {music_ns}");
+                        assert_eq!(l.life_history, r.life_history);
+                        assert_eq!(l.combo_runs, r.combo_runs);
+                        assert_eq!(
+                            (l.combo, l.recorded_max_combo, l.miss_combo),
+                            (r.combo, r.recorded_max_combo, r.miss_combo)
+                        );
+                        assert_eq!(
+                            (l.is_failing, l.stage_failed, l.fail_time),
+                            (r.is_failing, r.stage_failed, r.fail_time)
+                        );
+                        assert_eq!(l.judgment_counts, r.judgment_counts);
+                        assert_eq!(l.earned_grade_points, r.earned_grade_points);
+                        assert_eq!(
+                            left.song_completed_naturally(),
+                            right.song_completed_naturally()
+                        );
+                    };
+
+                    tick(&mut states, chart[0].0 - 50_000_000, None, true);
+                    for (index, &(note_ns, column)) in chart.iter().enumerate() {
+                        let offset_ns = match index {
+                            0 => -7_000_000,
+                            1 => 30_000_000,
+                            _ => 0,
+                        };
+                        // The third note receives an input on the wrong lane in both traces.
+                        let hit_column = if index == 2 {
+                            (column + 1) % actions.len()
+                        } else {
+                            column
+                        };
+                        if !should_fail || index < 3 {
+                            let pressed_ns = note_ns + offset_ns;
+                            tick(
+                                &mut states,
+                                pressed_ns + 8_000_000,
+                                Some((hit_column, true, pressed_ns)),
+                                false,
+                            );
+                            if index == 2 {
+                                assert!(states[0].notes()[index].result.is_none());
+                            } else {
+                                let hit = states[0].notes()[index]
+                                    .result
+                                    .expect("input should score this note");
+                                let expected = if index == 1 {
+                                    JudgeGrade::Excellent
+                                } else {
+                                    JudgeGrade::Fantastic
+                                };
+                                assert_eq!(
+                                    (hit.grade, hit.time_error_music_ns),
+                                    (expected, offset_ns)
+                                );
+                            }
+                            let released_ns = pressed_ns + 25_000_000;
+                            tick(
+                                &mut states,
+                                released_ns + 8_000_000,
+                                Some((hit_column, false, released_ns)),
+                                false,
+                            );
+                            assert!(!states[0].lane_pressed(hit_column));
+                        }
+                        let life_before_miss_scan = states[0].players()[0].life;
+                        // The miss scan waits for the widest judgment window, including rolls.
+                        tick(&mut states, note_ns + 400_000_000, None, false);
+                        if index == 2 {
+                            assert_eq!(
+                                states[0].notes()[index].result.unwrap().grade,
+                                JudgeGrade::Miss
+                            );
+                            // The next update finalizes the missed row and applies its life change.
+                            tick(&mut states, note_ns + 450_000_000, None, false);
+                            assert!(states[0].players()[0].life < life_before_miss_scan);
+                        }
+                    }
+                    let finish_ns =
+                        states[0].music_end_time_ns().max(chart.last().unwrap().0) + 1_100_000_000;
+                    tick(&mut states, finish_ns, None, false);
+                    assert!(completed);
+                    assert!(states.iter().all(|state| state.song_completed_naturally()));
+
+                    let results = states
+                        .each_ref()
+                        .map(|state| stage_result(&state.gameplay, Default::default()));
+                    let fingerprint = |record: &PlayerStageSummary| {
+                        (
+                            record.grade,
+                            record.score_percent.to_bits(),
+                            record.ex_score_percent.to_bits(),
+                            record.hard_ex_score_percent.to_bits(),
+                            record.earned_grade_points,
+                            record.possible_grade_points,
+                            record.max_combo,
+                            record.judgment_counts,
+                            record.notes_hit,
+                            record.fail_time,
+                        )
+                    };
+                    let [left, right] = results
+                        .each_ref()
+                        .map(|result| result.players[0].as_ref().unwrap());
+                    assert_eq!(fingerprint(left), fingerprint(right));
+                    assert_eq!(left.life_history, right.life_history);
+                    assert_eq!(
+                        results[0].duration_seconds.to_bits(),
+                        results[1].duration_seconds.to_bits()
+                    );
+                    for result in &results {
+                        assert_eq!(all_players_failed(result, [true, false]), should_fail);
+                        let record = result.players[0].as_ref().unwrap();
+                        assert_eq!(record.grade == Grade::Failed, should_fail);
+                        assert_eq!(record.max_combo, if should_fail { 2 } else { 12 });
+                        assert_eq!(record.fail_time.is_some(), should_fail);
+                        assert!(result.players[1].is_none());
+                    }
                 }
             },
         );
@@ -4378,23 +5716,21 @@ return Def.ActorFrame{
     fn lake_hold_bodies_draw_under_lua_player_callback() {
         let fixture = song_fixture::from_source("Lake of Lost Nostalgia/Lake of Lost Nostalgia.ssc");
         let simfile = fixture.simfile.clone();
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("capture event loop");
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(
-                    winit::window::Window::default_attributes()
+                    deadlib_window::window::Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1280, 720)),
                 )
                 .expect("hidden capture window"),
         );
         let backend_type = std::env::var("DEADSYNC_LAKE_BACKEND")
-            .unwrap_or_else(|_| "vulkan-wgpu".to_owned())
+            .unwrap_or_else(|_| "vulkan-paced".to_owned())
             .parse::<deadlib_render_core::BackendType>()
             .expect("capture backend");
         let mut backend = deadlib_render::create_backend(
@@ -4506,13 +5842,10 @@ return Def.ActorFrame{
                         if let Some(output) = std::env::var_os("DEADSYNC_LAKE_CAPTURE_DIR") {
                             let output = PathBuf::from(output);
                             fs::create_dir_all(&output).expect("capture directory");
-                            image
-                                .save(
-                                    output.join(format!(
-                                        "lake-hold-{skin}-{backend_type}-{held}.png"
-                                    )),
-                                )
-                                .expect("save capture");
+                            let path = output.join(format!(
+                                "lake-hold-{skin}-{backend_type}-{held}.png"
+                            ));
+                            deadlib_image_io::save_png(&path, &image).expect("save capture");
                         }
                         frame.ops.retain(|op| match op {
                             DrawOp::Sprite(run) => !body_handles.contains(&run.texture_handle),
@@ -4543,6 +5876,224 @@ return Def.ActorFrame{
             );
         }
         backend.cleanup();
+    }
+
+    #[test]
+    fn f3_stats_stay_fixed_during_song_lua_screen_transforms() {
+        std::thread::Builder::new()
+            .name("stats-screen-boundary".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                with_session(
+                    profile_data::PlayStyle::Single,
+                    profile_data::PlayerSide::P1,
+                    true,
+                    false,
+                    || {
+                        use deadsync_theme_simply_love::screens::components::shared::stats_overlay;
+
+                        let metrics = space::Metrics::centered(640.0, 480.0);
+                        space::set_current_metrics(metrics);
+                        space::set_current_window_px(640, 480);
+                        space::set_overscan(0, 0, 0, 0);
+                        let simfile = write_fixture(
+                            "stats-screen-boundary",
+                            generated_pipeline_song_lua_simfile(),
+                        );
+                        let lua_dir = simfile.parent().unwrap().join("lua");
+                        fs::create_dir_all(&lua_dir).unwrap();
+                        fs::write(lua_dir.join("default.lua"), r#"
+local function update_screen()
+    local screen = SCREENMAN:GetTopScreen()
+    local beat = GAMESTATE:GetSongBeat()
+    if beat < 1 then
+        screen:xy(0, 0):rotationx(0):rotationy(0):rotationz(0):zoom(1):fov(0)
+    else
+        screen:xy(210, -95):rotationx(28):rotationy(-35):rotationz(67):fov(70)
+        screen:zoom(beat < 3 and 0.45 or 0)
+    end
+end
+return Def.ActorFrame {
+    OnCommand=function(self)
+        self:sleep(10)
+        update_screen()
+        self:SetUpdateFunction(update_screen)
+    end,
+    Def.Quad {
+        OnCommand=function(self)
+            self:xy(80, 100):zoomto(20, 12):diffuse({0.31, 0.57, 0.83, 1})
+        end,
+    },
+}
+"#).unwrap();
+                        let assets = fixture_assets();
+                        let backend = deadlib_render_core::BackendType::Software;
+                        let mut stats = Vec::new();
+                        stats_overlay::push(&mut stats, backend, 240.0, 12345, None);
+                        assert!(actor_tree_has_text(&stats, &format!("240 FPS\n12345 VPF\n{backend}")));
+                        let reference = compose::build_passes(
+                            [compose::ActorSegment::new(&stats)].into_iter(),
+                            &[],
+                            [0.0, 0.0, 0.0, 1.0],
+                            &metrics,
+                            assets.fonts(),
+                            10.0,
+                            &mut compose::TextLayoutCache::default(),
+                            &mut compose::ComposeScratch::default(),
+                            &FIXTURE_TEXTURES,
+                            None,
+                        );
+                        // Text uses textured-mesh batches. Flatten the actual
+                        // rendered vertices so batching and the quad's change
+                        // from a sprite to a perspective mesh do not matter.
+                        let clip_vertices = |frame: &deadlib_render_core::RenderFrame| {
+                            let mut vertices = Vec::new();
+                            for op in &frame.ops {
+                                let (camera_id, texture, blend) = match op {
+                                    DrawOp::Sprite(run) => (run.camera, run.texture_handle, run.blend),
+                                    DrawOp::Mesh(run) => (run.camera, 0, run.blend),
+                                    DrawOp::TexturedMesh(run) => (run.camera, run.texture_handle, run.blend),
+                                };
+                                let camera = frame.cameras.get(camera_id as usize).copied()
+                                    .unwrap_or_else(|| metrics.projection());
+                                let mut push = |position: [f32; 4], color: [f32; 4]| {
+                                    vertices.push((camera.mul_vec4(position.into()).to_array(),
+                                        camera.to_cols_array(), color, texture, blend));
+                                };
+                                match op {
+                                    DrawOp::Sprite(run) => {
+                                        for sprite in &frame.sprite_instances[run.instance_start as usize
+                                            ..(run.instance_start + run.instance_count) as usize]
+                                        {
+                                            let [sin, cos] = sprite.rot_sin_cos;
+                                            let [offset_sin, offset_cos] = sprite.local_offset_rot_sin_cos;
+                                            let [offset_x, offset_y] = sprite.local_offset;
+                                            let center_x = sprite.center[0] + offset_cos * offset_x - offset_sin * offset_y;
+                                            let center_y = sprite.center[1] + offset_sin * offset_x + offset_cos * offset_y;
+                                            for [x, y] in [
+                                                [-0.5, -0.5], [0.5, -0.5], [0.5, 0.5],
+                                                [-0.5, -0.5], [0.5, 0.5], [-0.5, 0.5],
+                                            ] {
+                                                let x = x * sprite.size[0];
+                                                let y = y * sprite.size[1];
+                                                push([center_x + cos * x - sin * y,
+                                                    center_y + sin * x + cos * y,
+                                                    sprite.center[2], 1.0], sprite.tint);
+                                            }
+                                        }
+                                    }
+                                    DrawOp::Mesh(run) => {
+                                        for vertex in &frame.mesh_vertices[run.vertex_start as usize
+                                            ..(run.vertex_start + run.vertex_count) as usize]
+                                        {
+                                            push([vertex.pos[0], vertex.pos[1], 0.0, 1.0], vertex.color);
+                                        }
+                                    }
+                                    DrawOp::TexturedMesh(run) => {
+                                        let geometry = &frame.tmesh_geometries[run.geometry as usize];
+                                        for instance in &frame.tmesh_instances[run.instance_start as usize
+                                            ..(run.instance_start + run.instance_count) as usize]
+                                        {
+                                            for vertex in geometry.vertices.iter() {
+                                                let position = instance.transform().mul_vec4(
+                                                    [vertex.pos[0], vertex.pos[1], vertex.pos[2], 1.0].into());
+                                                push(position.to_array(), std::array::from_fn(|axis|
+                                                    vertex.color[axis] * instance.tint[axis]));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            vertices
+                        };
+                        let expected = clip_vertices(&reference);
+                        assert!(expected.len() > 10 * 6, "real stats must compose more than ten visible glyph quads");
+                        for (clip, _, _, _, _) in &expected {
+                            assert!(clip.iter().all(|value| value.is_finite()) && clip[3] > 0.0);
+                            assert!(clip[0].abs() < clip[3] && clip[1].abs() < clip[3],
+                                "stats glyph remains inside the viewport: {clip:?}");
+                        }
+
+                        for live in [false, true] {
+                            let mut state = build_test_state_with_lua_mode(
+                                &simfile,
+                                GameplayViewport::new(640.0, 480.0),
+                                GameplaySession::default(),
+                                std::array::from_fn(|_| profile_data::Profile::default()),
+                                "Software",
+                                Some(6.0),
+                                live,
+                            );
+                            assert_eq!(state.song_lua.is_some(), live);
+                            let mut marker_control = None;
+                            for seconds in [0.25, 0.75, 1.75] {
+                                set_fixture_time(&mut state, seconds);
+                                let mut actors = Vec::new();
+                                let segments = crate::gameplay_runtime::push_actors(
+                                    &mut actors,
+                                    &mut state,
+                                    &assets,
+                                    screen_gameplay::ActorViewOverride::default(),
+                                    123.0,
+                                    deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default(),
+                                );
+                                // Match the application: F3 is appended after
+                                // gameplay returns its chart-owned segments.
+                                stats_overlay::push(&mut actors, backend, 240.0, 12345, None);
+                                let frame = compose::build_passes(
+                                    segments.segments(state.song_frame(), &actors),
+                                    state.render_targets(),
+                                    [0.0, 0.0, 0.0, 1.0],
+                                    &metrics,
+                                    assets.fonts(),
+                                    10.0,
+                                    &mut compose::TextLayoutCache::default(),
+                                    &mut compose::ComposeScratch::default(),
+                                    &FIXTURE_TEXTURES,
+                                    Some(state.actor_resources()),
+                                );
+                                let actual = clip_vertices(&frame);
+                                assert!(actual.len() >= expected.len());
+                                // F3 is the final, highest-layer text in this
+                                // fixture. Compare glyph geometry and resolved
+                                // cameras, not the unchanged source Actor XY.
+                                assert_eq!(&actual[actual.len() - expected.len()..], expected.as_slice(),
+                                    "F3 glyphs moved with TopScreen: live={live}, seconds={seconds}");
+                                let marker: Vec<_> = actual.iter().filter(|(_, _, color, _, _)| {
+                                    // Native actor colors use eight-bit channels
+                                    // in the composed frame.
+                                    color.iter().zip([0.31, 0.57, 0.83, 1.0])
+                                        .all(|(actual, expected)| (*actual - expected).abs() <= 1.0 / 255.0)
+                                }).map(|(clip, _, _, _, _)| *clip).collect();
+                                let marker_bounds = (!marker.is_empty()).then(|| {
+                                    let mut bounds = [[f32::INFINITY; 4], [f32::NEG_INFINITY; 4]];
+                                    for point in &marker {
+                                        for axis in 0..4 {
+                                            assert!(point[axis].is_finite());
+                                            bounds[0][axis] = bounds[0][axis].min(point[axis]);
+                                            bounds[1][axis] = bounds[1][axis].max(point[axis]);
+                                        }
+                                    }
+                                    bounds
+                                });
+                                if seconds == 0.25 {
+                                    assert_eq!(marker.len(), 6, "the chart marker must actually render");
+                                    marker_control = marker_bounds;
+                                } else {
+                                    if seconds == 0.75 {
+                                        assert_eq!(marker.len(), 6, "the transformed chart marker must still render");
+                                    }
+                                    assert_ne!(marker_bounds, marker_control,
+                                        "the chart must still move/collapse: live={live}, seconds={seconds}");
+                                }
+                            }
+                        }
+                    },
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
@@ -4577,7 +6128,8 @@ return Def.ActorFrame{
                     fs::create_dir_all(dir.join("bg")).unwrap();
                     fs::write(
                         dir.join("lua/default.lua"),
-                        include_str!("../../../tests/fixtures/song_lua/late-shared-runtime.lua"),
+                        include_str!("../../../tests/fixtures/song_lua/late-shared-runtime.lua")
+                            .replace("self:ztest(1)", "self:ztest(1):sleep(3)"),
                     )
                     .unwrap();
                     fs::write(dir.join("bg/default.lua"), "return Def.ActorFrame{}").unwrap();
@@ -4637,9 +6189,12 @@ return Def.ActorFrame{
                             .blend,
                         deadsync_song_lua::SongLuaOverlayBlendMode::NoEffect
                     );
-                    for (second, x, stealth, screen_y) in
-                        [(2.5, -9999.0, 1.0, 12.0), (3.5, 213.5, 0.0, 0.0)]
-                    {
+                    for (second, x, stealth, screen_y, expected_markers) in [
+                        (2.5, -9999.0, 1.0, 12.0, 1),
+                        (3.5, 213.5, 0.0, 0.0, 1),
+                        (3.51, 213.5, 0.0, 0.0, 0),
+                        (2.5, -9999.0, 1.0, 12.0, 1),
+                    ] {
                         set_fixture_time(&mut state, second);
                         refresh_active_attack_masks(&mut state.gameplay, f32::MAX);
                         assert_eq!(state.gameplay.song_lua_player_transform(0).x, Some(x));
@@ -4664,29 +6219,42 @@ return Def.ActorFrame{
                             &mut compose::ComposeScratch::default(),
                         );
                         let mut markers = 0;
+                        let mut projected_quads = Vec::new();
                         for op in &frame.ops {
-                            let DrawOp::Sprite(run) = op else { continue };
+                            let DrawOp::TexturedMesh(run) = op else { continue };
+                            if !run.depth_test {
+                                continue;
+                            }
+                            // Zoom can live in either geometry or the instance
+                            // transform. Identify the authored 16px height in
+                            // projected coordinates.
+                            let vertices = &frame.tmesh_geometries[run.geometry as usize].vertices;
+                            if vertices.len() != 6 {
+                                continue;
+                            }
                             let camera = frame
                                 .cameras
                                 .get(run.camera as usize)
                                 .copied()
                                 .unwrap_or_else(|| metrics.projection());
-                            for instance in &frame.sprite_instances[run.instance_start as usize
+                            for instance in &frame.tmesh_instances[run.instance_start as usize
                                 ..(run.instance_start + run.instance_count) as usize]
                             {
-                                if instance.size != [16.0, 16.0] {
+                                let matrix = camera * instance.transform();
+                                let [top, bottom] = vertices.iter().fold(
+                                    [f32::INFINITY, f32::NEG_INFINITY],
+                                    |[top, bottom], vertex| {
+                                        let [x, y, z] = vertex.pos;
+                                        let p = matrix.mul_vec4([x, y, z, 1.0].into());
+                                        let y = (1.0 - p.y / p.w) * 240.0;
+                                        [top.min(y), bottom.max(y)]
+                                    },
+                                );
+                                projected_quads.push([top, bottom]);
+                                if (bottom - top - 16.0).abs() >= 0.02 {
                                     continue;
                                 }
-                                let p = camera.mul_vec4(
-                                    [
-                                        instance.center[0],
-                                        instance.center[1],
-                                        instance.center[2],
-                                        1.0,
-                                    ]
-                                    .into(),
-                                );
-                                let y = (1.0 - p.y / p.w) * 240.0;
+                                let y = f32::midpoint(top, bottom);
                                 assert!(
                                     (y - 80.0 - screen_y).abs() < 0.01,
                                     "shared screen translation: {y}"
@@ -4694,7 +6262,7 @@ return Def.ActorFrame{
                                 markers += 1;
                             }
                         }
-                        assert_eq!(markers, 1);
+                        assert_eq!(markers, expected_markers, "depth-tested quad bounds at {second}: {projected_quads:?}");
                     }
                 }
             },
@@ -4779,7 +6347,7 @@ return Def.ActorFrame{
                     GameplayViewport::design(),
                     GameplaySession::default(),
                     profiles,
-                    "Vulkan (wgpu)",
+                    "Vulkan",
                     until_beat,
                 );
                 let layers = &state.gameplay.song_lua_visuals().foreground_visual_layers;
@@ -4842,6 +6410,7 @@ return Def.ActorFrame{
                     }
                     set_fixture_time(&mut state, seconds);
                     state
+                        .stage
                         .gameplay
                         .refresh_live_notefield_options(state.current_bpm_display());
                     let frame = compose_fixture_frame(
@@ -4892,31 +6461,29 @@ return Def.ActorFrame{
     #[cfg(target_os = "windows")]
     struct SongLuaNotePixelCapture {
         backend: deadlib_render::Backend,
-        assets: deadlib_assets::AssetManager,
-        _event_loop: winit::event_loop::EventLoop<()>,
+        assets: RenderAssets,
+        _event_loop: deadlib_window::event_loop::EventLoop<()>,
         output: PathBuf,
     }
 
     #[cfg(target_os = "windows")]
     impl SongLuaNotePixelCapture {
         fn new(state: &screen_gameplay::State, metrics: &space::Metrics, output: PathBuf) -> Self {
-            use winit::platform::windows::EventLoopBuilderExtWindows;
-            let event_loop = winit::event_loop::EventLoop::builder()
+            let event_loop = deadlib_window::event_loop::EventLoop::builder()
                 .with_any_thread(true)
                 .build()
                 .unwrap();
-            #[expect(deprecated, reason = "hidden GPU regression needs no event dispatch")]
             let window = Arc::new(
                 event_loop
                     .create_window(
-                        winit::window::Window::default_attributes()
+                        deadlib_window::window::Window::default_attributes()
                             .with_visible(false)
-                            .with_inner_size(winit::dpi::PhysicalSize::new(1600, 900)),
+                            .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1600, 900)),
                     )
                     .unwrap(),
             );
             let mut backend = deadlib_render::create_backend(
-                deadlib_render_core::BackendType::VulkanWgpu,
+                deadlib_render_core::BackendType::preferred_vulkan(),
                 window,
                 metrics.projection(),
                 false,
@@ -4925,11 +6492,11 @@ return Def.ActorFrame{
                 true,
             )
             .unwrap();
-            let mut assets = deadlib_assets::AssetManager::new();
+            let mut assets = RenderAssets::new();
             load_gpu_capture_assets(&mut assets, &mut backend).unwrap();
             prewarm_gpu_noteskins(state, &mut assets, &mut backend).unwrap();
-            // Lua sprites bind during actor construction, before the compositor
-            // can discover missing texture keys. Load their resources first.
+            // Lua sprites bind and Models check texture availability during actor
+            // construction, before the compositor can discover missing keys.
             let visuals = state.gameplay.song_lua_visuals();
             for overlay in visuals.overlays.iter().chain(
                 visuals
@@ -4938,19 +6505,40 @@ return Def.ActorFrame{
                     .chain(&visuals.foreground_visual_layers)
                     .flat_map(|layer| &layer.overlays),
             ) {
-                if let deadsync_assets::song_lua::SongLuaOverlayKind::Sprite {
-                    texture_key,
-                    textures,
-                    ..
-                } = &overlay.kind
-                {
-                    for key in
-                        std::iter::once(texture_key).chain(textures.iter().map(|texture| &texture.key))
-                    {
-                        if !deadlib_assets::dynamic::is_dynamic_video_path(Path::new(key.as_ref())) {
-                            ensure_gpu_capture_texture(&mut assets, &mut backend, key, None).unwrap();
+                match &overlay.kind {
+                    deadsync_assets::song_lua::SongLuaOverlayKind::Sprite {
+                        texture_key,
+                        textures,
+                        ..
+                    } => {
+                        for key in std::iter::once(texture_key)
+                            .chain(textures.iter().map(|texture| &texture.key))
+                        {
+                            if !deadlib_assets::dynamic::is_dynamic_video_path(Path::new(key.as_ref())) {
+                                ensure_gpu_capture_texture(&mut assets, &mut backend, key, None).unwrap();
+                            }
                         }
                     }
+                    deadsync_assets::song_lua::SongLuaOverlayKind::Model { layers } => {
+                        for layer in layers.iter() {
+                            for key in std::iter::once(&layer.texture_key)
+                                .chain(layer.additive.as_ref())
+                                .chain(
+                                    layer.texture_frames.iter()
+                                        .chain(layer.additive_frames.iter())
+                                        .filter_map(|frame| frame.texture_key.as_ref()),
+                                )
+                            {
+                                ensure_gpu_capture_texture(
+                                    &mut assets,
+                                    &mut backend,
+                                    key,
+                                    Some(deadsync_assets::textures::model_texture_sampler(key)),
+                                ).unwrap();
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             fs::create_dir_all(&output).unwrap();
@@ -4978,18 +6566,31 @@ return Def.ActorFrame{
             beat: f32,
             name: &str,
         ) -> usize {
+            self.capture_named_at_game_time(state, metrics, beat, name, None)
+        }
+
+        fn capture_named_at_game_time(
+            &mut self,
+            state: &mut screen_gameplay::State,
+            metrics: &space::Metrics,
+            beat: f32,
+            name: &str,
+            game_time: Option<f64>,
+        ) -> usize {
             let textures = CaptureTextureContext {
                 assets: &self.assets,
                 keys: Default::default(),
             };
-            let frame = compose_fixture_frame_with_textures(
+            let frame = compose_fixture_frame_with_view_and_clock(
                 state,
                 &self.assets,
                 metrics,
                 &mut Vec::new(),
                 &mut compose::TextLayoutCache::default(),
                 &mut compose::ComposeScratch::default(),
+                screen_gameplay::ActorViewOverride::default(),
                 &textures,
+                game_time,
             );
             let missing = missing_capture_texture_keys(&textures, &self.assets);
             drop(frame);
@@ -4997,14 +6598,16 @@ return Def.ActorFrame{
             for key in missing {
                 ensure_gpu_capture_texture(&mut self.assets, &mut self.backend, &key, None).unwrap();
             }
-            let mut frame = compose_fixture_frame_with_textures(
+            let mut frame = compose_fixture_frame_with_view_and_clock(
                 state,
                 &self.assets,
                 metrics,
                 &mut Vec::new(),
                 &mut compose::TextLayoutCache::default(),
                 &mut compose::ComposeScratch::default(),
+                screen_gameplay::ActorViewOverride::default(),
                 self.assets.texture_context(),
+                game_time,
             );
             let ns = state.noteskin_assets.noteskin[0].as_ref().unwrap();
             let taps: std::collections::HashSet<_> = ns
@@ -5023,9 +6626,8 @@ return Def.ActorFrame{
                 .draw(&frame, self.assets.textures(), false)
                 .unwrap();
             let image = self.backend.capture_frame().unwrap();
-            image
-                .save(self.output.join(format!("{name}-beat-{beat}.png")))
-                .unwrap();
+            let path = self.output.join(format!("{name}-beat-{beat}.png"));
+            deadlib_image_io::save_png(&path, &image).unwrap();
             if name == "mawaru7" && [308.0, 320.0].contains(&beat) {
                 let visuals = state.gameplay.song_lua_visuals();
                 let titan: std::collections::HashSet<_> = visuals
@@ -5089,6 +6691,27 @@ return Def.ActorFrame{
                 .zip(no_taps.pixels())
                 .filter(|(a, b)| a != b)
                 .count();
+            if name == "dyscontrolled" {
+                // Native pad captures place the landing taps in this design-space
+                // region. Exclude flying arrows that could survive while the pad
+                // hides the landing taps.
+                let [left, right] = [360.0, 470.0]
+                    .map(|x| (x * image.width() as f32 / 854.0) as u32);
+                let [top, bottom] = [150.0, 260.0]
+                    .map(|y| (y * image.height() as f32 / 480.0) as u32);
+                let landing_pixels = image
+                    .enumerate_pixels()
+                    .zip(no_taps.pixels())
+                    .filter(|((x, y, a), b)| {
+                        (left..right).contains(x) && (top..bottom).contains(y) && a != b
+                    })
+                    .count();
+                eprintln!("Dyscontrolled GPU beat {beat}: {landing_pixels} tap pixels over the pad");
+                assert!(
+                    landing_pixels > 100,
+                    "landing arrows must remain visible above the pad at beat {beat}"
+                );
+            }
             eprintln!("{name} GPU beat {beat}: {changed} visible tap pixels");
             changed
         }
@@ -5851,23 +7474,21 @@ return Def.ActorFrame{
 
     #[cfg(target_os = "windows")]
     fn assert_bank_stack_pixels(state: &mut screen_gameplay::State, metrics: &space::Metrics) {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("capture loop");
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(
-                    winit::window::Window::default_attributes()
+                    deadlib_window::window::Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1280, 720)),
                 )
                 .expect("capture window"),
         );
         let mut backend = deadlib_render::create_backend(
-            deadlib_render_core::BackendType::VulkanWgpu,
+            deadlib_render_core::BackendType::preferred_vulkan(),
             window,
             metrics.projection(),
             false,
@@ -5876,7 +7497,7 @@ return Def.ActorFrame{
             true,
         )
         .expect("capture renderer");
-        let mut assets = deadlib_assets::AssetManager::new();
+        let mut assets = RenderAssets::new();
         load_gpu_capture_assets(&mut assets, &mut backend).expect("theme textures and fonts");
         prewarm_gpu_noteskins(state, &mut assets, &mut backend).expect("note textures");
         let mut frame = compose_fixture_frame_with_textures(
@@ -5900,7 +7521,8 @@ return Def.ActorFrame{
             .expect("draw Bank Account");
         let image = backend.capture_frame().expect("Bank Account pixels");
         if let Some(output) = std::env::var_os("DEADSYNC_BANK_CAPTURE") {
-            image.save(output).expect("save Bank Account capture");
+            deadlib_image_io::save_png(std::path::Path::new(&output), &image)
+                .expect("save Bank Account capture");
         }
         frame.ops.retain(|op| match op {
             DrawOp::Sprite(run) => !handles.contains(&run.texture_handle),
@@ -6035,23 +7657,21 @@ return Def.ActorFrame{
         state: &mut screen_gameplay::State,
         metrics: &space::Metrics,
     ) {
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("capture loop");
-        #[expect(deprecated, reason = "hidden renderer fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(
-                    winit::window::Window::default_attributes()
+                    deadlib_window::window::Window::default_attributes()
                         .with_visible(false)
-                        .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
+                        .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1280, 720)),
                 )
                 .expect("capture window"),
         );
         let mut backend = deadlib_render::create_backend(
-            deadlib_render_core::BackendType::VulkanWgpu,
+            deadlib_render_core::BackendType::preferred_vulkan(),
             window,
             metrics.projection(),
             false,
@@ -6078,12 +7698,10 @@ return Def.ActorFrame{
             .output()
             .expect("decode lyric frame");
         assert!(output.status.success(), "lyric frame decode failed");
-        let image = image::load_from_memory(&output.stdout)
-            .expect("lyric pixels")
-            .into_rgba8();
+        let image = deadlib_image_io::load_png(&output.stdout).expect("lyric pixels");
         assert_eq!(image.dimensions(), (1920, 1080));
         let key = movie.to_string_lossy().into_owned();
-        let mut assets = deadlib_assets::AssetManager::new();
+        let mut assets = RenderAssets::new();
         load_gpu_capture_assets(&mut assets, &mut backend).expect("theme textures and fonts");
         prewarm_gpu_noteskins(state, &mut assets, &mut backend).expect("note textures");
         let texture = backend
@@ -6140,7 +7758,7 @@ return Def.ActorFrame{
             .expect("draw lyric frame");
         let image = backend.capture_frame().expect("lyric frame pixels");
         if let Some(path) = std::env::var_os("DEADSYNC_DELIGHTFUL_CAPTURE") {
-            image.save(path).expect("save lyric frame");
+            deadlib_image_io::save_png(std::path::Path::new(&path), &image).expect("save lyric frame");
         }
         frame
             .ops
@@ -6203,8 +7821,11 @@ return Def.ActorFrame{
                     123.0,
                     deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default(),
                 );
-                assert_eq!(segments.direct_proxy_count(), 2);
+                // A whole-Player proxy carries separate Combo, Field, and
+                // Judgment segments so their draw order is preserved.
+                assert_eq!(segments.direct_proxy_count(), 3);
                 assert_eq!(segments.direct_field_proxy_count(state.song_frame()), 1);
+                assert_eq!(segments.direct_combo_proxy_count(state.song_frame()), 1);
                 let actor_segments = segments.segments(state.song_frame(), &actors);
                 let mut text_cache = compose::TextLayoutCache::default();
                 let mut compose_scratch = compose::ComposeScratch::default();
@@ -6379,7 +8000,7 @@ return Def.ActorFrame{
 
     #[test]
     fn duplicate_root_combo_proxies_use_repeatable_direct_segments() {
-        let simfile = write_direct_combo_proxy_fixture();
+        let simfile = write_direct_hud_proxy_fixture("f6-direct-combo", "Combo");
         with_session(
             profile_data::PlayStyle::Single,
             profile_data::PlayerSide::P1,
@@ -6445,6 +8066,26 @@ return Def.ActorFrame{
                 );
                 assert!(warm.ops.iter().any(|op| matches!(op, DrawOp::Sprite(_))));
                 compose_scratch.recycle_frame(&mut warm);
+                let _ = assert_repeatable_frame(
+                    &mut state,
+                    &assets,
+                    &metrics,
+                    &mut actors,
+                    &mut text_cache,
+                    &mut compose_scratch,
+                );
+
+                state.presentation.set_hud(deadsync_theme_openitg::GAMEPLAY_HUD);
+                actors.clear();
+                let segments = crate::gameplay_runtime::push_actors(
+                    &mut actors,
+                    &mut state,
+                    &assets,
+                    screen_gameplay::ActorViewOverride::default(),
+                    123.0,
+                    deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView::default(),
+                );
+                assert_eq!(segments.direct_combo_proxy_count(state.song_frame()), 2);
                 let _ = assert_repeatable_frame(
                     &mut state,
                     &assets,
@@ -6680,7 +8321,7 @@ return Def.ActorFrame{
                     [1.0, 0.65]
                 );
 
-                state.profiles_runtime.profiles[1].show_ex_score = true;
+                state.update_profile(1, |profile| profile.show_ex_score = true);
                 assert_eq!(
                     screen_gameplay::gameplay_score_leader_alphas(&state.gameplay),
                     [1.0, 1.0]
@@ -6863,6 +8504,263 @@ return Def.ActorFrame{
         assert_ne!(compare_render_frames(&practice_base, &practice), Ok(()));
         assert_ne!(compare_render_frames(&versus, &autoplay), Ok(()));
         assert_ne!(compare_render_frames(&versus, &practice), Ok(()));
+    }
+
+    #[test]
+    fn practice_playback_keeps_player_feedback_with_screen_hud_hidden() {
+        use deadsync_gameplay::practice::PracticeViewRequest;
+        use deadsync_gameplay::practice::editor::{PracticeEditorCommand, PracticePlayRange};
+        use deadsync_theme_simply_love::screens::practice;
+
+        let simfile = write_fixture("practice-hud-feedback", generated_sprite_core_simfile());
+        with_session(
+            profile_data::PlayStyle::Single,
+            profile_data::PlayerSide::P1,
+            true,
+            false,
+            || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1280, 720);
+                space::set_overscan(0, 0, 0, 0);
+                let assets = fixture_assets();
+                let mut actors = Vec::new();
+                let mut text_cache = compose::TextLayoutCache::default();
+                let mut scratch = compose::ComposeScratch::default();
+
+                // Enable each option independently so the presence of one
+                // widget cannot mask a regression in another.
+                for option in [
+                    "none",
+                    "column flash",
+                    "error bar",
+                    "error text",
+                    "pacemaker",
+                ] {
+                    let mut profiles = std::array::from_fn(|_| profile_data::Profile::default());
+                    let profile = &mut profiles[0];
+                    profile.noteskin = profile_data::NoteSkin::new("lambda");
+                    profile.column_flash_mask = profile_data::ColumnFlashMask::empty();
+                    match option {
+                        "none" => {}
+                        "column flash" => {
+                            profile.column_flash_on_miss = true;
+                            profile.column_flash_mask = profile_data::ColumnFlashMask::MISS;
+                        }
+                        "error bar" => {
+                            profile.error_bar_active_mask = profile_data::ErrorBarMask::COLORFUL
+                        }
+                        "error text" => {
+                            profile.error_bar_active_mask = profile_data::ErrorBarMask::TEXT
+                        }
+                        "pacemaker" => {
+                            profile.mini_indicator = profile_data::MiniIndicator::Pacemaker
+                        }
+                        _ => unreachable!(),
+                    }
+                    profile.text_error_bar_scalable = true;
+                    profile.text_error_bar_threshold_ms = 10;
+                    let gameplay = build_test_state(
+                        &simfile,
+                        GameplayViewport::new(1280.0, 720.0),
+                        GameplaySession::default(),
+                        profiles,
+                    );
+                    let mut practice = practice::init(
+                        gameplay,
+                        deadsync_theme_simply_love::views::PracticeRuntimeView::default(),
+                    );
+                    assert_eq!(
+                        practice.session.execute(
+                            &mut practice.gameplay.stage.gameplay,
+                            PracticeEditorCommand::Play(PracticePlayRange::WholeSong),
+                            |_, seconds| seconds,
+                            |_, _| {},
+                        ),
+                        PracticeViewRequest::PlaybackStarted,
+                    );
+                    set_fixture_time(&mut practice.gameplay, 2.5);
+                    let judgment = Judgment {
+                        time_error_ms: -40.0,
+                        time_error_music_ns: -40_000_000,
+                        grade: JudgeGrade::Great,
+                        window: Some(TimingWindow::W3),
+                        miss_because_held: false,
+                    };
+                    practice.gameplay.error_bar_register_tap(0, &judgment, 2.5);
+                    practice.gameplay.players_runtime.players[0].scoring_counts[2] = 1;
+                    practice
+                        .gameplay
+                        .trigger_column_flash_for_grade(0, JudgeGrade::Miss);
+                    let player = &practice.gameplay.players_runtime.players[0];
+                    assert_eq!(
+                        player.error_bar_color_ticks.iter().any(Option::is_some),
+                        option == "error bar",
+                    );
+                    assert_eq!(player.error_bar_text.is_some(), option == "error text");
+                    assert_eq!(
+                        practice.gameplay.column_flashes_for_columns(0, 4)[0].is_some(),
+                        option == "column flash",
+                    );
+                    practice.gameplay.boundary.total_elapsed_in_screen += 0.05;
+                    let view = practice::practice_view(&practice.session, &practice.presentation);
+                    assert!(view.hide_gameplay_hud);
+                    assert!(view.keep_notefield_hud);
+                    for scripted in [false, true] {
+                        if scripted {
+                            let mut full =
+                                deadsync_song_lua::playback::FrameScratch::new(&practice.gameplay);
+                            full.enable_dynamic_scene();
+                            practice.gameplay.song_scratch = Some(Box::new(full));
+                        }
+                        assert_eq!(
+                            practice.gameplay.song_frame().uses_song_lua_compositor(),
+                            scripted
+                        );
+                        let visible = compose_fixture_frame_with_view(
+                            &mut practice.gameplay,
+                            &assets,
+                            &metrics,
+                            &mut actors,
+                            &mut text_cache,
+                            &mut scratch,
+                            view,
+                            &FIXTURE_TEXTURES,
+                        );
+                        assert!(!actor_tree_has_text(&actors, "F0 Sprite Core"));
+                        let hidden = compose_fixture_frame_with_view(
+                            &mut practice.gameplay,
+                            &assets,
+                            &metrics,
+                            &mut actors,
+                            &mut text_cache,
+                            &mut scratch,
+                            screen_gameplay::ActorViewOverride {
+                                keep_notefield_hud: false,
+                                ..view
+                            },
+                            &FIXTURE_TEXTURES,
+                        );
+                        assert_eq!(
+                            compare_render_frames_semantic(&visible, &hidden) != Ok(()),
+                            option != "none",
+                            "Practice must render {option} (scripted={scripted})",
+                        );
+                        assert!(!actor_tree_has_text(&actors, "F0 Sprite Core"));
+                    }
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn practice_feedback_respects_song_lua_underlay_visibility_and_proxies() {
+        for proxy in [false, true] {
+            let simfile = write_fixture(
+                &format!("practice-underlay-proxy-{proxy}"),
+                generated_pipeline_song_lua_simfile(),
+            );
+            let lua_dir = simfile.parent().unwrap().join("lua");
+            fs::create_dir_all(&lua_dir).unwrap();
+            fs::write(
+                lua_dir.join("default.lua"),
+                format!(
+                    r#"
+return Def.ActorFrame {{
+    OnCommand=function(self)
+        SCREENMAN:GetTopScreen():GetChild("Underlay"):visible(false)
+        self:sleep(1000)
+    end,
+    {}
+}}
+"#,
+                    if proxy {
+                        r#"Def.ActorProxy {
+        OnCommand=function(self)
+            local target = SCREENMAN:GetTopScreen():GetChild("Underlay")
+            self:SetTarget(target)
+            target:visible(false)
+            self:visible(true)
+        end,
+    },"#
+                    } else {
+                        ""
+                    }
+                ),
+            )
+            .unwrap();
+            with_session(
+                profile_data::PlayStyle::Single,
+                profile_data::PlayerSide::P1,
+                true,
+                false,
+                || {
+                    let metrics = space::Metrics::centered(854.0, 480.0);
+                    space::set_current_metrics(metrics);
+                    space::set_current_window_px(1280, 720);
+                    let mut profiles = std::array::from_fn(|_| profile_data::Profile::default());
+                    profiles[0].noteskin = profile_data::NoteSkin::new("lambda");
+                    profiles[0].column_flash_on_miss = true;
+                    profiles[0].column_flash_mask = profile_data::ColumnFlashMask::MISS;
+                    let mut state = build_compiled_test_state(
+                        &simfile,
+                        GameplayViewport::new(1280.0, 720.0),
+                        GameplaySession::default(),
+                        profiles,
+                    );
+                    set_fixture_time(&mut state, 0.0);
+                    assert!(state.song_frame().uses_song_lua_compositor());
+                    let visuals = state.gameplay.song_lua_visuals();
+                    assert_eq!(
+                        visuals.overlays.iter().any(|overlay| matches!(
+                            &overlay.kind,
+                            deadsync_assets::song_lua::SongLuaOverlayKind::ActorProxy {
+                                target: deadsync_assets::song_lua::SongLuaProxyTarget::Underlay { .. }
+                            }
+                        )),
+                        proxy,
+                        "fixture must compile its Underlay proxy",
+                    );
+                    assert!(
+                        visuals
+                            .foreground_beats
+                            .as_ref()
+                            .is_none_or(|range| range.contains(&state.current_beat())),
+                        "fixture foreground must be active",
+                    );
+                    state.trigger_column_flash_for_grade(0, JudgeGrade::Miss);
+                    assert!(state.column_flashes_for_columns(0, 4)[0].is_some());
+                    state.boundary.total_elapsed_in_screen += 0.05;
+                    let assets = fixture_assets();
+                    let mut actors = Vec::new();
+                    let mut text_cache = compose::TextLayoutCache::default();
+                    let mut scratch = compose::ComposeScratch::default();
+                    let mut render = |keep_notefield_hud| {
+                        compose_fixture_frame_with_view(
+                            &mut state,
+                            &assets,
+                            &metrics,
+                            &mut actors,
+                            &mut text_cache,
+                            &mut scratch,
+                            screen_gameplay::ActorViewOverride {
+                                hide_gameplay_hud: true,
+                                keep_notefield_hud,
+                                ..Default::default()
+                            },
+                            &FIXTURE_TEXTURES,
+                        )
+                    };
+                    let hidden = render(false);
+                    let practice = render(true);
+                    assert_eq!(
+                        compare_render_frames_semantic(&hidden, &practice) != Ok(()),
+                        proxy,
+                        "Hidden Underlay feedback must only render through an explicit proxy",
+                    );
+                },
+            );
+        }
     }
 
     #[test]
@@ -7058,7 +8956,7 @@ return Def.ActorFrame{}
                     .position(|chart| chart.difficulty.eq_ignore_ascii_case("challenge"))
                     .unwrap_or(0);
                 let gameplay_chart = Arc::new(
-                    deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[chart_ix], 0.0)
+                    crate::song_loading::load_gameplay_charts(&song, &[chart_ix], 0.0)
                         .expect("generated lua gameplay chart should load")
                         .remove(0),
                 );
@@ -7083,18 +8981,12 @@ return Def.ActorFrame{}
                             player_profiles[0].scroll_speed,
                             player_profiles[1].scroll_speed,
                         ];
-                        let noteskin_data = test_noteskin_data(
-                            session.play_style.cols_per_player(),
-                            session.play_style.player_count(),
-                            &player_profiles,
-                            &session,
-                        );
                         let runtime_profiles =
                             deadsync_profile_gameplay::gameplay_runtime_profile_data(
                                 &player_profiles,
                                 &session,
                             );
-                        let noteskin_assets = screen_gameplay::gameplay_noteskin_assets(
+                        let noteskin_assets = gameplay_noteskin_assets(
                             session.play_style.cols_per_player(),
                             session.play_style.player_count(),
                             &runtime_profiles,
@@ -7102,7 +8994,12 @@ return Def.ActorFrame{}
                             &[None, None],
                             0.0,
                         );
-                        let context = deadsync_profile_gameplay::song_lua_compile_context(
+                        let noteskin_data = noteskin_assets.gameplay_data(
+                            session.play_style.cols_per_player(),
+                            session.play_style.player_count(),
+                            &runtime_profiles,
+                        );
+                        let mut context = deadsync_assets::song_lua::song_lua_compile_context(
                             song.as_ref(),
                             &charts,
                             session.play_style.player_count(),
@@ -7114,6 +9011,7 @@ return Def.ActorFrame{}
                             &session,
                             false,
                         );
+                        context.media_probes = SONG_LUA_MEDIA_PROBES;
                         let primary = song
                             .foreground_lua_changes
                             .iter()
@@ -7124,7 +9022,7 @@ return Def.ActorFrame{}
                             });
                         let song_lua_data =
                             deadsync_song_lua::playback::actor_conformance::prepared_primary(primary);
-                        let mut state = screen_gameplay::State::from_gameplay(
+                        let mut state = screen_gameplay::from_gameplay(
                             init(
                                 song,
                                 charts,
@@ -7150,11 +9048,11 @@ return Def.ActorFrame{}
                             ),
                             noteskin_assets,
                         );
-                        assert!(!state.mods.attacks.song_lua_ease_windows[0].is_empty());
+                        assert!(!state.attacks().song_lua_ease_windows[0].is_empty());
 
                         let mut times =
                             vec![0.0, state.clock.song_position.current_music_time_display];
-                        for window in &state.mods.attacks.song_lua_ease_windows[0] {
+                        for window in &state.attacks().song_lua_ease_windows[0] {
                             times.push(window.start_second);
                             times.push(f32::midpoint(window.start_second, window.end_second));
                             times.push(window.end_second);
@@ -7163,7 +9061,7 @@ return Def.ActorFrame{}
                         times.sort_by(f32::total_cmp);
                         times.dedup_by(|a, b| (*a - *b).abs() <= 0.001);
 
-                        let assets = deadlib_assets::AssetManager::new();
+                        let assets = RenderAssets::new();
                         for time in times {
                             state.clock.song_position.current_music_time_display = time;
                             state.clock.visible_timing.current_music_time = [time; MAX_PLAYERS];
@@ -7186,5 +9084,1868 @@ return Def.ActorFrame{}
             .expect("song-lua actor build regression thread should spawn")
             .join()
             .expect("song-lua actor build regression thread should finish");
+    }
+
+    /// Dyscontrolled Galaxy's pad section (beats 34.5-43) moves and tilts
+    /// PlayerP1, translates it in Z, and zooms its wrapper state in Z while
+    /// Bumpy gives every note depth. Native draws the notefield through that
+    /// whole chain under a perspective centered on the Player's own X/Y.
+    /// The song-Lua replay compares only authored actors, so these engine
+    /// note draws need the native notefield trace. The foreground pad draws
+    /// over flat receptor sprites; moving Player in Z must not reorder it
+    /// above SongForeground (Actor::SetZ and SetDrawOrder are independent).
+    #[test]
+    fn dyscontrolled_pad_matches_native_geometry_and_draw_order() {
+        let native: serde_json::Value = serde_json::from_slice(&zstd::stream::decode_all(
+            include_bytes!("../../../tests/fixtures/itgmania-song-lua-micro/dyscontrolled-pad-native.json.zst").as_slice(),
+        ).unwrap()).unwrap();
+        assert_eq!(native["oracle"], "itgmania_notefield_render_trace");
+        assert_eq!(native["input"]["window_visible"], false);
+        assert_eq!(native["input"]["player_options"], "m690, -10% mini, cel");
+        assert_eq!(
+            native["input"]["native_source"]["revision"],
+            "663525dcb86eb570d0ef6a2e209678436660ae26"
+        );
+        assert_eq!(native["input"]["native_source"]["modified_src"], false);
+        assert_eq!(native["input"]["scene_draws"], true);
+        assert_eq!(native["capabilities"]["native_fast_note_rendering"], true);
+        for field in [
+            "fast_note_rendering_requested",
+            "fast_note_rendering",
+            "fast_note_rendering_at_end",
+        ] {
+            assert_eq!(native["input"][field], true, "native depth policy: {field}");
+        }
+        assert_eq!(
+            native["capabilities"]["native_receptor_geometry_protocol"],
+            1
+        );
+        for field in [
+            "dropped_model_geometry_samples",
+            "dropped_drawable_samples",
+            "dropped_receptor_visits",
+            "dropped_script_errors",
+        ] {
+            assert_eq!(native[field], 0, "incomplete native capture: {field}");
+        }
+        assert!(native["script_errors"].as_array().unwrap().is_empty());
+        // The foreground's sole Model is the platform. Its first mesh is
+        // Plane04 in lua/pad/platform meshes.txt. Graphics submission IDs span
+        // the sprite and model channels, so they retain native painter order.
+        let mut native_pad_order = std::collections::BTreeMap::<u64, u64>::new();
+        for sample in native["model_geometry_samples"].as_array().unwrap() {
+            let state = &sample["state"];
+            if state["render_target"] == 0
+                && state["mesh_index"] == 0
+                && state["mesh_name"] == "Plane04"
+                && state["note_context"].is_null()
+            {
+                let update = sample["update_sequence"].as_u64().unwrap();
+                let order = state["native_draw_sequence"].as_u64().unwrap();
+                native_pad_order
+                    .entry(update)
+                    .and_modify(|first| *first = (*first).min(order))
+                    .or_insert(order);
+            }
+        }
+        let mut native_receptors = std::collections::BTreeMap::<u32, Vec<[f32; 3]>>::new();
+        for sample in native["drawable_samples"].as_array().unwrap() {
+            let state = &sample["state"];
+            let context = &state["note_context"];
+            if context["kind"] != "receptor"
+                || context["player"] != 0
+                || state["render_target"] != 0
+            {
+                continue;
+            }
+            let beat = context["draw_beat"].as_f64().unwrap() as f32;
+            if !(34.6..42.9).contains(&beat) {
+                continue;
+            }
+            let update = sample["update_sequence"].as_u64().unwrap();
+            let pad_order = native_pad_order
+                .get(&update)
+                .expect("native pad draw in receptor frame");
+            assert!(
+                state["native_draw_sequence"].as_u64().unwrap() < *pad_order,
+                "native receptors draw before the foreground pad at beat {beat}"
+            );
+            let vertices = sample["vertices"].as_array().unwrap();
+            assert_eq!(vertices.len(), 4, "Cel receptor Sprite submits one quad");
+            let clip: [f64; 4] = std::array::from_fn(|axis| {
+                vertices
+                    .iter()
+                    .map(|vertex| vertex[3 + axis].as_f64().unwrap())
+                    .sum::<f64>()
+                    / 4.0
+            });
+            let point = [
+                ((1.0 + clip[0] / clip[3]) * 427.0) as f32,
+                ((1.0 - clip[1] / clip[3]) * 240.0) as f32,
+                clip[3] as f32,
+            ];
+            let receptors = native_receptors.entry(beat.to_bits()).or_default();
+            if !receptors
+                .iter()
+                .any(|seen| (0..3).all(|axis| (seen[axis] - point[axis]).abs() < 0.01))
+            {
+                receptors.push(point);
+            }
+        }
+        let mut visible_native_visits = 0;
+        for visit in native["receptor_visits"].as_array().unwrap() {
+            let state = &visit["state"];
+            let beat = state["note_context"]["draw_beat"].as_f64().unwrap();
+            if (35.5..42.9).contains(&beat) && state["render_target"] == 0 {
+                assert_eq!(
+                    state["base_alpha"], 1.0,
+                    "native Dark has ended at beat {beat}"
+                );
+                assert_eq!(state["visible"], true);
+                visible_native_visits += 1;
+            }
+        }
+        assert!(
+            visible_native_visits > 500,
+            "native receptor visits: {visible_native_visits}"
+        );
+        // Screen-target model origins of every drawn tap, per native frame.
+        let mut native_frames = std::collections::BTreeMap::<u32, Vec<[f32; 3]>>::new();
+        for sample in native["model_geometry_samples"].as_array().unwrap() {
+            let state = &sample["state"];
+            if state["render_target"] != 0
+                || state["mesh_index"] != 0
+                || state["note_context"]["kind"] != "actor"
+            {
+                continue;
+            }
+            let beat = state["note_context"]["draw_beat"].as_f64().unwrap() as f32;
+            if !(34.6..42.9).contains(&beat) {
+                continue;
+            }
+            let clip: Vec<f64> = serde_json::from_value(state["anchors_clip"][0].clone()).unwrap();
+            let point = [
+                ((1.0 + clip[0] / clip[3]) * 427.0) as f32,
+                ((1.0 - clip[1] / clip[3]) * 240.0) as f32,
+                clip[3] as f32,
+            ];
+            // Each tap draws its model layers at one origin.
+            let notes = native_frames.entry(beat.to_bits()).or_default();
+            if !notes
+                .iter()
+                .any(|seen| (0..3).all(|axis| (seen[axis] - point[axis]).abs() < 0.01))
+            {
+                notes.push(point);
+            }
+        }
+        let mut native_frames: Vec<(f32, Vec<[f32; 3]>)> = native_frames
+            .into_iter()
+            .map(|(beat, notes)| (f32::from_bits(beat), notes))
+            .collect();
+        native_frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(
+            native_frames.len() > 150,
+            "native pad frames: {}",
+            native_frames.len()
+        );
+        let fixture = song_fixture::from_source("Dyscontrolled Galaxy/steps.sm");
+        let simfile = fixture.simfile.clone();
+        std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
+            with_session(profile_data::PlayStyle::Single, profile_data::PlayerSide::P1, true, false, || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1280, 720);
+                let profiles = std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("cel"),
+                    scroll_speed: ScrollSpeedSetting::MMod(690.0),
+                    mini_percent: -10,
+                    ..Default::default()
+                });
+                // Compare the native OpenGL geometry with the user's renderer.
+                let mut state = build_test_state_with_lua_mode_and_clocks(&simfile, GameplayViewport::design(),
+                    GameplaySession::default(), profiles, "Vulkan", None, false, None,
+                    Some(GameplayConfig { fast_note_rendering: true, global_offset_seconds: 0.0, ..Default::default() }));
+                state.set_live_autoplay_enabled(true);
+                let mut assets = fixture_assets();
+                let ns = state.noteskin_assets.noteskin[0].as_ref().unwrap();
+                let tap_handles: std::collections::HashSet<_> = ns.notes.iter()
+                    .chain(ns.note_layers.iter().flat_map(|layers| layers.iter()))
+                    .map(|slot| FIXTURE_TEXTURES.texture_handle(slot.texture_key()))
+                    .collect();
+                let receptor_handles: std::collections::HashSet<_> = state.noteskin_assets
+                    .receptor_noteskin[0].as_ref().unwrap_or(ns)
+                    .receptor_off.iter()
+                    .map(|slot| FIXTURE_TEXTURES.texture_handle(slot.texture_key()))
+                    .collect();
+                let visuals = state.gameplay.song_lua_visuals();
+                let mut pad_handles = std::collections::HashSet::new();
+                // Models check RenderAssets before emitting actors. Register their
+                // keys even though this geometry-only compositor uses hashed handles.
+                for overlay in visuals.overlays.iter().chain(
+                    visuals.background_visual_layers.iter()
+                        .chain(&visuals.foreground_visual_layers)
+                        .flat_map(|layer| &layer.overlays),
+                ) {
+                    let deadsync_assets::song_lua::SongLuaOverlayKind::Model { layers } = &overlay.kind
+                        else { continue; };
+                    for layer in layers.iter() {
+                        let is_pad = layer.texture_key.replace('\\', "/").contains("/lua/pad/");
+                        for key in std::iter::once(&layer.texture_key)
+                            .chain(layer.additive.as_ref())
+                            .chain(
+                                layer.texture_frames.iter()
+                                    .chain(layer.additive_frames.iter())
+                                    .filter_map(|frame| frame.texture_key.as_ref()),
+                            )
+                        {
+                            assets.reserve_texture_handle(key.to_string());
+                            if is_pad {
+                                pad_handles.insert(FIXTURE_TEXTURES.texture_handle(key));
+                            }
+                        }
+                    }
+                }
+                assert!(!pad_handles.is_empty(), "foreground pad model textures");
+                #[cfg(target_os = "windows")]
+                let mut capture = std::env::var_os("DEADSYNC_DYSCONTROLLED_CAPTURE_DIR")
+                    .map(|output| SongLuaNotePixelCapture::new(&state, &metrics, PathBuf::from(output)));
+                #[cfg(target_os = "windows")]
+                let mut next_capture = 0;
+                let timing = state.gameplay.gameplay_chart(0).unwrap().timing.clone();
+                let step = |state: &mut screen_gameplay::State, at: f32, delta: f32| {
+                    let music = deadsync_core::song_time::song_time_ns_from_seconds(at);
+                    let host = (f64::from(at) * 1e9) as u64 + 1_000_000;
+                    state.set_current_music_time_ns(music);
+                    screen_gameplay::update(state, delta, deadsync_gameplay::GameplayAudioSnapshot {
+                        stream_clock: deadsync_gameplay::GameplayStreamClockSnapshot {
+                            music_nanos: music,
+                            has_music_mapping: true,
+                            valid_at_host_nanos: host,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }, host as f64 / 1e9, || host, &mut Vec::new());
+                    let output = state.stage.take_output();
+                    assert!(output.errors.is_empty(), "Lua frame failed: {:?}", output.errors);
+                };
+                let mut now = 0.0f32;
+                let mut compared = 0;
+                for (beat, expected) in native_frames.iter().step_by(4) {
+                    let target = timing.get_time_for_beat_exact(*beat);
+                    while now + 1.0 / 60.0 < target {
+                        now += 1.0 / 60.0;
+                        step(&mut state, now, 1.0 / 60.0);
+                    }
+                    step(&mut state, target, target - now);
+                    now = target;
+                    let frame = compose_fixture_frame(&mut state, &assets, &metrics, &mut Vec::new(),
+                        &mut compose::TextLayoutCache::default(), &mut compose::ComposeScratch::default());
+                    assert!(frame.render_targets.is_empty(), "pad section draws the Player to the screen at beat {beat}");
+                    let last_receptor = frame.ops.iter().rposition(|op| {
+                        matches!(op, DrawOp::Sprite(run) if receptor_handles.contains(&run.texture_handle))
+                    }).unwrap_or_else(|| panic!("native Dark is restored: receptor sprites are still submitted at beat {beat}"));
+                    let first_pad = frame.ops.iter().position(|op| {
+                        matches!(op, DrawOp::TexturedMesh(run) if pad_handles.contains(&run.texture_handle))
+                    }).unwrap_or_else(|| panic!("foreground pad model is drawn at beat {beat}"));
+                    assert!(last_receptor < first_pad,
+                        "Player Z must not raise receptors above the pad at beat {beat}: receptor op {last_receptor}, pad op {first_pad}");
+                    let mut receptor_points: Vec<[f32; 3]> = Vec::new();
+                    for op in &frame.ops {
+                        let DrawOp::Sprite(run) = op else { continue };
+                        if !receptor_handles.contains(&run.texture_handle) { continue; }
+                        let camera = frame.cameras.get(run.camera as usize).copied()
+                            .unwrap_or_else(|| metrics.projection());
+                        for instance in &frame.sprite_instances[run.instance_start as usize
+                            ..(run.instance_start + run.instance_count) as usize]
+                        {
+                            let clip = camera.mul_vec4([instance.center[0], instance.center[1],
+                                instance.center[2], 1.0].into());
+                            let point = [427.0 + clip.x / clip.w * 427.0,
+                                240.0 - clip.y / clip.w * 240.0, clip.w];
+                            if !receptor_points.iter().any(|seen| (0..3).all(|axis| (seen[axis] - point[axis]).abs() < 0.01)) {
+                                receptor_points.push(point);
+                            }
+                        }
+                    }
+                    let expected_receptors = native_receptors.get(&beat.to_bits())
+                        .expect("native receptor geometry in tap frame");
+                    assert_eq!(expected_receptors.len(), 4, "all native pad columns at beat {beat}");
+                    assert_eq!(receptor_points.len(), expected_receptors.len(), "receptor count at beat {beat}");
+                    for expected in expected_receptors {
+                        let index = receptor_points.iter().position(|actual| {
+                            (actual[0] - expected[0]).hypot(actual[1] - expected[1]) < 0.5
+                                && (actual[2] - expected[2]).abs() < 0.5
+                        }).unwrap_or_else(|| panic!("native receptor {expected:?} at beat {beat}, actual {receptor_points:?}"));
+                        receptor_points.swap_remove(index);
+                    }
+                    let mut actual: Vec<[f32; 3]> = Vec::new();
+                    for op in &frame.ops {
+                        let DrawOp::TexturedMesh(run) = op else { continue };
+                        if !tap_handles.contains(&run.texture_handle) {
+                            continue;
+                        }
+                        let camera = frame.cameras.get(run.camera as usize).copied()
+                            .unwrap_or_else(|| metrics.projection());
+                        for instance in &frame.tmesh_instances[run.instance_start as usize
+                            ..(run.instance_start + run.instance_count) as usize]
+                        {
+                            let clip = camera * instance.transform().w_axis;
+                            let point = [427.0 + clip.x / clip.w * 427.0, 240.0 - clip.y / clip.w * 240.0, clip.w];
+                            // Each tap draws its model parts at one origin.
+                            if !actual.iter().any(|seen| (0..3).all(|axis| (seen[axis] - point[axis]).abs() < 0.01)) {
+                                actual.push(point);
+                            }
+                        }
+                    }
+                    assert_eq!(actual.len(), expected.len(),
+                        "taps at beat {beat}: deadsync {actual:?} vs native {expected:?}");
+                    for note in expected {
+                        let distance = |p: &[f32; 3]| (p[0] - note[0]).hypot(p[1] - note[1]);
+                        let nearest_index = actual.iter().enumerate()
+                            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
+                            .map(|(index, _)| index).unwrap();
+                        // Match one submitted tap to each native tap; a correct
+                        // origin must not conceal a second misplaced note.
+                        let nearest = actual.swap_remove(nearest_index);
+                        assert!(
+                            distance(&nearest) < 0.5 && (nearest[2] - note[2]).abs() < 0.5,
+                            "native tap at beat {beat}: {note:?}, nearest deadsync {nearest:?}"
+                        );
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some(capture) = capture.as_mut()
+                        && next_capture < 3 && *beat >= [36.0, 39.0, 42.0][next_capture]
+                    {
+                        let pixels = capture.capture_named(&mut state, &metrics, *beat, "dyscontrolled");
+                        // With the captured FastNoteRendering setting, Model depth
+                        // survives until the pad draw and keeps nearer taps visible.
+                        assert!(pixels > 100, "thrown notes must remain visible at beat {beat}");
+                        next_capture += 1;
+                    }
+                    compared += 1;
+                }
+                assert!(compared > 40, "compared pad frames: {compared}");
+                #[cfg(target_os = "windows")]
+                if capture.is_some() {
+                    assert_eq!(next_capture, 3, "all requested pad captures must run");
+                }
+                eprintln!("Dyscontrolled Galaxy matched native geometry and draw order in {compared} frames");
+            });
+        }).unwrap().join().unwrap();
+    }
+
+    type NativeClipProbe = (usize, bool, [[f32; 4]; 4]);
+
+    /// A native Vibrate draw consumes unrecorded random inputs. Admit only one
+    /// bounded XY translation shared by every submitted mesh in that frame;
+    /// scale, rotation, depth, W, relative note positions, and counts stay exact.
+    /// This aligns observations for comparison and never changes renderer inputs.
+    fn native_clip_translation_within_bounds(
+        expected: &[NativeClipProbe],
+        actual: &[NativeClipProbe],
+        bounds: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        if expected.len() != actual.len()
+            || !bounds
+                .into_iter()
+                .all(|bound| bound.is_finite() && bound >= 0.0)
+            || !expected
+                .iter()
+                .all(|probe| probe.2.iter().flatten().all(|value| value.is_finite()))
+        {
+            return None;
+        }
+        let Some(first) = expected.first() else {
+            return Some([0.0; 2]);
+        };
+        for candidate in actual
+            .iter()
+            .filter(|candidate| candidate.0 == first.0 && candidate.1 == first.1)
+        {
+            let shift = [
+                candidate.2[0][0] - first.2[0][0],
+                candidate.2[0][1] - first.2[0][1],
+            ];
+            if !(0..2).all(|axis| shift[axis].is_finite() && shift[axis].abs() <= bounds[axis]) {
+                continue;
+            }
+            let delta = [shift[0], shift[1], 0.0, 0.0];
+            let mut used = vec![false; actual.len()];
+            let matches = expected.iter().all(|native| {
+                let closest = actual
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, value)| {
+                        !used[*index] && value.0 == native.0 && value.1 == native.1
+                    })
+                    .map(|(index, value)| {
+                        let error = if value.2.iter().flatten().all(|value| value.is_finite()) {
+                            (0..4)
+                                .flat_map(|anchor| {
+                                    (0..4).map(move |axis| {
+                                        (value.2[anchor][axis]
+                                            - native.2[anchor][axis]
+                                            - delta[axis])
+                                            .abs()
+                                    })
+                                })
+                                .fold(0.0f32, f32::max)
+                        } else {
+                            f32::INFINITY
+                        };
+                        (index, error)
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((index, error)) = closest
+                    && error < 0.5
+                {
+                    used[index] = true;
+                    true
+                } else {
+                    false
+                }
+            });
+            if matches {
+                return Some(shift);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn native_shake_comparison_rejects_geometry_and_visibility_errors() {
+        let anchors = [
+            [0.0, 0.0, 10.0, 11.0],
+            [32.0, 0.0, 10.0, 11.0],
+            [0.0, 32.0, 10.0, 11.0],
+            [0.0, 0.0, 42.0, 43.0],
+        ];
+        let expected = [(0, false, anchors), (1, true, anchors)];
+        let mut actual = expected;
+        for (_, _, probes) in &mut actual {
+            for probe in probes {
+                probe[0] += 12.0;
+                probe[1] -= 8.0;
+            }
+        }
+        assert_eq!(
+            native_clip_translation_within_bounds(&expected, &actual, [20.0; 2]),
+            Some([12.0, -8.0])
+        );
+        assert!(native_clip_translation_within_bounds(&expected, &actual, [5.0; 2]).is_none());
+        assert!(
+            native_clip_translation_within_bounds(&expected, &actual[..1], [20.0; 2]).is_none()
+        );
+        let mut distorted = actual;
+        distorted[1].2[1][0] += 2.0;
+        assert!(native_clip_translation_within_bounds(&expected, &distorted, [20.0; 2]).is_none());
+        let mut misplaced = actual;
+        for probe in &mut misplaced[1].2 {
+            probe[1] += 2.0;
+        }
+        assert!(native_clip_translation_within_bounds(&expected, &misplaced, [20.0; 2]).is_none());
+        let mut wrong_depth = actual;
+        for (_, _, probes) in &mut wrong_depth {
+            for probe in probes {
+                probe[2] += 2.0;
+            }
+        }
+        assert!(
+            native_clip_translation_within_bounds(&expected, &wrong_depth, [20.0; 2]).is_none()
+        );
+        let mut invalid_native = expected;
+        invalid_native[0].2[1][0] = f32::NAN;
+        assert!(
+            native_clip_translation_within_bounds(&invalid_native, &actual, [20.0; 2]).is_none()
+        );
+    }
+
+    #[test]
+    fn dyscontrolled_ending_baked_keeps_player_fields_separated() {
+        let fixture = song_fixture::from_source("Dyscontrolled Galaxy/steps.sm");
+        let simfile = fixture.simfile.clone();
+        std::thread::Builder::new()
+            .name("dyscontrolled-ending-baked".into())
+            .stack_size(256 << 20)
+            .spawn(move || {
+                with_session(
+                    profile_data::PlayStyle::Versus,
+                    profile_data::PlayerSide::P1,
+                    true,
+                    true,
+                    || {
+                        let viewport = GameplayViewport::design();
+                        space::set_current_metrics(space::Metrics::centered(
+                            viewport.width(), viewport.height()));
+                        space::set_current_window_px(1600, 900);
+                        let profiles = std::array::from_fn(|_| profile_data::Profile {
+                            noteskin: profile_data::NoteSkin::new("cel"),
+                            scroll_speed: ScrollSpeedSetting::MMod(690.0),
+                            mini_percent: -10,
+                            ..Default::default()
+                        });
+                        // Exercise production preparation for the entire chart:
+                        // no shortened horizon, imported clocks, or live Lua scene.
+                        let mut state = build_test_state_with_renderer(
+                            &simfile,
+                            viewport,
+                            GameplaySession {
+                                play_style: deadsync_gameplay::GameplayInputPlayStyle::Versus,
+                                joined_sides: [true, true],
+                                ..Default::default()
+                            },
+                            profiles,
+                            "Vulkan",
+                        );
+                        assert!(state.song_lua.is_none(), "ending regression must use Baked Lua");
+                        state.set_live_autoplay_enabled(true);
+                        state.set_current_music_time_ns(0);
+                        let timing = state.gameplay.timing().clone();
+                        let step = |state: &mut screen_gameplay::State, at: f32, delta: f32| {
+                            let music = deadsync_core::song_time::song_time_ns_from_seconds(at);
+                            let host = (f64::from(at) * 1e9) as u64 + 1_000_000;
+                            screen_gameplay::update(
+                                state,
+                                delta,
+                                deadsync_gameplay::GameplayAudioSnapshot {
+                                    stream_clock: deadsync_gameplay::GameplayStreamClockSnapshot {
+                                        music_nanos: music,
+                                        has_music_mapping: true,
+                                        valid_at_host_nanos: host,
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                },
+                                host as f64 / 1e9,
+                                || host,
+                                &mut Vec::new(),
+                            );
+                            state.set_current_music_time_ns(music);
+                            let output = state.stage.take_output();
+                            assert!(output.errors.is_empty(),
+                                "ending Baked Lua at {at}s: {:?}", output.errors);
+                        };
+                        let mut now = 0.0f32;
+                        for beat in [294.0f32, 302.0, 315.0, 320.25, 322.25] {
+                            let target = timing.get_time_for_beat_exact(beat);
+                            while now + 1.0 / 60.0 < target {
+                                now += 1.0 / 60.0;
+                                step(&mut state, now, 1.0 / 60.0);
+                            }
+                            step(&mut state, target, target - now);
+                            now = target;
+                            // Read the consumed gameplay state, rather than the
+                            // last captured ease (which can hide application errors).
+                            let xs = [
+                                state.gameplay.song_lua_player_transform(0).x,
+                                state.gameplay.song_lua_player_transform(1).x,
+                            ];
+                            let [Some(p1), Some(p2)] = xs else {
+                                panic!("ending Player X missing at beat {beat}: P1/P2={xs:?}");
+                            };
+                            let xs = [p1, p2];
+                            assert!(xs.iter().all(|x| x.is_finite()),
+                                "ending Player X must be finite at beat {beat}: P1/P2={xs:?}");
+                            let center = viewport.center_x();
+                            let height = viewport.height() / 480.0;
+                            if beat < 320.0 {
+                                // default.lua's 286..320 update reads the current
+                                // dys_rotamp:GetX(), which reaches 180 by beat 288
+                                // (ITGmania Actor.h: GetX reads m_current.pos.x).
+                                // The two roots are in quadrature and both reverse
+                                // on each sleep(.02) callback. Accept either common
+                                // flicker phase and 12px of 60Hz callback quantization.
+                                let phase_beat = if beat > 305.0 { 305.0 - beat } else { beat };
+                                let theta = phase_beat * std::f32::consts::FRAC_PI_8;
+                                let offsets = [theta.sin(), theta.cos()]
+                                    .map(|value| 180.0 * height * value);
+                                assert!([-1.0f32, 1.0].into_iter().any(|flicker| {
+                                    (0..2).all(|player|
+                                        (xs[player] - (center - flicker * offsets[player])).abs()
+                                            < 12.0 * height)
+                                }), "ending orbit at beat {beat}: P1/P2={xs:?}, native offsets={offsets:?}");
+                                // These probes avoid the authored crossings at
+                                // beats 290/298/311: separation is 180*sqrt(2).
+                                assert!((p2 - p1).abs() > 230.0 * height,
+                                    "ending fields overlap at beat {beat}: P1/P2={xs:?}");
+                            } else {
+                                // The beat-320 action explicitly separates the
+                                // roots; subsequent gunfire commands tween zoom.
+                                let expected = [center - 320.0 * height, center + 320.0 * height];
+                                assert!((0..2).all(|player| (xs[player] - expected[player]).abs() < 1.0),
+                                    "ending split at beat {beat}: P1/P2={xs:?}, expected={expected:?}");
+                            }
+                        }
+                        assert!(state.song_lua.is_none(), "ending playback must remain Baked");
+                    },
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn dyscontrolled_post_pad_matches_native_two_player_taps() {
+        dyscontrolled_matches_native_taps(
+            include_bytes!(
+                "../../../tests/fixtures/itgmania-song-lua-micro/dyscontrolled-post-pad-native.json.zst"
+            ),
+            true,
+            DyscontrolledNativeSection::PostPad,
+        );
+    }
+
+    #[test]
+    fn dyscontrolled_post_pad_matches_native_single_player_taps() {
+        dyscontrolled_matches_native_taps(
+            include_bytes!(
+                "../../../tests/fixtures/itgmania-song-lua-micro/dyscontrolled-post-pad-single-native.json.zst"
+            ),
+            false,
+            DyscontrolledNativeSection::PostPad,
+        );
+    }
+
+    #[test]
+    fn dyscontrolled_ending_matches_native_two_player_taps() {
+        dyscontrolled_matches_native_taps(
+            include_bytes!(
+                "../../../tests/fixtures/itgmania-song-lua-micro/dyscontrolled-ending-native.json.zst"
+            ),
+            true,
+            DyscontrolledNativeSection::Ending,
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum DyscontrolledNativeSection {
+        PostPad,
+        Ending,
+    }
+
+    /// The post-pad Mini/Bumpy transition and signed Hidden/Sudden modifiers
+    /// exercise Single P1 and Versus. In Versus's stars section P2 remains
+    /// visible during frames where P1 has no submitted taps. The geometric oracle
+    /// compares both meshes, material visibility and pass order with native
+    /// input clocks during compilation and playback; no native actor state is
+    /// imported. Optional GPU probes also exercise ordinary production Baked
+    /// compilation with its default clock. The ending also covers separated and
+    /// crossing Player orbits, the final split, and their return to the center.
+    fn dyscontrolled_matches_native_taps(
+        native_bytes: &[u8],
+        versus: bool,
+        section: DyscontrolledNativeSection,
+    ) {
+        let player_count = if versus { 2 } else { 1 };
+        let mode_name = if versus { "Versus" } else { "Single P1" };
+        let ending = matches!(section, DyscontrolledNativeSection::Ending);
+        let section_name = if ending { "ending" } else { "post-pad" };
+        let beat_range = if ending { 284.0..345.0 } else { 43.0..104.0 };
+        assert!(!ending || versus, "ending oracle captures both players");
+        #[derive(serde::Deserialize)]
+        struct NativeSource {
+            revision: String,
+            modified_src: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativePlayer {
+            player: String,
+            noteskin: String,
+            mini: f32,
+            preferred_visual_delay_seconds: f32,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativePreferences {
+            global_offset_seconds: f32,
+            default_sync_offset: String,
+            visual_delay_seconds: f32,
+            music_rate: f32,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeCatalogPreferences {
+            initialization: String,
+            global_offset_seconds: f32,
+            music_rate: f32,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeInput {
+            window_visible: bool,
+            player_options: String,
+            players: Vec<NativePlayer>,
+            preferences: NativePreferences,
+            catalog_preferences: NativeCatalogPreferences,
+            native_source: NativeSource,
+            fast_note_rendering_requested: bool,
+            fast_note_rendering: bool,
+            fast_note_rendering_at_end: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeCapabilities {
+            native_fast_note_rendering: bool,
+            native_song_position_clocks: bool,
+            native_option_clock_deltas: bool,
+            #[serde(default)]
+            native_arrow_update_clocks: bool,
+            #[serde(default)]
+            native_player_actor_positions: bool,
+            #[serde(default)]
+            native_player_current_options: bool,
+            native_pre_theme_preferences: bool,
+            native_model_render_state_protocol: u32,
+            native_model_render_state_backend: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeOptionDeltas {
+            song: f32,
+            players: [f32; 2],
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum NativeArrowPlayerClocks {
+            Values {
+                tipsy_seconds: Option<f64>,
+                tan_tipsy_seconds: Option<f64>,
+            },
+            Empty([(); 0]),
+        }
+        impl NativeArrowPlayerClocks {
+            fn times(&self) -> [Option<f64>; 2] {
+                match self {
+                    Self::Values {
+                        tipsy_seconds,
+                        tan_tipsy_seconds,
+                    } => [*tipsy_seconds, *tan_tipsy_seconds],
+                    Self::Empty(_) => [None; 2],
+                }
+            }
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeArrowClocks {
+            update_seconds: f64,
+            players: [NativeArrowPlayerClocks; 2],
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeUpdate {
+            sequence: u64,
+            native_update_frame: u64,
+            delta: f32,
+            beat: f32,
+            seconds: f32,
+            song_beat: f32,
+            visible_beat: f32,
+            visible_seconds: f32,
+            wall_seconds: f64,
+            option_deltas: NativeOptionDeltas,
+            arrow_clock_inputs: Option<NativeArrowClocks>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct NativeCurrentOptions {
+            perspective_tilt: f32,
+            skew: f32,
+            mini: f32,
+            brake: f32,
+            drunk: f32,
+            tipsy: f32,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        struct NativePlayerPosition {
+            player: usize,
+            x: f32,
+            y: f32,
+            z: f32,
+            current_options: Option<NativeCurrentOptions>,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativePlayerPositionFrame {
+            update_sequence: u64,
+            native_update_frame: u64,
+            players: Vec<NativePlayerPosition>,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeContext {
+            kind: String,
+            player: usize,
+            column: u32,
+            draw_beat: f32,
+            note_beat: f32,
+            part: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeMaterial {
+            diffuse: [f32; 4],
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeBlend {
+            enabled: bool,
+            src_rgb: u32,
+            dst_rgb: u32,
+            src_alpha: u32,
+            dst_alpha: u32,
+            equation_rgb: u32,
+            equation_alpha: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeDepth {
+            test_enabled: bool,
+            write: bool,
+            function: u32,
+            range: [f32; 2],
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeCull {
+            enabled: bool,
+            face: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeTexture {
+            unit: u32,
+            enabled: bool,
+            mode: i32,
+            texture: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeRenderState {
+            backend: String,
+            lighting: bool,
+            current_color: [f32; 4],
+            material: NativeMaterial,
+            blend: NativeBlend,
+            depth: NativeDepth,
+            cull: NativeCull,
+            textures: Vec<NativeTexture>,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeModelState {
+            render_target: u64,
+            native_draw_sequence: u64,
+            mesh_index: u32,
+            mesh_name: String,
+            note_context: Option<NativeContext>,
+            anchors_clip: [[f32; 4]; 4],
+            render_state: NativeRenderState,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeModelSample {
+            update_sequence: u64,
+            geometry: u64,
+            state: NativeModelState,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeGeometry {
+            id: u64,
+            vertices: Vec<[f32; 3]>,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeReceptorVisit {
+            update_sequence: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct NativeCapture {
+            oracle: String,
+            input: NativeInput,
+            capabilities: NativeCapabilities,
+            dropped_model_geometry_samples: u64,
+            dropped_drawable_samples: u64,
+            dropped_receptor_visits: u64,
+            dropped_script_errors: u64,
+            script_errors: Vec<serde_json::Value>,
+            update_frames: Vec<NativeUpdate>,
+            #[serde(default)]
+            player_actor_position_samples: Vec<NativePlayerPositionFrame>,
+            model_geometry_meshes: Vec<NativeGeometry>,
+            model_geometry_samples: Vec<NativeModelSample>,
+            receptor_visits: Vec<NativeReceptorVisit>,
+        }
+        #[derive(Clone, Debug)]
+        struct NativeTap {
+            player: usize,
+            column: u32,
+            note_beat: f32,
+            part: u32,
+            mesh: usize,
+            draw_sequence: u64,
+            tint: [f32; 4],
+            texture_mask: bool,
+            texture: String,
+            blend: deadlib_render_core::BlendMode,
+            depth_test: bool,
+            depth_write: bool,
+            cull_mode: f32,
+            // Origin and 32-unit X/Y/Z probes in native OpenGL clip space.
+            anchors: [[f32; 4]; 4],
+        }
+        #[derive(Debug)]
+        struct ActualTap {
+            ordinal: usize,
+            mesh: usize,
+            anchors: [[f32; 4]; 4],
+            tint: [f32; 4],
+            texture_mask: bool,
+            texture: String,
+            blend: deadlib_render_core::BlendMode,
+            depth_test: bool,
+            depth_write: bool,
+            cull_mode: f32,
+        }
+        let texture_name = |name: &str| {
+            // Model residency uses a distinct key for the same source image.
+            deadsync_assets::textures::texture_source_key(name)
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_ascii_lowercase()
+        };
+        #[derive(Clone)]
+        struct NativeFrame {
+            beat: f32,
+            taps: Vec<NativeTap>,
+        }
+        // Read only the needed channels from the large native trace. In
+        // particular, do not retain every Lua actor snapshot in a JSON Value.
+        let decoder = zstd::stream::read::Decoder::new(native_bytes).unwrap();
+        let native: NativeCapture =
+            serde_json::from_reader(std::io::BufReader::new(decoder)).unwrap();
+        assert_eq!(native.oracle, "itgmania_notefield_render_trace");
+        assert!(!native.input.window_visible);
+        assert_eq!(native.input.player_options, "m690, -10% mini, cel");
+        assert_eq!(
+            native.input.native_source.revision,
+            "663525dcb86eb570d0ef6a2e209678436660ae26"
+        );
+        assert!(!native.input.native_source.modified_src);
+        assert!(native.capabilities.native_fast_note_rendering);
+        assert!(native.capabilities.native_song_position_clocks);
+        assert!(native.capabilities.native_option_clock_deltas);
+        if ending {
+            assert!(native.capabilities.native_arrow_update_clocks);
+            assert!(native.capabilities.native_player_actor_positions);
+            assert!(native.capabilities.native_player_current_options);
+        }
+        assert!(native.capabilities.native_pre_theme_preferences);
+        assert_eq!(native.capabilities.native_model_render_state_protocol, 1);
+        assert_eq!(
+            native.capabilities.native_model_render_state_backend,
+            "opengl"
+        );
+        assert_eq!(
+            native.input.preferences.default_sync_offset,
+            "SyncOffset_ITG"
+        );
+        assert_eq!(native.input.preferences.visual_delay_seconds, 0.0);
+        assert_eq!(native.input.preferences.music_rate, 1.0);
+        assert!((native.input.preferences.global_offset_seconds + 0.008).abs() < 0.000001);
+        assert_eq!(
+            native.input.catalog_preferences.initialization,
+            "native-catalog-note-time-calculation"
+        );
+        assert_eq!(
+            native.input.catalog_preferences.global_offset_seconds,
+            native.input.preferences.global_offset_seconds
+        );
+        assert_eq!(
+            native.input.catalog_preferences.music_rate,
+            native.input.preferences.music_rate
+        );
+        for update in &native.update_frames {
+            if ending && update.song_beat >= 0.0 {
+                let clocks = update
+                    .arrow_clock_inputs
+                    .as_ref()
+                    .expect("native ArrowEffects cache clocks on every active update");
+                assert!(clocks.update_seconds.is_finite() && clocks.update_seconds >= 0.0);
+                assert!(
+                    clocks
+                        .players
+                        .iter()
+                        .flat_map(NativeArrowPlayerClocks::times)
+                        .flatten()
+                        .all(|time| time.is_finite() && time >= 0.0)
+                );
+            }
+            assert_eq!(
+                update.beat, update.visible_beat,
+                "legacy geometry beat aliases the visible clock"
+            );
+            assert_eq!(
+                update.seconds, update.visible_seconds,
+                "zero visual delay in this capture"
+            );
+            assert_eq!(
+                update.song_beat, update.visible_beat,
+                "zero visual delay in this capture"
+            );
+            assert!(
+                [
+                    update.seconds,
+                    update.song_beat,
+                    update.visible_seconds,
+                    update.visible_beat
+                ]
+                .into_iter()
+                .all(f32::is_finite)
+            );
+            assert!(
+                std::iter::once(update.option_deltas.song)
+                    .chain(update.option_deltas.players)
+                    .all(|delta| delta.is_finite() && delta >= 0.0),
+                "native option approach clocks at update {}",
+                update.sequence
+            );
+        }
+        assert!(
+            native.input.fast_note_rendering_requested
+                && native.input.fast_note_rendering
+                && native.input.fast_note_rendering_at_end,
+            "native Model depth must persist between taps"
+        );
+        assert_eq!(
+            native.input.players.len(),
+            player_count,
+            "native {mode_name} joined players"
+        );
+        for (index, player) in native.input.players.iter().enumerate() {
+            assert_eq!(player.player, format!("PlayerNumber_P{}", index + 1));
+            assert_eq!(player.noteskin, "cel");
+            assert!((player.mini + 0.1).abs() < 1e-6);
+            assert_eq!(player.preferred_visual_delay_seconds, 0.0);
+        }
+        assert_eq!(
+            [
+                native.dropped_model_geometry_samples,
+                native.dropped_drawable_samples,
+                native.dropped_receptor_visits,
+                native.dropped_script_errors
+            ],
+            [0; 4]
+        );
+        assert!(
+            native.script_errors.is_empty(),
+            "native script errors: {:?}",
+            native.script_errors
+        );
+
+        // Receptor visits prove that native actually drew these frames even
+        // when the chart intentionally submitted no taps for either player.
+        let drawn_updates: std::collections::HashSet<_> = native
+            .receptor_visits
+            .iter()
+            .map(|visit| visit.update_sequence)
+            .collect();
+        let mut frames: std::collections::BTreeMap<u64, NativeFrame> = native
+            .update_frames
+            .iter()
+            .filter(|update| {
+                beat_range.contains(&update.visible_beat)
+                    && drawn_updates.contains(&update.sequence)
+            })
+            .map(|update| {
+                (
+                    update.sequence,
+                    NativeFrame {
+                        beat: update.visible_beat,
+                        taps: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        assert!(
+            frames.len() > if ending { 1_400 } else if versus { 2_300 } else { 1_400 },
+            "native {mode_name} {section_name} draw coverage: {}",
+            frames.len()
+        );
+        let geometries: std::collections::HashMap<_, _> = native
+            .model_geometry_meshes
+            .into_iter()
+            .map(|geometry| (geometry.id, geometry.vertices))
+            .collect();
+        let mut checked_geometries = std::collections::HashSet::new();
+        let mut native_vertices: [Option<Vec<[f32; 3]>>; 2] = [None, None];
+        for sample in native.model_geometry_samples {
+            let state = sample.state;
+            let Some(context) = state.note_context else {
+                continue;
+            };
+            // Cel redirects hold/roll heads to the same tap Model. Native
+            // NotePart_Tap is 0 and NotePart_HoldHead is 4 (NoteDisplay.h).
+            // They share geometry and texture in the composed frame, so match
+            // both without discarding either player's overlapping submissions.
+            if context.kind != "actor"
+                || !matches!(context.part, 0 | 4)
+                || state.render_target != 0
+                || !beat_range.contains(&context.draw_beat)
+            {
+                continue;
+            }
+            let mesh = state.mesh_index as usize;
+            assert!(mesh < 2, "Cel Model mesh {mesh}: {}", state.mesh_name);
+            assert_eq!(state.mesh_name, ["cells", "scroller"][mesh]);
+            if checked_geometries.insert(sample.geometry) {
+                let vertices = geometries
+                    .get(&sample.geometry)
+                    .expect("native Cel geometry");
+                if let Some(expected) = &native_vertices[mesh] {
+                    assert_eq!(
+                        vertices, expected,
+                        "Cel's unskinned mesh {mesh} is shared by every tap"
+                    );
+                } else {
+                    native_vertices[mesh] = Some(vertices.clone());
+                }
+            }
+            assert!(context.player < player_count && context.column < 4);
+            let update = &native.update_frames[(sample.update_sequence - 1) as usize];
+            assert_eq!(update.sequence, sample.update_sequence);
+            assert!((update.visible_beat - context.draw_beat).abs() < 0.0001);
+            let frame = frames
+                .get_mut(&sample.update_sequence)
+                .expect("native tap update has independent draw coverage");
+            assert!((frame.beat - context.draw_beat).abs() < 0.0001);
+            assert!(
+                frame
+                    .taps
+                    .last()
+                    .is_none_or(|previous| previous.draw_sequence < state.native_draw_sequence),
+                "native Model pass order must preserve actual draw sequence"
+            );
+            // Keep native submission multiplicity: diffuse/glow can draw the
+            // same mesh twice, and distinct players can overlap exactly.
+            // A unit basis alone allows a visibly wrong scale within the origin
+            // tolerance. Extend the captured native basis to an arrow-sized span.
+            let anchors = std::array::from_fn(|anchor| {
+                std::array::from_fn(|axis| {
+                    state.anchors_clip[0][axis]
+                        + 32.0 * (state.anchors_clip[anchor][axis] - state.anchors_clip[0][axis])
+                })
+            });
+            let render = state.render_state;
+            assert_eq!(render.backend, "opengl");
+            assert!(!render.lighting, "Cel uses native unlit material color");
+            // SetMaterial's unlit color includes ambient/emissive RGB. Its
+            // alpha is diffuse alpha; native glow can exceed one before the
+            // fixed-function pipeline clamps it. Model colors are floats.
+            let tint = render.current_color.map(|value| value.clamp(0.0, 1.0));
+            assert!((tint[3] - render.material.diffuse[3].clamp(0.0, 1.0)).abs() < 0.00001);
+            assert!(render.blend.enabled);
+            assert_eq!(
+                [render.blend.equation_rgb, render.blend.equation_alpha],
+                [32774; 2]
+            );
+            assert_eq!([render.blend.src_alpha, render.blend.dst_alpha], [1, 771]);
+            let blend = match (render.blend.src_rgb, render.blend.dst_rgb) {
+                (770, 771) => deadlib_render_core::BlendMode::Alpha,
+                (770, 1) => deadlib_render_core::BlendMode::Add,
+                other => panic!("unexpected native Cel blend: {other:?}"),
+            };
+            assert_eq!(render.depth.function, 515, "native GL_LEQUAL Model depth");
+            // Native SetZBias reserves the first 5% at the default bias. This
+            // shared monotone depth mapping does not alter model clip geometry.
+            assert_eq!(render.depth.range, [0.05, 1.0]);
+            let cull_mode = if !render.cull.enabled {
+                0.0
+            } else {
+                match render.cull.face {
+                    1029 => 1.0,
+                    1028 => 2.0,
+                    face => panic!("unexpected native cull face {face}"),
+                }
+            };
+            let texture = render
+                .textures
+                .iter()
+                .find(|texture| texture.unit == 0)
+                .unwrap();
+            assert!(texture.enabled && matches!(texture.mode, 0 | 1));
+            assert!(
+                render
+                    .textures
+                    .iter()
+                    .filter(|texture| texture.unit > 0)
+                    .all(|texture| !texture.enabled),
+                "Cel has no additive texture stage"
+            );
+            frame.taps.push(NativeTap {
+                player: context.player,
+                column: context.column,
+                note_beat: context.note_beat,
+                part: context.part,
+                mesh,
+                draw_sequence: state.native_draw_sequence,
+                tint,
+                texture_mask: texture.mode == 1,
+                texture: texture_name(texture.texture.as_deref().expect("native bound texture")),
+                blend,
+                depth_test: render.depth.test_enabled,
+                depth_write: render.depth.write,
+                cull_mode,
+                anchors,
+            });
+        }
+        let unique_counts = |frame: &NativeFrame| -> [usize; 2] {
+            std::array::from_fn(|player| {
+                frame
+                    .taps
+                    .iter()
+                    .filter(|tap| tap.player == player)
+                    .map(|tap| (tap.column, tap.note_beat.to_bits(), tap.part))
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            })
+        };
+        let p2_star_frames = frames
+            .values()
+            .filter(|frame| (72.0..96.0).contains(&frame.beat))
+            .filter(|frame| unique_counts(frame)[1] != 0)
+            .count();
+        let p2_star_taps: usize = frames
+            .values()
+            .filter(|frame| (72.0..96.0).contains(&frame.beat))
+            .map(|frame| unique_counts(frame)[1])
+            .sum();
+        if ending {
+            assert!(frames.first_key_value().unwrap().1.beat < 284.1
+                && frames.last_key_value().unwrap().1.beat > 344.9,
+                "native ending covers the centered entrance through the outro");
+            for stage in [284.0..288.0, 288.0..304.0, 304.0..318.0,
+                318.0..320.0, 320.0..334.0, 334.0..344.0]
+            {
+                let counts = frames.values().filter(|frame| stage.contains(&frame.beat))
+                    .fold([0usize; 2], |mut total, frame| {
+                        for (total, count) in total.iter_mut().zip(unique_counts(frame)) {
+                            *total += count;
+                        }
+                        total
+                    });
+                assert!(counts.iter().all(|count| *count > 0),
+                    "native ending stage {stage:?} requires both players' taps: {counts:?}");
+            }
+        } else if versus {
+            assert!(
+                p2_star_frames > 500 && p2_star_taps > 1_000,
+                "native P2 stars coverage: {p2_star_frames} frames, {p2_star_taps} taps"
+            );
+        } else {
+            assert_eq!((p2_star_frames, p2_star_taps), (0, 0));
+        }
+        let probes: Vec<f32> = if ending {
+            // Include genuine crossings as well as the separated orbit, the
+            // 304..305 phase pause, splitter, and final return to the center.
+            // Post-320 probes are outside the gunfire's half-beat shake windows.
+            vec![284.0, 286.0, 288.0, 290.0, 294.0, 298.0, 302.0, 304.5,
+                305.0, 311.0, 315.0, 318.25, 319.5, 321.5, 323.5, 327.5,
+                329.5, 331.5, 334.25, 338.0, 344.0]
+        } else {
+            [43.25, 43.5, 43.75]
+                .into_iter()
+                .chain((88..=104).map(|half| half as f32 * 0.5))
+                .chain((53..=71).map(|beat| beat as f32))
+                .chain((72..=96).map(|beat| beat as f32))
+                // Fractional zoom/flip, Tornado/Dizzy reversals, and the authored
+                // collapse to zero Player zoom must survive between integer beats.
+                .chain([
+                    78.25, 78.5, 78.75, 86.5, 86.75, 87.25, 87.5, 87.75, 94.25, 94.5, 94.75,
+                ])
+                .chain((!versus).then_some(79.25))
+                .chain((!versus).then_some(91.25))
+                .chain([98.0, 100.0, 102.0, 103.5])
+                .collect()
+        };
+        let mut selected = std::collections::BTreeMap::new();
+        for probe in probes {
+            let (&sequence, frame) = frames
+                .iter()
+                .find(|(_, frame)| frame.beat >= probe)
+                .unwrap_or_else(|| panic!("native tap frame at beat {probe}"));
+            assert!(
+                frame.beat - probe < 0.1,
+                "native frame gap near beat {probe}: {}",
+                frame.beat
+            );
+            selected.insert(sequence, frame.clone());
+        }
+        assert_eq!(selected.len(), if ending { 21 } else if versus { 79 } else { 81 });
+        if ending {
+            const GUNFIRE_BEATS: [f32; 15] = [320.01, 320.75, 322.0, 322.75,
+                324.0, 324.75, 325.5, 326.25, 328.0, 328.75, 330.0, 330.75,
+                332.0, 332.75, 333.5];
+            assert!(selected.values().all(|frame| GUNFIRE_BEATS.iter()
+                .all(|&start| !(start..start + 0.5).contains(&frame.beat))),
+                "ending comparison must not absorb native random screen shake");
+            assert!(selected.last_key_value().unwrap().1.taps.is_empty(),
+                "native outro no longer submits tap models at beat 344");
+        } else {
+            // Mini reaches 200% at beat64. Integer-only probes can miss the brief
+            // interval where native field scale is below the reverse divisor's
+            // safety threshold. Retain every observed frame around that collapse.
+            let collapse_frames: Vec<_> = frames
+                .iter()
+                .filter(|(_, frame)| (63.95..=64.05).contains(&frame.beat))
+                .collect();
+            assert!(
+                collapse_frames.len() >= 2,
+                "native coverage around zero Mini scale"
+            );
+            for (&sequence, frame) in collapse_frames {
+                selected.insert(sequence, frame.clone());
+            }
+        }
+        drop(frames);
+        let native_vertices =
+            native_vertices.map(|vertices| vertices.expect("both native Cel meshes"));
+        assert!(native_vertices.iter().all(|vertices| !vertices.is_empty()));
+        let native_player_positions: std::collections::BTreeMap<_, _> = native
+            .player_actor_position_samples.into_iter()
+            .map(|sample| (sample.update_sequence, sample)).collect();
+        if ending {
+            assert_eq!(native_player_positions.len(), drawn_updates.len());
+        }
+        let updates = native.update_frames;
+        let native_preferences = native.input.preferences;
+        // Default/Game mod timers use process elapsed time, independently of
+        // the song and actor delta clocks. Ordinary playback below advances
+        // that clock naturally from the same song-start epoch.
+        let first_active = updates
+            .iter()
+            .find(|update| update.song_beat >= 0.0)
+            .expect("native song-start clock");
+        let game_time_origin = first_active.wall_seconds
+            - f64::from(first_active.seconds / native_preferences.music_rate);
+        let fixture = song_fixture::from_source("Dyscontrolled Galaxy/steps.sm");
+        let simfile = fixture.simfile.clone();
+        std::thread::Builder::new().stack_size(256 << 20).spawn(move || {
+            let play_style = if versus {
+                profile_data::PlayStyle::Versus
+            } else {
+                profile_data::PlayStyle::Single
+            };
+            with_session(play_style, profile_data::PlayerSide::P1, true, versus, || {
+                let metrics = space::Metrics::centered(854.0, 480.0);
+                space::set_current_metrics(metrics);
+                space::set_current_window_px(1600, 900);
+                let profiles = || std::array::from_fn(|_| profile_data::Profile {
+                    noteskin: profile_data::NoteSkin::new("cel"),
+                    scroll_speed: ScrollSpeedSetting::MMod(690.0),
+                    mini_percent: -10,
+                    ..Default::default()
+                });
+                let session = || GameplaySession {
+                    play_style: if versus {
+                        deadsync_gameplay::GameplayInputPlayStyle::Versus
+                    } else {
+                        deadsync_gameplay::GameplayInputPlayStyle::Single
+                    },
+                    joined_sides: [true, versus],
+                    ..Default::default()
+                };
+                // Use the preferences observed by the native renderer.
+                // Production context/runtime apply ITG's group sync offset once;
+                // do not shift the chart or captured music timestamps manually.
+                let native_config = || GameplayConfig {
+                    fast_note_rendering: true,
+                    global_offset_seconds: native_preferences.global_offset_seconds,
+                    visual_delay_seconds: native_preferences.visual_delay_seconds,
+                    machine_pack_ini_offsets: true,
+                    machine_default_sync_pref: deadsync_chart::SyncPref::Itg,
+                    ..Default::default()
+                };
+                let native_clocks = |context: &mut deadsync_song_lua::SongLuaCompileContext| {
+                    let rate = deadsync_song_lua::song_music_rate(context);
+                    let timing = context.song_timing.as_ref().expect("chart timing");
+                    let origin = timing.get_time_for_beat_exact(0.0);
+                    assert!((origin - 0.059).abs() < 0.000001,
+                        "native timing origin includes global and ITG sync offsets: {origin}");
+                    let mut previous_actor_time = timing.get_song_time_for_beat(0.0, rate);
+                    let mut inputs = vec![[f64::from(origin), 0.0, 0.0]];
+                    let mut screen_deltas = vec![0.0];
+                    let mut option_deltas = vec![[0.0; 3]];
+                    // Match generated_foreground_clock_inputs in the semantic
+                    // harness. Foreground.cpp advances actors by music-time
+                    // differences, not the screen's update delta. Its initial
+                    // beat-zero sample precedes every active captured frame.
+                    // These are inputs only: Lua still computes all actor and
+                    // modifier state, including authored sleep(0.02) queues.
+                    for update in updates.iter().filter(|update| update.song_beat >= 0.0) {
+                        let music = f64::from(update.seconds);
+                        assert!(music.is_finite() && update.song_beat.is_finite()
+                            && music > inputs.last().unwrap()[0],
+                            "increasing native foreground clock at update {}", update.sequence);
+                        let delta = (update.seconds - previous_actor_time).max(0.0) / rate;
+                        inputs.push([music, f64::from(update.song_beat), f64::from(delta)]);
+                        // Player/wrapper tweens advance on Screen::Update's
+                        // delta; Foreground replaces that with music elapsed.
+                        screen_deltas.push(update.delta);
+                        option_deltas.push([
+                            update.option_deltas.song,
+                            update.option_deltas.players[0],
+                            update.option_deltas.players[1],
+                        ]);
+                        previous_actor_time = update.seconds;
+                    }
+                    assert!(inputs.len() > 2);
+                    context.compile_clock_inputs = inputs;
+                    context.compile_screen_actor_deltas = screen_deltas;
+                    context.compile_option_clock_deltas = option_deltas;
+                };
+                let mut state = build_test_state_with_lua_mode_and_clocks(
+                    &simfile, GameplayViewport::design(), session(), profiles(),
+                    "Vulkan", None, false, Some(&native_clocks), Some(native_config()));
+                assert!((state.gameplay.timing().get_time_for_beat_exact(0.0) - 0.059).abs() < 0.000001,
+                    "runtime timing matches the native compiler clock");
+                state.set_live_autoplay_enabled(true);
+                let mut assets = fixture_assets();
+                let mut tap_textures = std::collections::HashMap::new();
+                for player in 0..player_count {
+                    let ns = state.noteskin_assets.noteskin[player].as_ref().unwrap();
+                    for (slot, layers) in ns.notes.iter().zip(&ns.note_layers) {
+                        assert_eq!(layers.len(), native_vertices.len());
+                        assert_eq!(layers[0].texture_key(), slot.texture_key());
+                        // Cells and scroller share a PNG: the latter's animated
+                        // texture INI refers to Tap Note parts too. Geometry,
+                        // rather than texture identity, distinguishes the meshes.
+                        for (mesh, (layer, vertices)) in layers.iter().zip(&native_vertices).enumerate() {
+                            let model = layer.model.as_ref().expect("Cel tap Model mesh");
+                            // MilkShape XYZ is retained verbatim. Rotation and
+                            // Y conversion belong to the instance matrix.
+                            assert!(!layer.def.mirror_h && !layer.def.mirror_v);
+                            assert_eq!(model.vertices.len(), vertices.len());
+                            assert!(model.vertices.iter().zip(vertices).all(|(actual, native)|
+                                (0..3).all(|axis| (actual.pos[axis] - native[axis]).abs() < 0.00001)),
+                                "Cel mesh {mesh} uses native model coordinates");
+                            let key = layer.texture_key();
+                            tap_textures.insert(FIXTURE_TEXTURES.texture_handle(key), texture_name(key));
+                        }
+                    }
+                }
+                assert!(!tap_textures.is_empty());
+                let visuals = state.gameplay.song_lua_visuals();
+                for overlay in visuals.overlays.iter().chain(
+                    visuals.background_visual_layers.iter().chain(&visuals.foreground_visual_layers)
+                        .flat_map(|layer| &layer.overlays),
+                ) {
+                    let deadsync_assets::song_lua::SongLuaOverlayKind::Model { layers } = &overlay.kind
+                        else { continue; };
+                    for layer in layers.iter() {
+                        for key in std::iter::once(&layer.texture_key).chain(layer.additive.as_ref()).chain(
+                            layer.texture_frames.iter().chain(layer.additive_frames.iter())
+                                .filter_map(|frame| frame.texture_key.as_ref()),
+                        ) { assets.reserve_texture_handle(key.to_string()); }
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                let mut capture = std::env::var_os("DEADSYNC_DYSCONTROLLED_CAPTURE_DIR")
+                    .map(|output| SongLuaNotePixelCapture::new(&state, &metrics, PathBuf::from(output)));
+                #[cfg(target_os = "windows")]
+                let mut next_capture = 0;
+                #[cfg(target_os = "windows")]
+                let capture_beats = if ending {
+                    [288.0, 294.0, 315.0, 319.5, 321.5, 338.0]
+                } else {
+                    [46.0, 54.0, 74.0, 80.0, 88.0, 96.0]
+                };
+                let mut compared = 0;
+                let mut compared_p2_taps = 0;
+                let mut compared_player_taps = [0usize; 2];
+                let mut max_clip_error = 0.0f32;
+                let mut max_pixel_error = 0.0f32;
+                let mut bounded_shake_frames = 0;
+                let mut parity_errors = Vec::<(f32, String)>::new();
+                let last_sequence = *selected.last_key_value().unwrap().0;
+                state.set_current_music_time_ns(deadsync_core::song_time::song_time_ns_from_seconds(
+                    updates.first().expect("native preroll update").seconds));
+                for update in updates {
+                    if update.sequence > last_sequence { break; }
+                    // Native deltas and music positions are separate clocks;
+                    // replay both, including preroll and modifier approaches.
+                    let music = deadsync_core::song_time::song_time_ns_from_seconds(update.seconds);
+                    let host = (update.wall_seconds * 1e9) as u64;
+                    // ModsGroup::Update samples its own timer before the screen
+                    // update. Reuse that observed input only for option approach.
+                    state.gameplay.set_player_option_clock_deltas(update.option_deltas.players);
+                    if let Some(clocks) = &update.arrow_clock_inputs {
+                        state.presentation.set_notefield_tipsy_clock_inputs(
+                            clocks.players.each_ref().map(|player| player.times()[0]),
+                        );
+                    } else {
+                        state.presentation.set_notefield_tipsy_clock_inputs([None; 2]);
+                    }
+                    screen_gameplay::update(&mut state, update.delta, deadsync_gameplay::GameplayAudioSnapshot {
+                        stream_clock: deadsync_gameplay::GameplayStreamClockSnapshot {
+                            music_nanos: music, has_music_mapping: true, valid_at_host_nanos: host,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }, host as f64 / 1e9, || host, &mut Vec::new());
+                    // Pin presentation after the normal update. Resetting it
+                    // before update makes the display smoother add this frame's
+                    // delta twice. This setter leaves attack approach history
+                    // intact; each captured delta advances modifiers only once.
+                    state.set_current_music_time_ns(music);
+                    let output = state.stage.take_output();
+                    assert!(output.errors.is_empty(), "Lua update {} at beat {}: {:?}",
+                        update.sequence, update.beat, output.errors);
+                    let Some(expected) = selected.get(&update.sequence) else { continue; };
+                    let beat = expected.beat;
+                    if ending {
+                        let positions = native_player_positions
+                            .get(&update.sequence)
+                            .expect("native Player current positions for selected drawn frame");
+                        assert_eq!(positions.native_update_frame, update.native_update_frame);
+                        assert_eq!(positions.players.len(), player_count);
+                        for (player, native_position) in positions.players.iter().enumerate() {
+                            assert_eq!(native_position.player, player);
+                            assert!(
+                                [native_position.x, native_position.y, native_position.z]
+                                    .into_iter()
+                                    .all(f32::is_finite)
+                            );
+                            let pose = state.gameplay.song_lua_player_transform(player);
+                            for (axis, actual, expected) in [
+                                ("X", pose.x.expect("ending Player X is authored"), native_position.x),
+                                ("Y", pose.y.unwrap_or(240.0), native_position.y),
+                                ("Z", pose.z, native_position.z),
+                            ] {
+                                if !actual.is_finite() || (actual - expected).abs() >= 0.01 {
+                                    parity_errors.push((beat, format!(
+                                        "update {}: Player{} current {axis}: native {expected}, actual {actual}",
+                                        update.sequence, player + 1,
+                                    )));
+                                }
+                            }
+                            // Current values are independently observed outputs.
+                            // Only the fixture's clocks enter the implementation.
+                            let expected_options = native_position.current_options.as_ref()
+                                .expect("native Player Current options for selected drawn frame");
+                            let perspective = state.gameplay
+                                .effective_perspective_effects_for_player_with_base(
+                                    player, deadsync_gameplay::PerspectiveEffects::default());
+                            let visual = state.gameplay
+                                .effective_visual_effects_for_player_with_mask(player, 0);
+                            let accel = state.gameplay
+                                .effective_accel_effects_for_player_with_mask(player, 0);
+                            let mini = state.gameplay
+                                .effective_mini_percent_for_player_with_base(player, -10.0) * 0.01;
+                            for (name, actual, expected) in [
+                                ("Tilt", perspective.tilt, expected_options.perspective_tilt),
+                                ("Skew", perspective.skew, expected_options.skew),
+                                ("Mini", mini, expected_options.mini),
+                                ("Brake", accel.brake, expected_options.brake),
+                                ("Drunk", visual.drunk, expected_options.drunk),
+                                ("Tipsy", visual.tipsy, expected_options.tipsy),
+                            ] {
+                                if !actual.is_finite() || !expected.is_finite()
+                                    || (actual - expected).abs() >= 0.0001
+                                {
+                                    parity_errors.push((beat, format!(
+                                        "update {}: Player{} Current {name}: native {expected}, actual {actual}",
+                                        update.sequence, player + 1,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    let frame = compose_fixture_frame_with_view_and_clock(
+                        &mut state, &assets, &metrics, &mut Vec::new(),
+                        &mut compose::TextLayoutCache::default(), &mut compose::ComposeScratch::default(),
+                        screen_gameplay::ActorViewOverride::default(), &FIXTURE_TEXTURES,
+                        Some(update.wall_seconds));
+                    assert!(frame.render_targets.is_empty(), "{section_name} Player screen draws at beat {beat}");
+                    let cel_geometries: Vec<_> = frame.tmesh_geometries.iter().map(|geometry| {
+                        let vertices = geometry.vertices.as_ref();
+                        let mesh = native_vertices.iter().position(|native| vertices.len() == native.len()
+                            && vertices.iter().zip(native).all(|(actual, native)|
+                                (0..3).all(|axis| (actual.pos[axis] - native[axis]).abs() < 0.00001)));
+                        if mesh.is_some() {
+                            // Model material color is carried by instance.tint;
+                            // hidden vertex alpha must not evade that comparison.
+                            assert!(vertices.iter().all(|vertex| vertex.color == [1.0; 4]));
+                        }
+                        mesh
+                    }).collect();
+                    let mut actual = Vec::<ActualTap>::new();
+                    for op in &frame.ops {
+                        let DrawOp::TexturedMesh(run) = op else { continue; };
+                        let Some(texture) = tap_textures.get(&run.texture_handle) else { continue; };
+                        let Some(mesh) = cel_geometries[run.geometry as usize] else { continue; };
+                        let camera = frame.cameras.get(run.camera as usize).copied()
+                            .unwrap_or_else(|| metrics.projection());
+                        for instance in &frame.tmesh_instances[run.instance_start as usize
+                            ..(run.instance_start + run.instance_count) as usize]
+                        {
+                            let matrix = camera * instance.transform();
+                            actual.push(ActualTap {
+                                ordinal: actual.len(),
+                                mesh,
+                                anchors: [matrix.w_axis.to_array(),
+                                    (matrix.w_axis + 32.0 * matrix.x_axis).to_array(),
+                                    (matrix.w_axis + 32.0 * matrix.y_axis).to_array(),
+                                    (matrix.w_axis + 32.0 * matrix.z_axis).to_array()],
+                                tint: instance.tint,
+                                texture_mask: instance.texture_mask != 0.0,
+                                texture: texture.clone(),
+                                blend: run.blend,
+                                depth_test: run.depth_test,
+                                depth_write: run.depth_write,
+                                cull_mode: instance.cull_mode,
+                            });
+                        }
+                    }
+                    let counts = unique_counts(expected);
+                    if actual.len() != expected.taps.len() {
+                        parity_errors.push((beat, format!(
+                            "update {}: native unique P1/P2 {counts:?}; tap/hold-head submissions {} vs native {}",
+                            update.sequence, actual.len(), expected.taps.len())));
+                        compared += 1;
+                        continue;
+                    }
+                    let mut frame_error = None;
+                    let clip_translation = if !ending && (102.01..103.8).contains(&beat) {
+                        // The chart's TopScreen Vibrate magnitude is bounded
+                        // by 30 native pixels in X/Y; GetZoom stays 1 here.
+                        // Actor::PreDraw consumes independent randomf(-1,1)
+                        // values, which this fixture does not record. Allow
+                        // only their bounded common world translation, through
+                        // Player's 45-degree menu camera. Every relative mesh
+                        // basis/position and all Z/W remain strict below.
+                        let focal = 1.0 / (45.0_f32.to_radians() * 0.5).tan();
+                        let bounds = [60.0 * focal, 60.0 * focal * 854.0 / 480.0];
+                        let expected_probes: Vec<_> = expected.taps.iter()
+                            .map(|tap| (tap.mesh, tap.texture_mask, tap.anchors)).collect();
+                        let actual_probes: Vec<_> = actual.iter()
+                            .map(|tap| (tap.mesh, tap.texture_mask, tap.anchors)).collect();
+                        bounded_shake_frames += 1;
+                        native_clip_translation_within_bounds(&expected_probes, &actual_probes, bounds)
+                            .unwrap_or_else(|| {
+                                frame_error = Some(format!(
+                                    "update {}: geometry cannot be matched by one bounded native screen-shake translation",
+                                    update.sequence));
+                                [0.0; 2]
+                            })
+                    } else {
+                        [0.0; 2]
+                    };
+                    let clip_translation = [clip_translation[0], clip_translation[1], 0.0, 0.0];
+                    let mut last_draw_by_note = std::collections::HashMap::new();
+                    for tap in &expected.taps {
+                        let distance = |anchors: &[[f32; 4]; 4]| (0..4).flat_map(|anchor|
+                            (0..4).map(move |axis| (anchors[anchor][axis] - tap.anchors[anchor][axis]
+                                - clip_translation[axis]).abs()))
+                            .fold(0.0f32, f32::max);
+                        let ordering = |a: &ActualTap, b: &ActualTap| {
+                            let identity = |candidate: &ActualTap|
+                                candidate.mesh == tap.mesh && candidate.texture_mask == tap.texture_mask;
+                            identity(b).cmp(&identity(a))
+                                .then_with(|| distance(&a.anchors).total_cmp(&distance(&b.anchors)))
+                                .then_with(|| a.ordinal.cmp(&b.ordinal))
+                        };
+                        let index = actual.iter().enumerate().min_by(|(_, a), (_, b)| ordering(a, b))
+                            .map(|(index, _)| index).unwrap();
+                        let nearest = actual.swap_remove(index);
+                        let error = distance(&nearest.anchors);
+                        if !(nearest.anchors.iter().flatten().all(|value| value.is_finite()) && error < 0.5
+                            && (0..4).all(|anchor| nearest.anchors[anchor][3].signum() == tap.anchors[anchor][3].signum()))
+                        {
+                            frame_error.get_or_insert_with(|| format!(
+                                "update {}, native {tap:?}, actual {nearest:?}, max clip error {error}", update.sequence));
+                        }
+                        if nearest.mesh != tap.mesh || nearest.texture_mask != tap.texture_mask
+                            || nearest.texture != tap.texture || nearest.blend != tap.blend
+                            || nearest.depth_test != tap.depth_test || nearest.depth_write != tap.depth_write
+                            || nearest.cull_mode != tap.cull_mode
+                            || !(0..4).all(|axis| (nearest.tint[axis] - tap.tint[axis]).abs() < 0.0001)
+                        {
+                            frame_error.get_or_insert_with(|| format!(
+                                "native material/pass state {tap:?}, actual {nearest:?}"));
+                        }
+                        let key = (tap.player, tap.column, tap.note_beat.to_bits(), tap.part);
+                        if let Some(previous) = last_draw_by_note.insert(key, nearest.ordinal)
+                            && previous >= nearest.ordinal
+                        {
+                            frame_error.get_or_insert_with(|| format!(
+                                "native Model mesh/pass order for {key:?}: actual draw {previous} precedes {}", nearest.ordinal));
+                        }
+                        max_clip_error = max_clip_error.max(error);
+                        // Both use OpenGL clip coordinates. Check origin and
+                        // axis probes so scale/rotation errors cannot hide behind
+                        // a correct center, while Z/W retain camera-side evidence.
+                        for (anchor, (actual, native)) in nearest.anchors.iter().zip(&tap.anchors).enumerate() {
+                            if native[3] > 0.0 && (0..3).all(|axis| native[axis].abs() < native[3]) {
+                                let x_error = 427.0 * ((actual[0] - clip_translation[0]) / actual[3] - native[0] / native[3]);
+                                let y_error = 240.0 * ((actual[1] - clip_translation[1]) / actual[3] - native[1] / native[3]);
+                                let pixels = x_error.hypot(y_error);
+                                if !pixels.is_finite() || pixels >= 0.5 {
+                                    frame_error.get_or_insert_with(|| format!(
+                                        "visible basis {anchor}, native {tap:?}, actual {nearest:?}, pixel error {pixels}"));
+                                }
+                                max_pixel_error = max_pixel_error.max(pixels);
+                            }
+                        }
+                    }
+                    if let Some(error) = frame_error {
+                        parity_errors.push((beat, error));
+                    }
+                    if (72.0..=96.1).contains(&beat) { compared_p2_taps += counts[1]; }
+                    for (total, count) in compared_player_taps.iter_mut().zip(counts) {
+                        *total += count;
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some(capture) = capture.as_mut()
+                        && parity_errors.is_empty()
+                        && next_capture < capture_beats.len() && beat >= capture_beats[next_capture]
+                    {
+                        let prefix = if ending {
+                            "dyscontrolled-ending-native-clock"
+                        } else if versus {
+                            "dyscontrolled-native-clock"
+                        } else {
+                            "dyscontrolled-single-native-clock"
+                        };
+                        let pixels = capture.capture_named_at_game_time(
+                            &mut state, &metrics, beat, prefix, Some(update.wall_seconds));
+                        if expected.taps.is_empty() {
+                            assert_eq!(pixels, 0, "native submits no tap/hold-head models at beat {beat}");
+                        } else if expected.taps.iter().any(|tap| tap.tint[3] > 1.0 / 256.0 && tap.anchors[0][3] > 0.0
+                            && (0..3).all(|axis| tap.anchors[0][axis].abs() < tap.anchors[0][3]))
+                        {
+                            assert!(pixels > 100, "native-visible {section_name} taps at beat {beat}: {pixels} pixels");
+                        }
+                        next_capture += 1;
+                    }
+                    compared += 1;
+                }
+                assert_eq!(compared, selected.len());
+                let error_sections = if ending {
+                    [284.0..288.0, 288.0..304.0, 304.0..306.0, 306.0..318.0,
+                        318.0..320.0, 320.0..334.0, 334.0..345.0]
+                } else {
+                    [43.0..68.0, 68.0..72.0, 72.0..80.0, 80.0..86.0,
+                        86.0..90.0, 90.0..98.0, 98.0..104.0]
+                };
+                assert!(parity_errors.is_empty(),
+                    "native {section_name} parity failures at beats {:?}; max clip error {max_clip_error}, max pixel error {max_pixel_error}; examples across sections: {:?}",
+                    parity_errors.iter().map(|(beat, _)| *beat).collect::<Vec<_>>(),
+                    error_sections.into_iter()
+                        .filter_map(|section| parity_errors.iter().find(|(beat, _)| section.contains(beat)))
+                        .collect::<Vec<_>>());
+                if ending {
+                    assert!(compared_player_taps.iter().all(|count| *count > 50),
+                        "compared ending P1/P2 taps: {compared_player_taps:?}");
+                    assert_eq!(bounded_shake_frames, 0, "ending geometry has no shake allowance");
+                } else if versus {
+                    assert!(compared_p2_taps > 100, "compared P2 stars taps: {compared_p2_taps}");
+                } else {
+                    assert_eq!(compared_p2_taps, 0);
+                }
+                #[cfg(target_os = "windows")]
+                if capture.is_some() { assert_eq!(next_capture, capture_beats.len(), "all {section_name} captures must run"); }
+                eprintln!("Dyscontrolled Galaxy {mode_name} {section_name} matched {compared} frames and {compared_player_taps:?} P1/P2 taps ({compared_p2_taps} P2 stars taps); {bounded_shake_frames} frames allow only bounded common screen shake; max clip residual {max_clip_error}, max pixel residual {max_pixel_error}");
+                #[cfg(target_os = "windows")]
+                if let Some(capture) = capture.as_mut() {
+                    // Reuse the GPU backend/EventLoop and identical texture
+                    // keys. This state takes the ordinary production Baked path,
+                    // with no imported clocks, and advances at normal 60 Hz.
+                    drop(state);
+                    let mut production = build_test_state_with_lua_mode_and_clocks(&simfile,
+                        GameplayViewport::design(), session(), profiles(), "Vulkan",
+                        None, false, None, Some(native_config()));
+                    production.set_live_autoplay_enabled(true);
+                    production.set_current_music_time_ns(0);
+                    let timing = production.gameplay.timing().clone();
+                    assert!((timing.get_time_for_beat_exact(0.0) - 0.059).abs() < 0.000001,
+                        "production Baked timing uses the same native preferences");
+                    let step = |state: &mut screen_gameplay::State, at: f32, delta: f32| {
+                        let music = deadsync_core::song_time::song_time_ns_from_seconds(at);
+                        let host = (f64::from(at) * 1e9) as u64 + 1_000_000;
+                        screen_gameplay::update(state, delta, deadsync_gameplay::GameplayAudioSnapshot {
+                            stream_clock: deadsync_gameplay::GameplayStreamClockSnapshot {
+                                music_nanos: music, has_music_mapping: true, valid_at_host_nanos: host,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }, host as f64 / 1e9, || host, &mut Vec::new());
+                        state.set_current_music_time_ns(music);
+                        let output = state.stage.take_output();
+                        assert!(output.errors.is_empty(), "production Baked Lua at {at}s: {:?}", output.errors);
+                    };
+                    let mut now = 0.0f32;
+                    let mut positive_captures = 0;
+                    let mut empty_captures = 0;
+                    let mut observational_captures = 0;
+                    let probes: &[(f32, Option<bool>)] = if ending {
+                        // Callback cadence changes the flicker phase in ordinary
+                        // playback. Keep images for review; the native-clock path
+                        // above checks exact geometry and the final empty frame.
+                        &[(294.0, None), (302.0, None), (315.0, None),
+                            (321.5, None), (338.0, None), (344.0, Some(false))]
+                    } else if versus {
+                        &[
+                            (46.0, Some(true)),
+                            (54.0, Some(true)),
+                            (66.0, Some(false)),
+                            (74.0, Some(true)),
+                            (80.0, Some(true)),
+                            (88.0, Some(true)),
+                            (96.0, Some(true)),
+                        ]
+                    } else {
+                        &[
+                            (46.0, Some(true)),
+                            (54.0, Some(true)),
+                            (66.0, Some(false)),
+                            (74.0, Some(true)),
+                            // Native P1 is empty throughout 78.54..80.06 and
+                            // 90.77..92.07. Probe inside those intervals.
+                            (79.25, Some(false)),
+                            (80.0, None),
+                            (88.0, Some(true)),
+                            (91.25, Some(false)),
+                            // Reset boundaries depend on callback cadence;
+                            // retain these images without a pixel assertion.
+                            (96.0, None),
+                        ]
+                    };
+                    for &(beat, should_show_taps) in probes {
+                        let evidence = selected.values().find(|frame| frame.beat >= beat).unwrap();
+                        assert!(evidence.beat - beat < 0.1);
+                        if should_show_taps == Some(true) {
+                            assert!(evidence.taps.iter().any(|tap| tap.tint[3] > 1.0 / 256.0 && tap.anchors[0][3] > 0.0
+                                && (0..3).all(|axis| tap.anchors[0][axis].abs() < tap.anchors[0][3])),
+                                "native evidence for visible production taps at beat {beat}");
+                        } else if should_show_taps == Some(false) {
+                            assert!(evidence.taps.is_empty(), "native empty interval at beat {beat}");
+                        }
+                        let target = timing.get_time_for_beat_exact(beat);
+                        while now + 1.0 / 60.0 < target {
+                            now += 1.0 / 60.0;
+                            step(&mut production, now, 1.0 / 60.0);
+                        }
+                        step(&mut production, target, target - now);
+                        now = target;
+                        let prefix = if ending {
+                            "dyscontrolled-ending-production"
+                        } else if versus {
+                            "dyscontrolled-production"
+                        } else {
+                            "dyscontrolled-single-production"
+                        };
+                        let pixels = capture.capture_named_at_game_time(
+                            &mut production, &metrics, beat, prefix,
+                            Some(game_time_origin + f64::from(target / native_preferences.music_rate)));
+                        if should_show_taps == Some(true) {
+                            assert!(pixels > 100, "production Baked taps at beat {beat}: {pixels} pixels");
+                            positive_captures += 1;
+                        } else if should_show_taps == Some(false) {
+                            assert_eq!(pixels, 0, "production Baked empty interval at beat {beat}");
+                            empty_captures += 1;
+                        } else {
+                            observational_captures += 1;
+                        }
+                    }
+                    assert_eq!(positive_captures, if ending { 0 } else if versus { 6 } else { 4 });
+                    assert_eq!(empty_captures, if ending || versus { 1 } else { 3 });
+                    assert_eq!(observational_captures, if ending { 5 } else if versus { 0 } else { 2 });
+                }
+            });
+        }).unwrap().join().unwrap();
     }
 }

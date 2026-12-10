@@ -1,47 +1,31 @@
-use super::{
-    App, Command, CurrentScreen, content_browser, credits, evaluation, evaluation_summary,
-    gameover, gameplay, init, initials, input_screen, manage_local_profiles, mappings, menu,
-    options, overscan_adjustment, player_options, profile_load, sandbox, select_color,
-    select_course, select_mode, select_music, select_profile, select_style, test_lights,
-};
+use super::stage_start::{StageSelection, stage_launch_target};
+use super::{App, Command, CurrentScreen, select_color, select_course};
+use crate::ActiveTheme;
 use crate::interaction::ProcessExitRequest;
 use crate::navigation::{
     FadeCompletionEffect, NavigationTransitionStart, ProcessExitNavigationEffect,
-    actor_transition_music_commands, apply_actor_entry_transition, apply_actor_fade_out_transition,
-    apply_global_entry_transition, apply_global_fade_out_transition, course_plan_required,
-    fade_completion_plan, navigation_transition_effect_plan, practice_music_rate_on_screen_change,
-    process_exit_navigation_plan, screen_change_plan, write_current_screen_file,
+    apply_actor_entry_transition, apply_actor_fade_out_transition, apply_global_entry_transition,
+    apply_global_fade_out_transition, course_plan_required, current_screen_file_name,
+    fade_completion_plan,
+    navigation_transition_effect_plan, practice_music_rate_on_screen_change, process_exit_navigation_plan,
+    screen_change_plan, stage_entry_duration, stage_exit_duration, write_current_screen_file,
 };
-use crate::screen_flow::{navigation_route_plan, preferred_play_style_for_joined};
+use crate::screen_flow::{
+    evaluation_return_to, navigation_route_plan, preferred_play_style_for_joined,
+};
+use crate::transition_effects::transition_music_command;
 use deadlib_present::actors::Actor;
 use deadsync_config as config;
+use deadsync_gameplay::course_progress::CourseRenewal;
 use deadsync_profile as profile_data;
 use deadsync_profile::compat as profile;
+use deadsync_theme::evaluation::ThemeEvaluation;
+use deadsync_theme::{TransitionKind, TransitionState};
 use deadsync_theme_simply_love::views::OverscanAdjustmentView;
-use deadsync_theme_simply_love::{SimplyLoveQrLoginService, screens, visual_styles};
-use log::{debug, info, warn};
-use winit::event_loop::ActiveEventLoop;
-
-pub(super) fn menu_music_path(
-    style: config::theme::VisualStyle,
-    variant: config::theme::SrpgVariant,
-) -> std::path::PathBuf {
-    visual_styles::resolve_menu_music_path(
-        style,
-        variant,
-        deadsync_assets::audio_folder::random_music_path,
-        deadsync_assets::resolve_asset_path,
-    )
-}
-
-pub(super) fn gameover_music_path(
-    style: config::theme::VisualStyle,
-    variant: config::theme::SrpgVariant,
-) -> std::path::PathBuf {
-    visual_styles::gameover_music_asset_path(style, variant)
-        .map(deadsync_assets::resolve_asset_path)
-        .unwrap_or_default()
-}
+use deadsync_theme::app_requests::QrLoginService;
+use deadsync_theme_simply_love::screens;
+use deadlib_log::{debug, info, warn};
+use deadlib_window::event_loop::ActiveEventLoop;
 
 pub(super) fn overscan_view() -> OverscanAdjustmentView {
     let config = config::runtime::get();
@@ -50,6 +34,36 @@ pub(super) fn overscan_view() -> OverscanAdjustmentView {
         translate_y: config.center_image_translate_y,
         add_width: config.center_image_add_width,
         add_height: config.center_image_add_height,
+    }
+}
+
+pub(super) fn stage_motion_view(
+    state: &super::GameplayState,
+    transition: &TransitionState<CurrentScreen>,
+    restarting: bool,
+) -> deadsync_theme::stage::StageMotionView {
+    use deadsync_gameplay::ExitTransitionKind;
+    use deadsync_theme::stage::StageMotionView;
+    use deadsync_theme::views::GameplayHudMotion;
+
+    let chart_outro = state.stage.song_lua.out_transition().map(|out| out.elapsed_seconds());
+    let give_up_outro = if chart_outro.is_none() {
+        state.exit_prompt_state().exit_transition
+            .filter(|out| out.kind == ExitTransitionKind::Out)
+            .map(|out| out.started_at.elapsed().as_secs_f32())
+    } else {
+        None
+    };
+    let transition = match *transition {
+        TransitionState::FadingOut { elapsed, target: CurrentScreen::Evaluation, .. } => {
+            GameplayHudMotion::Leaving { elapsed_seconds: elapsed }
+        }
+        TransitionState::FadingIn { elapsed, .. } => GameplayHudMotion::Entering { elapsed_seconds: elapsed },
+        _ => GameplayHudMotion::Settled,
+    };
+    StageMotionView {
+        chart_outro, give_up_outro, transition, restarting,
+        hide_intro: state.presentation.hide_song_intro(),
     }
 }
 
@@ -70,58 +84,54 @@ impl App {
         let Some(course) = self.state.session.course_run.as_mut() else {
             return target;
         };
-        let renewed = match (
-            course.course_type,
-            course.next_stage_index.cmp(&course.stages.len()),
-        ) {
-            (deadsync_theme::views::CourseTypeView::Endless, std::cmp::Ordering::Equal) => {
-                select_course::reroll_selected_endless_plan(&self.state.screens.select_course_state)
-                    .or_else(|| {
-                        select_course::selected_course_plan(&self.state.screens.select_course_state)
-                    })
-                    .is_some_and(|selection| {
-                        super::append_endless_cycle(
-                            course,
-                            selection,
-                            profile::get_session_play_style().chart_type(),
-                        )
-                    })
+        let renewed = match course.run.renewal() {
+            CourseRenewal::AppendCycle => {
+                super::renew_endless_cycle(course, profile::get_session_play_style().chart_type())
             }
             // Skipping unprepared history cannot repair an invalid cursor.
-            (deadsync_theme::views::CourseTypeView::Endless, std::cmp::Ordering::Greater) => false,
-            _ => return target,
+            CourseRenewal::InvalidCursor => false,
+            CourseRenewal::NotRequired => return target,
         };
         if renewed {
             return target;
         }
-        course.interrupted = true;
+        course.run.progress.interrupt();
         warn!("Unable to renew Endless course; finishing with the recorded course result.");
         self.state.shell.interaction.show_message(
             "Unable to prepare next course stage".to_string(),
             std::time::Instant::now(),
         );
         self.state.screens.player_options_state = None;
+        self.state.pending_stage = None;
         self.pending_gameplay_init = None;
         // The normal evaluation lifecycle records the finished song, saves the
         // accumulated course score and retains its per-song evaluation pages.
         CurrentScreen::Evaluation
     }
 
-    fn reject_missing_course_plan(
+    pub(super) fn reject_missing_course_plan(
         &mut self,
         previous: CurrentScreen,
         target: CurrentScreen,
     ) -> bool {
-        if !course_plan_required(previous, target)
-            || select_course::selected_course_plan(&self.state.screens.select_course_state)
-                .is_some()
-        {
+        if !course_plan_required(previous, target) {
+            return false;
+        }
+        let stage_launch = &self.state.screens.stage_launch;
+        let confirmed = stage_launch_target(target).and_then(|target| stage_launch.ready_selection(target));
+        let has_plan = match confirmed {
+            Some(StageSelection::Course(selection)) => selection.can_start(),
+            _ => select_course::has_selected_course(&self.state.screens.select_course_state),
+        };
+        if has_plan {
             return false;
         }
         warn!("Unable to enter {target:?}: selected course has no playable stages.");
+        self.clear_stage_launch();
         self.state.session.course_run = None;
         self.state.screens.player_options_state = None;
-        self.state.shell.transition = crate::navigation::TransitionState::Idle;
+        self.state.pending_stage = None;
+        self.state.shell.transition = crate::TransitionState::Idle;
         self.sync_gameplay_input_capture();
         deadlib_present::runtime::clear_all();
         true
@@ -129,14 +139,14 @@ impl App {
 
     fn enter_arrowcloud_login(&mut self) {
         let config = config::runtime::get();
-        let color_index = self.state.screens.menu_state.active_color_index;
+        let color_index = self.state.screens.menu_state.color_index();
         let state = &mut self.state.screens.arrowcloud_login_state;
         state.active_color_index = color_index;
         let target = state
             .target_profile
             .as_ref()
             .map(|target| (target.id.clone(), target.display_name.clone()));
-        let request = crate::qr_login::request(SimplyLoveQrLoginService::ArrowCloud, target);
+        let request = crate::qr_login::request(QrLoginService::ArrowCloud, target);
         screens::arrowcloud_login::on_enter(
             state,
             request,
@@ -146,7 +156,7 @@ impl App {
 
     fn enter_groovestats_login(&mut self) {
         let config = config::runtime::get();
-        let color_index = self.state.screens.menu_state.active_color_index;
+        let color_index = self.state.screens.menu_state.color_index();
         let state = &mut self.state.screens.groovestats_login_state;
         state.active_color_index = color_index;
         let target = state
@@ -158,7 +168,7 @@ impl App {
                 config.enable_arrowcloud,
                 config.arrowcloud_qr_login_when,
             );
-        let request = crate::qr_login::request(SimplyLoveQrLoginService::GrooveStats, target);
+        let request = crate::qr_login::request(QrLoginService::GrooveStats, target);
         screens::groovestats_login::on_enter(
             state,
             request,
@@ -170,6 +180,33 @@ impl App {
     #[inline(always)]
     pub(super) fn commit_screen_change(&mut self, target: CurrentScreen) {
         let prev = self.state.screens.current_screen;
+        if prev == CurrentScreen::Init && target != prev
+            && let Some(intro) = self.state.screens.attract.as_mut()
+        {
+            self.audio.stop_music();
+            if intro.demo.is_some() {
+                self.audio.stop_mine_sfx();
+            }
+            if let Some(backend) = self.backend.as_mut() {
+                self.dynamic_media.set_background(&mut self.asset_manager, backend, None, 0.0, false);
+            }
+            intro.reset();
+        }
+        self.state.screens.gameplay_outro = None;
+        if prev == CurrentScreen::Evaluation && target != prev {
+            self.state.screens.evaluation_departure = None;
+            self.state.screens.stage_presentation.leave_evaluation();
+        }
+        if (prev == CurrentScreen::SelectMusic || prev == CurrentScreen::SelectCourse)
+            && target != prev
+            && !stage_launch_target(target)
+                .is_some_and(|target| self.state.screens.stage_launch.ready_for(target))
+        {
+            self.clear_stage_launch();
+        }
+        if !target.is_play() {
+            self.state.pending_stage = None;
+        }
         let plan = screen_change_plan(prev, target);
         if let Some(rate) = practice_music_rate_on_screen_change(
             &mut self.state.session.pre_practice_music_rate,
@@ -199,15 +236,38 @@ impl App {
         if plan.exit_gameplay {
             self.audio.stop_mine_sfx();
             if let Some(gs) = self.state.screens.gameplay_state.as_mut() {
-                crate::gameplay_runtime::exit(gs);
+                crate::gameplay_runtime::exit(gs, &mut self.state.screens.gameplay_telemetry);
             }
         }
         if prev != target {
+            // Refresh the local-calendar rule on screen entry as well as on
+            // config changes, so an arcade left running crosses months.
+            self.frame_policy.visual.holiday_cheer =
+                deadsync_theme_simply_love::holiday::active(&self.frame_config);
+            self.frame_policy.theme_background_video = self
+                .frame_policy
+                .visual
+                .background_video(self.frame_policy.show_video_backgrounds);
             self.mark_screen_entry_runtime_dirty(target);
+            if matches!(prev, CurrentScreen::SelectMusic | CurrentScreen::SelectCourse)
+                && let Some(backend) = self.backend.as_mut()
+            {
+                self.dynamic_media.expire_outgoing_banners(&mut self.asset_manager, backend, None);
+            }
+            if matches!(
+                target,
+                CurrentScreen::SelectMusic | CurrentScreen::SelectCourse
+            ) && let Some(selection) = self.state.screens.wheel_mut(target)
+            {
+                selection.enter_wheel(super::Instant::now());
+            }
         }
         self.state.screens.current_screen = target;
         self.sync_gameplay_input_capture();
-        write_current_screen_file(target, &self.dirs.current_screen_path());
+        write_current_screen_file(
+            current_screen_file_name(target, profile::get_session_play_style().player_count()),
+            &self.dirs.current_screen_path(),
+        );
         if plan.clear_text_layout_cache {
             self.ui_text_layout_cache.clear();
         }
@@ -224,11 +284,9 @@ impl App {
         }
         self.commit_screen_change(target_screen);
         if target_screen == CurrentScreen::SelectColor {
-            select_color::sync_runtime_view(
-                &mut self.state.screens.select_color_state,
-                crate::select_flow::runtime_view(),
-            );
-            select_color::on_enter(&mut self.state.screens.select_color_state);
+            let state = self.state.screens.select_color_mut();
+            select_color::sync_runtime_view(state, crate::select_flow::runtime_view());
+            select_color::on_enter(state);
         }
         if target_screen == CurrentScreen::ArrowCloudLogin {
             self.enter_arrowcloud_login();
@@ -240,16 +298,15 @@ impl App {
         self.prepare_screen_state(prev, target_screen);
 
         let config = config::runtime::get();
-        let commands = actor_transition_music_commands(
+        let music = (self.state.screens.transitions.music)(
             prev,
             target_screen,
-            config.menu_music,
-            visual_styles::gameover_music_asset_path(config.visual_style, config.srpg_variant)
-                .is_some(),
-            menu_music_path(config.visual_style, config.srpg_variant),
-            gameover_music_path(config.visual_style, config.srpg_variant),
+            TransitionKind::Actors,
+            &config,
         );
-        self.run_commands(commands, event_loop);
+        if let Some(command) = transition_music_command(music) {
+            self.execute_command(command, event_loop);
+        }
 
         if target_screen == CurrentScreen::ConfigurePads {
             // The full screen is reached only from Options (Song Select uses an
@@ -264,13 +321,66 @@ impl App {
             self.update_options_monitor_specs(event_loop);
         }
 
-        apply_actor_entry_transition(&mut self.state.shell, target_screen);
+        self.apply_selected_actor_entry(target_screen);
         self.sync_gameplay_input_capture();
         deadlib_present::runtime::clear_all();
     }
 
     pub(super) fn handle_navigation_action(&mut self, target: CurrentScreen) {
         self.handle_navigation_action_inner(target, true);
+    }
+
+    pub(super) fn leave_evaluation(&mut self) {
+        let screens = &mut self.state.screens;
+        if screens.current_screen != CurrentScreen::Evaluation
+            || !matches!(self.state.shell.transition, TransitionState::Idle)
+        {
+            return;
+        }
+        let view = ActiveTheme::evaluation_capture_view(&screens.evaluation_state);
+        let departure = if view.overview && screens.evaluation_overview.is_some() {
+            screens.stage_presentation.evaluation_departure()
+        } else {
+            None
+        };
+        if departure.as_ref().is_some_and(|exit| view.elapsed < exit.input_ready_seconds) {
+            return;
+        }
+        let origin = screens.evaluation_origin;
+        let cue = departure.as_ref().map_or_else(
+            || ActiveTheme::evaluation_departure_cue(origin),
+            |exit| exit.cue,
+        );
+        screens.evaluation_departure = departure;
+        self.handle_navigation_action(evaluation_return_to(origin));
+        if let Some(cue) = cue {
+            self.ui_sfx.play_cue(&mut self.audio, cue);
+        }
+    }
+
+    pub(super) fn handle_immediate_navigation(
+        &mut self,
+        target: CurrentScreen,
+        event_loop: &ActiveEventLoop,
+    ) {
+        if target == CurrentScreen::SelectColor && self.state.screens.select_color_state.is_none() {
+            self.handle_navigation_action(target);
+            return;
+        }
+        let current = self.state.screens.current_screen;
+        if target == CurrentScreen::Gameplay
+            && current == CurrentScreen::SelectMusic
+            && self.defer_gameplay_entry(event_loop)
+        {
+            return;
+        }
+        if self.maybe_begin_gameplay_offset_prompt(current, target, true) {
+            return;
+        }
+        // Skip the outgoing transition and let the destination play its intro.
+        if matches!(self.state.shell.transition, crate::TransitionState::Idle) {
+            self.on_fade_complete(target, event_loop);
+        }
     }
 
     pub(super) fn handle_navigation_action_after_prompt(&mut self, target: CurrentScreen) {
@@ -281,8 +391,10 @@ impl App {
         let from = self.state.screens.current_screen;
         let cfg = config::runtime::get();
         self.lights.clear_button_pressed();
+        let policy = crate::screen_flow::navigation_policy(&cfg)
+            .intersection(self.state.screens.session_screen_support);
         let plan = navigation_route_plan(
-            &cfg,
+            policy,
             from,
             target,
             !self.state.session.played_stages.is_empty(),
@@ -292,12 +404,9 @@ impl App {
             self.state.session.pending_post_select_summary_exit = pending;
         }
         if plan.initialize_session_side {
-            let p2_started = self.state.screens.menu_state.started_by_p2;
-            profile::set_session_player_side(if p2_started {
-                profile_data::PlayerSide::P2
-            } else {
-                profile_data::PlayerSide::P1
-            });
+            let side = self.state.session.menu_start_side;
+            let p2_started = side == profile_data::PlayerSide::P2;
+            profile::set_session_player_side(side);
             profile::set_session_joined(!p2_started, p2_started);
         }
         if plan.apply_preferred_style {
@@ -323,25 +432,24 @@ impl App {
             return;
         }
 
-        if from == CurrentScreen::Init && target == CurrentScreen::Menu {
-            debug!("Instant navigation Init→Menu (out-transition handled by Init screen)");
-            menu::reset_for_entry(&mut self.state.screens.menu_state);
-            self.commit_screen_change(target);
-            apply_actor_entry_transition(&mut self.state.shell, target);
-            self.sync_gameplay_input_capture();
-            deadlib_present::runtime::clear_all();
-            return;
-        }
-
-        let transition_plan =
-            navigation_transition_effect_plan(from, target, &self.state.shell.transition);
+        let transition_plan = navigation_transition_effect_plan(
+            from,
+            target,
+            &self.state.shell.transition,
+            self.state.screens.transitions.kind,
+        );
         if transition_plan.clear_exit_intent {
             self.state.shell.interaction.clear_exit_intent();
         }
         match transition_plan.start {
             NavigationTransitionStart::DirectEntry { target } => {
+                if from == CurrentScreen::Init && target == CurrentScreen::Menu {
+                    debug!("Instant navigation Init?Menu (out-transition handled by Init screen)");
+                    self.state.session.menu_start_side = profile_data::PlayerSide::P1;
+                    self.state.screens.menu_state.reset();
+                }
                 self.commit_screen_change(target);
-                apply_actor_entry_transition(&mut self.state.shell, target);
+                self.apply_selected_actor_entry(target);
                 self.sync_gameplay_input_capture();
                 deadlib_present::runtime::clear_all();
             }
@@ -349,34 +457,82 @@ impl App {
             NavigationTransitionStart::ActorFade { from, target } => {
                 self.start_actor_fade(from, target);
             }
-            NavigationTransitionStart::GlobalFade {
-                target,
-                stop_screen_sfx,
-            } => {
-                self.start_global_fade(target, stop_screen_sfx);
+            NavigationTransitionStart::GlobalFade { target } => {
+                self.start_global_fade(target);
             }
         }
     }
 
     fn start_actor_fade(&mut self, from: CurrentScreen, target: CurrentScreen) {
         debug!("Starting actor-only fade out to screen: {target:?}");
-        apply_actor_fade_out_transition(
-            &mut self.state.shell,
-            from,
-            target,
-            select_color::exit_anim_duration(),
-            select_profile::exit_anim_duration(),
-        );
+        if from == CurrentScreen::Menu {
+            self.state.shell.transition = self.state.screens.menu_state.actor_exit(target);
+        } else if let Some(duration) = self.options_transition_seconds(from) {
+            self.state.shell.transition = TransitionState::ActorsFadeOut {
+                elapsed: 0.0,
+                duration,
+                target,
+            };
+        } else {
+            let duration = (self.state.screens.transitions.actor_exit_seconds)(from);
+            apply_actor_fade_out_transition(&mut self.state.shell, target, duration);
+        }
+        if let Some(sound) = (self.state.screens.transitions.exit_sound)(from, target) {
+            self.ui_sfx.play(&mut self.audio, sound);
+        }
         self.sync_gameplay_input_capture();
     }
 
-    fn start_global_fade(&mut self, target: CurrentScreen, stop_screen_sfx: bool) {
+    fn apply_selected_actor_entry(&mut self, target: CurrentScreen) {
+        if target == CurrentScreen::Menu {
+            self.state.shell.transition = self.state.screens.menu_state.actor_entry();
+        } else if let Some(duration) = self.options_transition_seconds(target) {
+            self.state.shell.transition = TransitionState::ActorsFadeIn {
+                elapsed: 0.0,
+                duration,
+            };
+        } else {
+            let duration = (self.state.screens.transitions.actor_entry_seconds)(target);
+            apply_actor_entry_transition(&mut self.state.shell, duration);
+        }
+        if let Some(sound) = (self.state.screens.transitions.entry_sound)(target) {
+            self.ui_sfx.play(&mut self.audio, sound);
+        }
+    }
+
+    fn start_global_fade(&mut self, target: CurrentScreen) {
         debug!("Starting global fade out to screen: {target:?}");
-        if stop_screen_sfx {
+        let current = self.state.screens.current_screen;
+        if !current.is_play()
+            && (self.state.screens.transitions.stop_screen_sfx_on_exit)(current, target)
+        {
             self.audio.stop_screen_sfx();
         }
-        let (_, out_duration) =
-            self.get_out_transition_for_route(self.state.screens.current_screen, target);
+        let (_, out_duration) = self.get_out_transition_for_route(current, target);
+        let screens = &self.state.screens;
+        let outro = if current == CurrentScreen::Gameplay && target == CurrentScreen::Evaluation {
+            screens.gameplay_state.as_ref().and_then(|stage| {
+                screens.stage_presentation.gameplay_outro(deadsync_theme::stage::StageOutroView {
+                    failed: stage.all_joined_players_failed(),
+                    simfile: &stage.song().simfile_path,
+                    authored_transition: stage.stage.song_lua.is_some(),
+                })
+            })
+        } else {
+            None
+        };
+        let out_duration = outro.as_ref().map_or(out_duration, |outro| {
+            if let Some(cue) = outro.cue() {
+                self.ui_sfx.play_cue(&mut self.audio, cue);
+            }
+            let duration = out_duration.max(outro.duration());
+            debug!("Theme gameplay outro for {duration:.2} s");
+            duration
+        });
+        self.state.screens.gameplay_outro = outro;
+        if let Some(sound) = (self.state.screens.transitions.exit_sound)(current, target) {
+            self.ui_sfx.play(&mut self.audio, sound);
+        }
         apply_global_fade_out_transition(&mut self.state.shell, target, out_duration);
         self.sync_gameplay_input_capture();
     }
@@ -410,7 +566,7 @@ impl App {
         match completion_plan.effect {
             FadeCompletionEffect::Shutdown => {
                 if let Err(e) = deadlib_platform::power::shutdown_host() {
-                    log::warn!("host shutdown failed; exiting application only: {e}");
+                    deadlib_log::warn!("host shutdown failed; exiting application only: {e}");
                 }
                 event_loop.exit();
                 return;
@@ -433,10 +589,14 @@ impl App {
         }
 
         let (_, in_duration) = self.get_in_transition_for_screen(target);
-        apply_global_entry_transition(&mut self.state.shell, prev, target, in_duration);
+        let skip_entry_fade = (self.state.screens.transitions.skip_entry_fade)(prev, target);
+        apply_global_entry_transition(&mut self.state.shell, target, in_duration, skip_entry_fade);
         self.sync_gameplay_input_capture();
         deadlib_present::runtime::clear_all();
         self.run_commands(commands, event_loop);
+        if let Some(sound) = (self.state.screens.transitions.entry_sound)(target) {
+            self.ui_sfx.play(&mut self.audio, sound);
+        }
     }
 
     /// Application state changes for a completed global fade. The event-loop
@@ -464,11 +624,9 @@ impl App {
             self.state.gameplay_offset_save_prompt = None;
         }
         if target == CurrentScreen::SelectColor {
-            select_color::sync_runtime_view(
-                &mut self.state.screens.select_color_state,
-                crate::select_flow::runtime_view(),
-            );
-            select_color::on_enter(&mut self.state.screens.select_color_state);
+            let state = self.state.screens.select_color_mut();
+            select_color::sync_runtime_view(state, crate::select_flow::runtime_view());
+            select_color::on_enter(state);
         }
         if target == CurrentScreen::ArrowCloudLogin {
             self.enter_arrowcloud_login();
@@ -487,90 +645,105 @@ impl App {
         (self.state.screens.current_screen, commands)
     }
 
+    fn options_transition_seconds(&self, screen: CurrentScreen) -> Option<f32> {
+        (screen == CurrentScreen::Options && self.state.screens.system_options_presentation.is_some())
+            .then(|| self.state.screens.options_state.page_transition_seconds())
+    }
+
     pub(super) fn get_out_transition_for_route(
         &self,
         screen: CurrentScreen,
         target: CurrentScreen,
     ) -> (Vec<Actor>, f32) {
-        match screen {
-            CurrentScreen::Menu if target == CurrentScreen::Init => menu::cancel_transition(),
-            CurrentScreen::Menu => menu::out_transition(),
-            CurrentScreen::Gameplay => gameplay::out_transition(),
-            CurrentScreen::Practice => gameplay::out_transition(),
-            CurrentScreen::Options => options::out_transition(),
-            CurrentScreen::ContentBrowser => content_browser::out_transition(),
-            CurrentScreen::Credits => credits::out_transition(),
-            CurrentScreen::ManageLocalProfiles => manage_local_profiles::out_transition(),
-            CurrentScreen::Mappings => mappings::out_transition(),
-            CurrentScreen::TestLights => test_lights::out_transition(),
-            CurrentScreen::OverscanAdjustment => overscan_adjustment::out_transition(),
-            CurrentScreen::PlayerOptions => player_options::out_transition(),
-            CurrentScreen::SelectProfile => select_profile::out_transition(),
-            CurrentScreen::SelectColor => select_color::out_transition(),
-            CurrentScreen::ArrowCloudLogin => screens::arrowcloud_login::out_transition(),
-            CurrentScreen::GrooveStatsLogin => screens::groovestats_login::out_transition(),
-            CurrentScreen::SelectStyle => select_style::out_transition(),
-            CurrentScreen::SelectPlayMode => select_mode::out_transition(),
-            CurrentScreen::ProfileLoad => profile_load::out_transition(),
-            CurrentScreen::SelectMusic => select_music::out_transition(),
-            CurrentScreen::SelectCourse => select_course::out_transition(),
-            CurrentScreen::Sandbox => sandbox::out_transition(),
-            CurrentScreen::Init => init::out_transition(),
-            CurrentScreen::Evaluation => evaluation::out_transition(),
-            CurrentScreen::EvaluationSummary => evaluation_summary::out_transition(),
-            CurrentScreen::Initials => initials::out_transition(),
-            CurrentScreen::GameOver => gameover::out_transition(),
-            CurrentScreen::Input => input_screen::out_transition(),
-            CurrentScreen::ConfigurePads => screens::pad_config::out_transition(),
-            CurrentScreen::SmxAssignPads => screens::smx_assign::out_transition(),
+        if screen == CurrentScreen::Menu {
+            return self.state.screens.menu_state.exit_transition(target);
         }
+        if let Some(duration) = self.options_transition_seconds(screen) {
+            return (Vec::new(), duration);
+        }
+        if target == CurrentScreen::PlayerOptions
+            && matches!(
+                screen,
+                CurrentScreen::SelectMusic | CurrentScreen::SelectCourse
+            )
+            && let Some(duration) = self
+                .state
+                .screens
+                .wheel(screen)
+                .and_then(|selection| selection.player_options_exit_seconds())
+        {
+            return (Vec::new(), duration);
+        }
+        if screen == CurrentScreen::PlayerOptions
+            && let Some(options) = self.state.screens.player_options_state.as_ref()
+            && let Some(transition) = options.exit_transition(target)
+        {
+            return transition;
+        }
+        if screen == CurrentScreen::Evaluation
+            && let Some(exit) = &self.state.screens.evaluation_departure
+        {
+            return (Vec::new(), exit.duration);
+        }
+        let (actors, duration) = (self.state.screens.transitions.exit)(screen, target);
+        let duration = stage_exit_duration(screen).unwrap_or(duration);
+        (actors, duration)
     }
 
     pub(super) fn get_in_transition_for_screen(&self, screen: CurrentScreen) -> (Vec<Actor>, f32) {
-        match screen {
-            CurrentScreen::Menu => menu::in_transition(),
-            CurrentScreen::Gameplay => gameplay::in_transition(
-                self.state.screens.gameplay_state.as_ref(),
-                &self.asset_manager,
-                self.state.session.gameplay_restart_count > 0,
-                super::simply_love_visual_policy(&config::runtime::get()),
-            ),
-            CurrentScreen::Practice => gameplay::in_transition(
-                self.state
-                    .screens
-                    .practice_state
-                    .as_ref()
-                    .map(|state| &state.gameplay),
-                &self.asset_manager,
-                false,
-                super::simply_love_visual_policy(&config::runtime::get()),
-            ),
-            CurrentScreen::Options => options::in_transition(),
-            CurrentScreen::ContentBrowser => content_browser::in_transition(),
-            CurrentScreen::Credits => credits::in_transition(),
-            CurrentScreen::ManageLocalProfiles => manage_local_profiles::in_transition(),
-            CurrentScreen::Mappings => mappings::in_transition(),
-            CurrentScreen::TestLights => test_lights::in_transition(),
-            CurrentScreen::OverscanAdjustment => overscan_adjustment::in_transition(),
-            CurrentScreen::PlayerOptions => player_options::in_transition(),
-            CurrentScreen::SelectProfile => select_profile::in_transition(),
-            CurrentScreen::SelectColor => select_color::in_transition(),
-            CurrentScreen::ArrowCloudLogin => screens::arrowcloud_login::in_transition(),
-            CurrentScreen::GrooveStatsLogin => screens::groovestats_login::in_transition(),
-            CurrentScreen::SelectStyle => select_style::in_transition(),
-            CurrentScreen::SelectPlayMode => select_mode::in_transition(),
-            CurrentScreen::ProfileLoad => profile_load::in_transition(),
-            CurrentScreen::SelectMusic => select_music::in_transition(),
-            CurrentScreen::SelectCourse => select_course::in_transition(),
-            CurrentScreen::Sandbox => sandbox::in_transition(),
-            CurrentScreen::Evaluation => evaluation::in_transition(),
-            CurrentScreen::EvaluationSummary => evaluation_summary::in_transition(),
-            CurrentScreen::Initials => initials::in_transition(),
-            CurrentScreen::GameOver => gameover::in_transition(),
-            CurrentScreen::Input => input_screen::in_transition(),
-            CurrentScreen::ConfigurePads => screens::pad_config::in_transition(),
-            CurrentScreen::SmxAssignPads => screens::smx_assign::in_transition(),
-            CurrentScreen::Init => (vec![], 0.0),
+        if screen == CurrentScreen::Menu {
+            return self.state.screens.menu_state.entry_transition();
         }
+        if let Some(duration) = self.options_transition_seconds(screen) {
+            return (Vec::new(), duration);
+        }
+        if screen == CurrentScreen::PlayerOptions
+            && let Some(options) = self.state.screens.player_options_state.as_ref()
+            && let Some(transition) = options.entry_transition()
+        {
+            return transition;
+        }
+        let play = if screen == CurrentScreen::Gameplay {
+            Some((
+                self.state.screens.gameplay_state.as_ref(),
+                self.state.session.gameplay_restart_count > 0,
+            ))
+        } else if screen == CurrentScreen::Practice {
+            Some((
+                self.state.screens.practice_state.as_ref().map(|state| &state.gameplay),
+                false,
+            ))
+        } else {
+            None
+        };
+        let restarting = play.is_some_and(|(_, restart)| restart);
+        let duration = stage_entry_duration(screen, restarting);
+        if screen == CurrentScreen::Gameplay
+            && let Some(actors) = self.state.screens.stage_presentation.gameplay_entry(
+                restarting,
+                play.is_some_and(|(gameplay, _)| gameplay.is_some()),
+            )
+        {
+            let duration = self
+                .state
+                .screens
+                .stage_presentation
+                .gameplay_entry_seconds(restarting)
+                .or(duration)
+                .expect("gameplay entry uses the stage clock");
+            return (actors, duration);
+        }
+        let (actors, visual_duration) = if let Some((gameplay, restart)) = play {
+            if let Some(state) = gameplay {
+                state.presentation.entry(
+                    &state.stage, &state.lobby_session, &self.asset_manager, restart, &config::runtime::get(),
+                )
+            } else {
+                (deadsync_assets::gameplay_presentation::loading_cover(), 0.0)
+            }
+        } else {
+            (self.state.screens.transitions.entry)(screen)
+        };
+        (actors, duration.unwrap_or(visual_duration))
     }
 }

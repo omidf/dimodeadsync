@@ -5,17 +5,18 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
+deadlib-collection = { path = "../deadlib-collection" }
 deadsync-core = { path = "../deadsync-core" }
-deadsync-gameplay = { path = "../deadsync-gameplay" }
-deadsync-input = { path = "../deadsync-input" }
-deadlib-input-native = { path = "../deadlib-input-native" }
-deadsync-rules = { path = "../deadsync-rules" }
-deadsync-score = { path = "../deadsync-score" }
 deadlib-platform = { path = "../deadlib-platform" }
-hashbrown = "0.17.1"
-image = { version = "0.25.10", default-features = false, features = ["gif"] }
-log = "0.4.34"
+deadlib-image-io = { path = "../deadlib-image-io" }
+# Keep Cargo updates on the workspace's HID adapter for the SDK.
+hidapi = { version = "=2.6.7", default-features = false }
+deadlib-log = { path = "../deadlib-log" }
 rustmaniax-sdk = "2.1.1"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["gif"] }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

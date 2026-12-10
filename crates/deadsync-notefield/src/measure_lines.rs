@@ -7,7 +7,7 @@ use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::timing::{
     DelaySegment, ScrollSegment, StopSegment, TimeSignatureSegment, default_time_signature,
 };
-use deadsync_theme::NotefieldHudStyle;
+use deadsync_core::hud_style::NotefieldHudStyle;
 use std::ops::Range;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeasureLineMode {
@@ -771,7 +771,7 @@ mod tests {
     use crate::{AccelYParams, ScrollTravelRequest, scroll_travel};
     use deadlib_present::actors::{FlatDraw, FlatSprite};
     use deadsync_rules::timing::{TimingData, TimingSegments};
-    use deadsync_theme::{
+    use deadsync_core::hud_style::{
         ColumnCueStyle, ColumnFlashLayoutStyle, ColumnFlashStyle, ComboFeedbackStyle,
         CounterHudStyle, ErrorBarLayers, ErrorBarPalette, ErrorBarStyle, JudgmentFeedbackStyle,
         MiniIndicatorStyle,
@@ -779,6 +779,7 @@ mod tests {
 
     fn style() -> NotefieldHudStyle {
         NotefieldHudStyle {
+            field_feedback: None,
             judgment_normal_y: -30.0,
             judgment_reverse_y: 30.0,
             combo_normal_y: 30.0,
@@ -1011,6 +1012,7 @@ mod tests {
             screen_height: 480.0,
             note_count_stats: &[],
             arrow_effect_time_s: 0.0,
+            tipsy_time_s: None,
             lane_tipsy: 0.0,
             lane_tipsy_offset: 0.0,
             lane_tipsy_speed: 0.0,
@@ -1115,6 +1117,7 @@ mod tests {
                     crate::fill_gameplay_lane_effects(
                         &visual,
                         arrow_time,
+                        1.0,
                         4,
                         &mut [crate::VisualEffectParams::default(); 4],
                         &mut lane_offsets,
@@ -1289,6 +1292,7 @@ mod tests {
             screen_height: 480.0,
             note_count_stats: &[],
             arrow_effect_time_s: 0.0,
+            tipsy_time_s: None,
             lane_tipsy: 0.0,
             lane_tipsy_offset: 0.0,
             lane_tipsy_speed: 0.0,

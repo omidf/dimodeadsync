@@ -32,47 +32,19 @@ impl<'a> BitReader<'a> {
     pub fn remaining(&self) -> usize {
         self.end - self.position
     }
-    /// Peeks a five-bit prefix, padding unavailable low bits with zero.
+    /// Looks ahead in the physical buffer for a Huffman table lookup.
+    /// The eventual skip or read still checks the logical part2_3 boundary.
+    /// Bits beyond that boundary cannot change a complete prefix code.
     #[inline(always)]
-    pub(crate) fn peek5(&self) -> usize {
-        let available = self.remaining();
+    pub(crate) fn huffman_prefix(&self) -> usize {
         let start = self.position >> 3;
         let offset = (self.position & 7) as u32;
-        if available >= 5 {
-            return if offset <= 3 {
-                usize::from(self.data[start] >> (3 - offset)) & 31
-            } else {
-                usize::from(
-                    u16::from_be_bytes([self.data[start], self.data[start + 1]]) >> (11 - offset),
-                ) & 31
-            };
-        }
-        if available == 0 {
-            return 0;
-        }
-        let available = available as u32;
-        let mut window = u16::from(self.data[start]) << 8;
-        if offset + available > 8 {
-            window |= u16::from(self.data[start + 1]);
-        }
-        let prefix = usize::from(window >> (11 - offset)) & 31;
-        prefix & (31 << (5 - available))
-    }
-    /// Peeks eight bits, padding unavailable low bits with zero.
-    #[inline(always)]
-    pub(crate) fn peek8(&self) -> usize {
-        let available = self.remaining().min(8);
-        if available == 0 {
-            return 0;
-        }
-        let start = self.position >> 3;
-        let offset = (self.position & 7) as u32;
-        let word = u16::from_be_bytes([
-            self.data[start],
-            self.data.get(start + 1).copied().unwrap_or(0),
-        ]);
-        let prefix = usize::from(word >> (8 - offset)) & 255;
-        prefix & (255 << (8 - available))
+        let word = match &self.data[start..] {
+            [a, b, ..] => u16::from_be_bytes([*a, *b]),
+            [a] => u16::from(*a) << 8,
+            [] => 0,
+        };
+        usize::from((word >> (8 - offset)) as u8)
     }
     pub fn read(&mut self, width: u32) -> Result<u32, Error> {
         if width > 32 {
@@ -86,6 +58,14 @@ impl<'a> BitReader<'a> {
         }
         let count = (self.position & 7) as u32 + width;
         let start = self.position >> 3;
+        // Most granule fields have another eight physical bytes available.
+        // Read one full word and extract directly, even across byte boundaries.
+        // The logical bit limit has already been checked above.
+        if self.data.len() - start >= 8 {
+            let word = u64::from_be_bytes(self.data[start..start + 8].try_into().unwrap());
+            self.position += width as usize;
+            return Ok(((word >> (64 - count)) as u32) & (u32::MAX >> (32 - width)));
+        }
         let source = &self.data[start..start + count.div_ceil(8) as usize];
         // A field spans at most five bytes. Fixed-size loads replace the
         // byte-at-a-time extraction loop, including unaligned 32-bit fields.
@@ -165,39 +145,56 @@ mod tests {
     use super::BitReader;
 
     #[test]
-    fn eight_bit_prefixes_preserve_every_two_byte_pattern_and_bound() {
-        assert_eq!(BitReader::new(&[]).peek8(), 0);
-        for word in 0..=u16::MAX {
-            let bytes = word.to_be_bytes();
-            for start in 0..=16 {
-                for available in 0..=16 - start {
-                    let bits = BitReader::bounded(&bytes, start, available).unwrap();
-                    let mut expected = 0;
-                    for n in 0..available.min(8) {
-                        expected |=
-                            usize::from((bytes[(start + n) / 8] >> (7 - (start + n) % 8)) & 1)
-                                << (7 - n);
+    fn reads_preserve_unaligned_fields_and_bounded_truncation() {
+        for len in 1..=24 {
+            let data: Vec<u8> = (0..len)
+                .map(|n| (n as u8).wrapping_mul(71) ^ (n as u8).rotate_left(3) ^ 0xa5)
+                .collect();
+            for start in 0..=len * 8 {
+                for remaining in [len * 8 - start, (len * 8 - start) / 2] {
+                    for width in 0..=33u32 {
+                        let mut reader = BitReader::bounded(&data, start, remaining).unwrap();
+                        let expected = if width > 32 {
+                            Err(crate::Error::Invalid("bit field width"))
+                        } else if width as usize > remaining {
+                            Err(crate::Error::Truncated)
+                        } else {
+                            let mut value = 0u32;
+                            for bit in start..start + width as usize {
+                                value =
+                                    (value << 1) | u32::from((data[bit / 8] >> (7 - bit % 8)) & 1);
+                            }
+                            Ok(value)
+                        };
+                        let result = reader.read(width);
+                        assert_eq!(
+                            result, expected,
+                            "len={len} start={start} remaining={remaining} width={width}"
+                        );
+                        assert_eq!(
+                            reader.position(),
+                            start + width as usize * usize::from(result.is_ok()),
+                        );
                     }
-                    assert_eq!(bits.peek8(), expected);
                 }
             }
         }
     }
 
     #[test]
-    fn padded_prefixes_preserve_every_two_byte_pattern_and_short_bound() {
-        assert_eq!(BitReader::new(&[]).peek5(), 0);
+    fn huffman_lookahead_preserves_every_two_byte_pattern_without_consuming_bits() {
+        assert_eq!(BitReader::new(&[]).huffman_prefix(), 0);
         for word in 0..=u16::MAX {
             let bytes = word.to_be_bytes();
             for start in 0..=16 {
-                for available in 0..=5.min(16 - start) {
+                let mut expected = 0;
+                for n in 0..(16 - start).min(8) {
+                    let bit = start + n;
+                    expected |= usize::from((bytes[bit / 8] >> (7 - bit % 8)) & 1) << (7 - n);
+                }
+                for available in 0..=16 - start {
                     let bits = BitReader::bounded(&bytes, start, available).unwrap();
-                    let mut expected = 0;
-                    for n in 0..available {
-                        let bit = start + n;
-                        expected |= usize::from((bytes[bit / 8] >> (7 - bit % 8)) & 1) << (4 - n);
-                    }
-                    assert_eq!(bits.peek5(), expected);
+                    assert_eq!(bits.huffman_prefix(), expected);
                     assert_eq!(bits.position(), start);
                     assert_eq!(bits.remaining(), available);
                 }

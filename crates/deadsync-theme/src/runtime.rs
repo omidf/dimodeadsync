@@ -1,3 +1,4 @@
+use crate::UiCue;
 use std::path::PathBuf;
 
 /// Audio-backend-neutral music segment selected by a concrete theme.
@@ -20,11 +21,12 @@ impl Default for AudioCut {
     }
 }
 
-/// Audio work requested by a concrete theme and executed by the shell.
+/// Presentation audio work executed by the shell.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AudioRequest {
     /// Plays a cue from the theme's prepared fixed sound catalogue.
     PlaySfx(&'static str),
+    PlayUiCue(UiCue),
     /// Plays a prepared filesystem-selected effect, stopped with its owning screen.
     PlayScreenSfxPath(PathBuf),
     PlayMusic {
@@ -133,66 +135,37 @@ pub enum RendererChoice {
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
     Vulkan,
     #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-    VulkanWgpu,
+    VulkanPreview,
     #[cfg(target_os = "macos")]
     Metal,
     #[cfg(target_os = "macos")]
-    MetalWgpu,
+    MetalPreview,
     #[default]
     OpenGl,
-    OpenGlWgpu,
+    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+    OpenGlPreview,
+    #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+    DirectXPreview,
     Software,
-    #[cfg(target_os = "windows")]
-    DirectX,
 }
 
 impl RendererChoice {
-    #[cfg(all(
-        target_os = "windows",
-        not(target_vendor = "win7"),
-        not(target_pointer_width = "32")
-    ))]
     pub const ALL: &'static [Self] = &[
         Self::OpenGl,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        Self::OpenGlPreview,
+        #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+        Self::DirectXPreview,
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
         Self::Vulkan,
-        Self::DirectX,
-        Self::OpenGlWgpu,
-        Self::VulkanWgpu,
-        Self::Software,
-    ];
-    #[cfg(all(
-        target_os = "windows",
-        any(target_vendor = "win7", target_pointer_width = "32")
-    ))]
-    pub const ALL: &'static [Self] = &[
-        Self::OpenGl,
-        Self::DirectX,
-        Self::OpenGlWgpu,
-        Self::Software,
-    ];
-    #[cfg(all(target_os = "macos", not(target_pointer_width = "32")))]
-    pub const ALL: &'static [Self] = &[
-        Self::OpenGl,
-        Self::Vulkan,
+        #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+        Self::VulkanPreview,
+        #[cfg(target_os = "macos")]
         Self::Metal,
-        Self::MetalWgpu,
-        Self::OpenGlWgpu,
-        Self::VulkanWgpu,
+        #[cfg(target_os = "macos")]
+        Self::MetalPreview,
         Self::Software,
     ];
-    #[cfg(all(
-        not(any(target_os = "windows", target_os = "macos")),
-        not(target_pointer_width = "32")
-    ))]
-    pub const ALL: &'static [Self] = &[
-        Self::OpenGl,
-        Self::Vulkan,
-        Self::OpenGlWgpu,
-        Self::VulkanWgpu,
-        Self::Software,
-    ];
-    #[cfg(all(not(target_os = "windows"), target_pointer_width = "32"))]
-    pub const ALL: &'static [Self] = &[Self::OpenGl, Self::OpenGlWgpu, Self::Software];
 
     #[inline(always)]
     #[must_use]
@@ -319,6 +292,62 @@ pub struct GraphicsRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderer_choices_match_native_configuration() {
+        use RendererChoice::*;
+        assert_eq!(RendererChoice::ALL.first(), Some(&OpenGl));
+        assert_eq!(RendererChoice::ALL.last(), Some(&Software));
+        for (index, choice) in RendererChoice::ALL.iter().copied().enumerate() {
+            assert_eq!(RendererChoice::from_choice(index), choice);
+            assert_eq!(choice.choice_index(), index);
+        }
+        #[cfg(all(
+            target_os = "linux",
+            not(target_pointer_width = "32"),
+            not(target_vendor = "win7")
+        ))]
+        assert_eq!(
+            RendererChoice::ALL,
+            &[OpenGl, Vulkan, VulkanPreview, Software]
+        );
+        #[cfg(all(
+            target_os = "windows",
+            not(target_pointer_width = "32"),
+            not(target_vendor = "win7")
+        ))]
+        assert_eq!(
+            RendererChoice::ALL,
+            &[
+                OpenGl,
+                OpenGlPreview,
+                DirectXPreview,
+                Vulkan,
+                VulkanPreview,
+                Software
+            ]
+        );
+        #[cfg(all(
+            target_os = "windows",
+            target_pointer_width = "32",
+            not(target_vendor = "win7")
+        ))]
+        assert_eq!(
+            RendererChoice::ALL,
+            &[OpenGl, OpenGlPreview, DirectXPreview, Software]
+        );
+        #[cfg(all(target_os = "macos", not(target_pointer_width = "32")))]
+        assert_eq!(
+            RendererChoice::ALL,
+            &[OpenGl, Vulkan, VulkanPreview, Metal, MetalPreview, Software]
+        );
+        #[cfg(all(
+            not(target_os = "macos"),
+            not(all(target_os = "windows", not(target_vendor = "win7"))),
+            any(target_pointer_width = "32", target_vendor = "win7")
+        ))]
+        assert_eq!(RendererChoice::ALL, &[OpenGl, Software]);
+    }
 
     #[test]
     fn graphics_request_is_a_partial_update() {

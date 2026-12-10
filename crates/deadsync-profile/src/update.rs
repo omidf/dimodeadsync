@@ -12,7 +12,7 @@ use crate::{
     runtime_mark_heart_rate_devices_changed, runtime_mark_max_heart_rates_changed,
     runtime_session_side_guest, runtime_update_profile_for_side,
 };
-use chrono::Local;
+use deadlib_os::calendar::CivilDateTime;
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use std::path::Path;
 
@@ -45,6 +45,12 @@ pub fn update_last_played_for_side(
     });
 }
 
+/// Selecting a difficulty supersedes the previous chart hash while retaining
+/// the last song. Guest preferences remain available for the current session.
+pub fn update_preferred_difficulty_for_side(side: PlayerSide, style: PlayStyle, index: usize) {
+    profile_ini_update(side, |profile| profile.set_preferred_difficulty(style, index));
+}
+
 pub fn update_last_played_course_for_side(
     side: PlayerSide,
     style: PlayStyle,
@@ -66,7 +72,7 @@ pub fn add_stage_calories_for_side(side: PlayerSide, calories_burned: f32) {
         return;
     }
 
-    let today = Local::now().date_naive().to_string();
+    let today = CivilDateTime::local_now().date().to_string();
     profile_ini_update(side, |profile| {
         profile.add_stage_calories_for_day(&today, calories_burned);
         true

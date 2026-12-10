@@ -1,16 +1,16 @@
 use crate::act;
 use crate::color;
+use deadlib_hash::Xxh64;
 use deadlib_present::actors::Actor;
 use deadlib_present::space::{screen_height, screen_width};
 use deadlib_render_core::{TMeshCacheKey, TexturedMeshVertex};
 use deadsync_assets::noteskin::{self, build_model_geometry};
 use deadsync_notefield::noteskin_model_actor_from_draw_depth_sorted_affine_cached_geometry;
 use deadsync_noteskin::{ModelDrawState, ModelEffectMode};
-use glam::{Mat4 as Matrix4, Vec3 as Vector3};
+use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
-use twox_hash::XxHash64;
 
 const SQUARE_TEX: &str = "graphics/menu_bg_technique/square.png";
 const CIRCLE_FRAG_PATH: &str = "assets/graphics/menu_bg_technique/circlefrag_model.txt";
@@ -277,7 +277,7 @@ fn technique_assets() -> Option<&'static TechniqueAssets> {
         .get_or_init(|| match load_assets() {
             Ok(assets) => Some(assets),
             Err(err) => {
-                log::warn!("Failed to load technique background assets: {err}");
+                deadlib_log::warn!("Failed to load technique background assets: {err}");
                 None
             }
         })
@@ -380,7 +380,7 @@ fn technique_geom_cache_key(
     slot: &noteskin::SpriteSlot,
     vertex_count: usize,
 ) -> TMeshCacheKey {
-    let mut hasher = XxHash64::default();
+    let mut hasher = Xxh64::default();
     "deadsync-technique-bg-v1".hash(&mut hasher);
     path.hash(&mut hasher);
     index.hash(&mut hasher);
@@ -404,7 +404,7 @@ fn technique_view_proj(width: f32, height: f32) -> Matrix4 {
     let height = height.max(1.0);
     let theta = 45.0_f32.to_radians();
     let dist = (0.5 * width / theta.tan()).max(1.0);
-    let proj = glam::camera::rh::proj::opengl::frustum(
+    let proj = deadlib_math::Mat4::frustum_rh_gl(
         -0.5 * width / dist,
         0.5 * width / dist,
         -0.5 * height / dist,
@@ -416,7 +416,7 @@ fn technique_view_proj(width: f32, height: f32) -> Matrix4 {
     // the origin, unlike StepMania's top-left actor coordinates.
     let eye = Vector3::new(0.0, 0.0, dist);
     let target = Vector3::new(0.0, 0.0, 0.0);
-    proj * glam::camera::rh::view::look_at_mat4(eye, target, Vector3::new(0.0, 1.0, 0.0))
+    proj * deadlib_math::Mat4::look_at_rh(eye, target, Vector3::new(0.0, 1.0, 0.0))
 }
 
 fn random_xd(t: f64) -> f32 {
@@ -483,30 +483,28 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     #[ignore = "requires a GPU display; run alongside Technique's catalog regression"]
-    #[allow(deprecated)] // A hidden window exercises the real startup/upload/draw path.
     fn technique_arrow_renders_and_rotates() {
         use deadlib_present::{compose::build_screen_with_texture_context, space};
         use deadlib_render_core::{BackendType, PresentModePolicy};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
         crate::tests::init_paths();
         let metrics = space::Metrics::centered(854.0, 480.0);
         space::set_current_metrics(metrics);
         space::set_current_window_px(854, 480);
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("test event loop");
         let window = event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(854, 480)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(854, 480)),
             )
             .expect("hidden Technique window");
         let backend_kind = match std::env::var("DEADSYNC_TECHNIQUE_BACKEND").as_deref() {
             Ok("vulkan") => BackendType::Vulkan,
-            Ok("vulkan-wgpu") => BackendType::VulkanWgpu,
+            Ok("vulkan-paced") | Ok("vulkan-wgpu") => BackendType::preferred_vulkan(),
             Ok("opengl") | Err(_) => BackendType::OpenGL,
             Ok(name) => panic!("unknown Technique test backend: {name}"),
         };
@@ -528,6 +526,7 @@ mod tests {
                 fonts: &[],
                 textures: crate::resources::initial_texture_assets()
                     .filter(|asset| asset.path.starts_with("menu_bg_technique/")),
+                embedded_pngs: &[],
                 texture_needs_repeat_sampler: crate::resources::texture_needs_repeat_sampler,
             },
         )
@@ -551,10 +550,9 @@ mod tests {
                 backend
                     .draw(&frame, assets.textures(), false)
                     .expect("draw Technique background");
-                backend
-                    .capture_frame()
-                    .expect("capture Technique background")
-                    .save(std::path::PathBuf::from(dir).join(format!("technique-{elapsed}.png")))
+                let image = backend.capture_frame().expect("capture Technique background");
+                let path = std::path::PathBuf::from(dir).join(format!("technique-{elapsed}.png"));
+                deadlib_image_io::save_png(&path, &image)
                     .expect("save Technique capture");
             }
             actors.retain(|actor| match actor {

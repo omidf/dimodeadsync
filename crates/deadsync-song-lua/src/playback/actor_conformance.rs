@@ -1,10 +1,11 @@
 //! Read-only access to production actor math for native ITGmania fixtures.
 //!
-//! ITGmania serializes matrices by row while glam stores columns. The adapter
+//! ITGmania serializes matrices by row while the renderer stores columns. The adapter
 //! below transposes storage only; actor coordinates and projected positions are
 //! compared in ITGmania's logical top-left screen space without exemptions.
 
 use super::*;
+use deadlib_assets::AssetManager;
 
 #[derive(Clone, Copy, Debug)]
 pub struct EffectSample {
@@ -55,13 +56,10 @@ pub fn transform_state(state: SongLuaOverlayState, clock: [f32; 2]) -> SongLuaOv
 }
 
 #[must_use]
-pub fn vibration_magnitude(state: SongLuaOverlayState) -> [f32; 3] {
-    song_lua_overlay_vibrate_magnitude(state)
-}
-
-#[must_use]
 pub fn vibration_sample(mut position: [f32; 3], magnitude: [f32; 3], jitter: [f32; 3]) -> [f32; 3] {
-    song_lua_apply_vibration(&mut position, magnitude, jitter);
+    for axis in 0..3 {
+        position[axis] += magnitude[axis] * jitter[axis];
+    }
     position
 }
 
@@ -238,6 +236,20 @@ pub fn compose_overlay_states<S: NoteskinSlot + Clone>(
     screen: [f32; 2],
     clock: [f32; 2],
 ) -> Vec<SongLuaOverlayState> {
+    compose_layer_overlay_states(overlays, local_states, screen, clock, [SongLuaOverlayState::default(); 2])
+}
+
+/// Include the retained SongBackground/SongForeground parent and the layer's
+/// own captured parent. AFT contents keep the capture's texture-space boundary,
+/// as in the ordinary production layer builder.
+#[must_use]
+pub fn compose_layer_overlay_states<S: NoteskinSlot + Clone>(
+    overlays: &[SongLuaOverlayActor<S>],
+    local_states: &[SongLuaOverlayState],
+    screen: [f32; 2],
+    clock: [f32; 2],
+    parents: [SongLuaOverlayState; 2],
+) -> Vec<SongLuaOverlayState> {
     let mut out = Vec::with_capacity(overlays.len());
     song_lua_overlay_states_from_local_all_into(
         overlays,
@@ -279,21 +291,57 @@ pub fn compose_overlay_states<S: NoteskinSlot + Clone>(
             }
         }
     }
+    let parent = song_lua_layer_parent_state::<S>(parents[0], parents[1], screen, clock);
+    if parent != SongLuaOverlayState::default() {
+        for (index, state) in out.iter_mut().enumerate() {
+            if topology.aft_ancestors[index].get().is_none() {
+                *state = song_lua_layer_parent_state::<S>(parent, *state, screen, clock);
+            }
+        }
+    }
     out
 }
 
 /// Headless production overlay builder used by whole-song archives. Texture
-/// dimensions come from the normal registry populated during Lua compilation;
+/// dimensions come from the source image/movie or normal compilation registry;
 /// one transparent pixel buffer per compiled key is enough because actor
 /// composition consumes metadata and handles, not sampled pixels.
 pub struct WholeSongComposer {
     assets: AssetManager,
+    movie_dimensions: Option<crate::SongLuaMovieDimensionsProbe>,
     mesh_scratch: Vec<SongLuaProjectedMeshScratch>,
     topology: SongLuaOverlayTopologyIndex,
     manual: SongLuaManualScratch,
 }
 
 impl WholeSongComposer {
+    fn refresh_layout<S: NoteskinSlot + Clone>(&mut self, overlays: &[SongLuaOverlayActor<S>]) {
+        // The GPU shell refreshes live Sprite and AMV resources before composition.
+        // Headless playback owns its own registry; refresh current published keys
+        // at this shared entry point, including recorded and AFT-layer draws.
+        // This scans the current overlay slice; existing keys return immediately.
+        for overlay in overlays {
+            match &overlay.kind {
+                SongLuaOverlayKind::Sprite { texture_key, .. }
+                | SongLuaOverlayKind::ActorMultiVertex {
+                    texture_key: Some(texture_key), ..
+                } => queue_texture(&mut self.assets, texture_key, self.movie_dimensions),
+                _ => {}
+            }
+        }
+        if self.mesh_scratch.len() == overlays.len() {
+            self.topology.refresh_texture_bindings(overlays);
+            return;
+        }
+        self.topology.refresh_wrappers(overlays);
+        // A newly owned wrapper may gain or change its camera on later updates.
+        self.topology.dynamic_camera_scope = true;
+        self.manual.refresh_owners(overlays);
+        self.mesh_scratch.extend(song_lua_projected_mesh_scratch_for(
+            &overlays[self.mesh_scratch.len()..],
+        ));
+    }
+
     /// Read the actual resource identity bound by production composition.
     #[must_use]
     pub fn texture_key(&self, handle: deadlib_render_core::TextureHandle) -> &str {
@@ -328,45 +376,49 @@ impl WholeSongComposer {
     }
 
     #[must_use]
-    pub fn new<S: NoteskinSlot + Clone>(overlays: &[SongLuaOverlayActor<S>]) -> Self {
-        let mut assets = AssetManager::new();
+    pub fn new<S: NoteskinSlot + Clone>(
+        overlays: &[SongLuaOverlayActor<S>],
+        movie_dimensions: Option<crate::SongLuaMovieDimensionsProbe>,
+    ) -> Self {
+        let mut assets = AssetManager::<()>::new();
+        let mut queue = |key: &str| queue_texture(&mut assets, key, movie_dimensions);
         for overlay in overlays {
             match &overlay.kind {
-                SongLuaOverlayKind::Quad => queue_texture(&mut assets, &white_texture_key()),
+                SongLuaOverlayKind::Quad => queue(&white_texture_key()),
                 SongLuaOverlayKind::Sprite {
                     texture_key,
                     textures,
                     ..
                 } => {
-                    queue_texture(&mut assets, texture_key);
+                    queue(texture_key);
                     for texture in textures.iter() {
-                        queue_texture(&mut assets, &texture.key);
+                        queue(&texture.key);
                     }
                 }
                 SongLuaOverlayKind::ActorMultiVertex {
                     texture_key: Some(texture_key),
                     ..
-                } => queue_texture(&mut assets, texture_key),
+                } => queue(texture_key),
                 SongLuaOverlayKind::NoteskinActor { slots, .. } => {
                     for slot in slots.iter() {
-                        queue_texture(&mut assets, slot.texture_key_shared().as_ref());
+                        queue(slot.texture_key_shared().as_ref());
                         if let Some((key, _)) = slot.model_additive(0.0) {
-                            queue_texture(&mut assets, &key);
+                            queue(&key);
                         }
                         for key in slot
                             .model_texture_keys()
                             .iter()
                             .chain(slot.model_additive_keys())
                         {
-                            queue_texture(&mut assets, key);
+                            queue(key);
                         }
                     }
                 }
                 SongLuaOverlayKind::Model { layers } => {
                     for layer in layers.iter() {
-                        queue_texture(&mut assets, &layer.texture_key);
+                        queue(&layer.texture_key);
                         if let Some(key) = &layer.additive {
-                            queue_texture(&mut assets, key);
+                            queue(key);
                         }
                         for key in layer
                             .texture_frames
@@ -374,7 +426,7 @@ impl WholeSongComposer {
                             .chain(layer.additive_frames.iter())
                             .filter_map(|frame| frame.texture_key.as_ref())
                         {
-                            queue_texture(&mut assets, key);
+                            queue(key);
                         }
                     }
                 }
@@ -383,6 +435,7 @@ impl WholeSongComposer {
         }
         Self {
             assets,
+            movie_dimensions,
             mesh_scratch: song_lua_projected_mesh_scratch_for(overlays),
             topology: SongLuaOverlayTopologyIndex::new(overlays),
             manual: SongLuaManualScratch::new(overlays),
@@ -395,6 +448,7 @@ impl WholeSongComposer {
         overlays: &[SongLuaOverlayActor<S>],
         frames: &[SongLuaDrawFrame],
     ) {
+        self.refresh_layout(overlays);
         self.manual = SongLuaManualScratch::with_frames(overlays, Arc::from(frames));
     }
 
@@ -438,6 +492,7 @@ impl WholeSongComposer {
         &mut self, overlays: &[SongLuaOverlayActor<S>], local: &[SongLuaOverlayState],
         screen: [f32; 2], seconds: f32, beat: f32,
     ) -> Vec<deadlib_render_core::RenderFrame> {
+        self.refresh_layout(overlays);
         deadlib_present::space::set_current_metrics(deadlib_present::space::Metrics::centered(screen[0], screen[1]));
         let states = compose_overlay_states(overlays, local, screen, [seconds, beat]);
         let mut order = song_lua_overlay_order_cache_from(overlays, &[]);
@@ -446,8 +501,8 @@ impl WholeSongComposer {
         let mut actors = Vec::new();
         let mut targets = Vec::new();
         push_song_lua_layer_actors(&mut actors, &mut targets, overlays, &mut order,
-            &self.topology, local, &states, SongLuaOverlayState::default(), None,
-            &SongLuaScreenProxySources::default(), None, None, &self.assets,
+            &self.topology, local, &states, SongLuaOverlayState::default(), None, &mut Vec::new(),
+            None, &SongLuaScreenProxySources::default(), None, None, &self.assets,
             screen[0], screen[1], seconds, beat, seconds, &mut Vec::new(),
             &mut Vec::new(), &mut Vec::new(), &mut aft, &mut self.mesh_scratch,
             SONG_LUA_FOREGROUND_DEPTH);
@@ -464,6 +519,7 @@ impl WholeSongComposer {
         &mut self, overlays: &[SongLuaOverlayActor<S>], states: &[SongLuaOverlayState],
         screen: [f32; 2], seconds: f32, beat: f32, index: usize, simple: bool,
     ) -> Vec<(usize, deadlib_render_core::RenderFrame, [[[f32; 4]; 4]; 2])> {
+        self.refresh_layout(overlays);
         self.manual.begin_frame();
         let mut actors = Vec::new();
         let mut targets = Vec::new();
@@ -500,30 +556,32 @@ impl WholeSongComposer {
                     return None;
                 };
                 if !simple && !matches!(
-                    overlays[*overlay].kind,
+                    overlays[overlay].kind,
                     SongLuaOverlayKind::ActorMultiVertex { .. }
                         | SongLuaOverlayKind::Model { .. }
                         | SongLuaOverlayKind::NoteskinActor { .. }
                 ) {
                     return None;
                 }
-                let [_, view, space] = song_lua_model_camera(
-                    *camera,
-                    screen_width() / screen[0].max(1.0),
-                    screen_height() / screen[1].max(1.0),
-                );
-                Some((
-                    *overlay,
-                    deadlib_present::compose::build_screen_with_texture_context(
-                        &self.manual.banks[self.manual.bank][op].actors,
-                        [0.0; 4],
-                        &deadlib_present::space::Metrics::centered(screen[0], screen[1]),
-                        &font::FontMap::default(),
-                        seconds,
-                        self.assets.texture_context(),
-                    ),
-                    [matrix_rows(space), matrix_rows(view)],
-                ))
+                let slot = &self.manual.banks[self.manual.bank][op];
+                let viewport = slot.viewport;
+                let camera = SongLuaDrawCamera::from(camera).resolve_for(screen);
+                let metrics = deadlib_present::space::Metrics::centered(viewport[0], viewport[1]);
+                Some(deadlib_present::space::with_current_metrics(metrics, || {
+                    let [_, view, space] = song_lua_model_camera(camera, 1.0, 1.0);
+                    (
+                        overlay,
+                        deadlib_present::compose::build_screen_with_texture_context(
+                            &slot.actors,
+                            [0.0; 4],
+                            &metrics,
+                            &font::FontMap::default(),
+                            seconds,
+                            self.assets.texture_context(),
+                        ),
+                        [matrix_rows(space), matrix_rows(view)],
+                    )
+                }))
             })
             .collect()
     }
@@ -555,10 +613,14 @@ impl WholeSongComposer {
         beat: f32,
         screen_state: Option<SongLuaOverlayState>,
     ) -> deadlib_render_core::RenderFrame {
+        self.refresh_layout(overlays);
         deadlib_present::space::set_current_metrics(deadlib_present::space::Metrics::centered(
             screen[0], screen[1],
         ));
         let mut actors = Vec::new();
+        let camera_state =
+            song_lua_overlay_camera_state(overlays, states, overlays[index].parent_index)
+                .or(screen_state.filter(|state| state.fov.is_some()));
         if matches!(overlays[index].kind, SongLuaOverlayKind::AftSprite { .. }) {
             if let Some(target) = self.topology.aft_sprite_targets[index].get()
                 && let Some(size) = song_lua_aft_size(&overlays[target], states[target])
@@ -577,42 +639,20 @@ impl WholeSongComposer {
             {
                 actors.extend(built);
             }
-        } else if append_song_lua_multi_actor_overlay(
-            &mut actors,
-            &overlays[index],
-            states[index],
-            song_lua_overlay_camera_state(overlays, states, overlays[index].parent_index)
-                .or(screen_state.filter(|state| state.fov.is_some())),
-            &self.assets,
-            0,
-            screen[0],
-            screen[1],
-            seconds,
-            beat,
-            seconds,
-            self.mesh_scratch.get_mut(index),
-        )
-        .is_none()
-            && let Some(built) = build_song_lua_overlay_actor_with_scratch(
-                &overlays[index],
-                states[index],
-                song_lua_overlay_camera_state(overlays, states, overlays[index].parent_index)
-                    .or(screen_state.filter(|state| state.fov.is_some())),
-                &self.assets,
-                0,
-                screen[0],
-                screen[1],
-                seconds,
-                beat,
-                seconds,
-                self.topology.texture_handle(index),
-                self.mesh_scratch.get_mut(index),
-            )
-        {
-            actors.extend(built);
+        } else {
+            append_song_lua_overlay_output(
+                &mut actors, &overlays[index], states[index],
+                SongLuaDrawCamera::with_screen(camera_state, screen_state, [seconds, beat]),
+                &self.assets, 0, screen, [seconds, beat], seconds,
+                self.topology.texture_handle(index), self.mesh_scratch.get_mut(index),
+            );
         }
         let projection = screen_state.map_or(Matrix4::IDENTITY, |state| {
-            song_lua_screen_projection(state, screen, [seconds, beat])
+            if matches!(overlays[index].kind, SongLuaOverlayKind::AftSprite { .. }) {
+                song_lua_screen_projection(state, screen, [seconds, beat])
+            } else {
+                Matrix4::IDENTITY
+            }
         });
         deadlib_present::compose::build_passes(
             std::iter::once(ActorSegment::new(&actors).with_projection(&projection)),
@@ -683,20 +723,46 @@ impl WholeSongComposer {
     }
 }
 
-fn queue_texture(assets: &mut AssetManager, key: &str) {
+fn queue_texture(
+    assets: &mut AssetManager,
+    key: &str,
+    movie_dimensions: Option<crate::SongLuaMovieDimensionsProbe>,
+) {
     if assets.has_texture_key(key) {
         return;
     }
     // A live executable replay has not run the GPU preloader. Read the
-    // independent source image's logical size before reserving its handle;
+    // independent source image/movie's logical size before reserving its handle;
     // a 1px placeholder would overwrite the registry and shrink live sprites.
     let source_key = key.strip_suffix("#itg-model").unwrap_or(key);
-    let source_dims = image::image_dimensions(source_key).ok();
+    // Song assets can have a misleading extension. Use the same content-aware
+    // source dimensions as live Sprite loading before publishing the metadata.
+    let path = Path::new(source_key);
+    let source_dims = deadlib_assets::texture_source_size(path)
+        .ok()
+        .or_else(|| {
+            let probe = movie_dimensions?;
+            if crate::is_song_lua_video_path(path) {
+                probe(path).ok()
+            } else {
+                None
+            }
+        });
     let dims = source_dims.map(|(w,h)| deadlib_assets::TexMeta { w,h })
         .or_else(|| deadlib_assets::texture_dims(key));
     let width = dims.map_or(1, |dims| dims.w.max(1));
     let height = dims.map_or(1, |dims| dims.h.max(1));
-    assets.queue_texture_upload(key.to_owned(), image::RgbaImage::new(width, height));
+    assets.queue_texture_upload(key.to_owned(), deadlib_image::RgbaImage::new(width, height));
+}
+
+#[cfg(test)]
+playback_fixture_tests! {
+    #[path = "image_metadata_tests.rs"]
+    mod image_metadata_tests;
+    #[path = "movie_metadata_tests.rs"]
+    mod movie_metadata_tests;
+    #[path = "layer_parent_tests.rs"]
+    mod layer_parent_tests;
 }
 
 /// Wrap an already compiled primary fixture without selecting additional layers.

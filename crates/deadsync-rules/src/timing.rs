@@ -4,7 +4,7 @@ use deadsync_core::input::MAX_COLS;
 use deadsync_core::note::NoteType;
 use deadsync_core::song_time::normalized_song_rate;
 use deadsync_core::timing::{ROWS_PER_BEAT, beat_to_note_row, note_row_to_beat};
-use log::debug;
+use deadlib_log::debug;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -27,11 +27,7 @@ fn timing_ns_to_seconds(time_ns: TimingNs) -> f32 {
 
 #[inline(always)]
 fn timing_ns_delta_seconds(lhs: TimingNs, rhs: TimingNs) -> f32 {
-    // Even MIN..MAX fits u64. Round the exact magnitude once, then restore
-    // its sign instead of converting a software-emulated signed i128.
-    let magnitude = lhs.abs_diff(rhs) as f64;
-    let delta = if lhs < rhs { -magnitude } else { magnitude };
-    (delta * 1.0e-9) as f32
+    ((i128::from(lhs) - i128::from(rhs)) as f64 * 1.0e-9) as f32
 }
 
 #[inline(always)]
@@ -117,16 +113,25 @@ impl TimingProfileNs {
     #[inline(always)]
     #[must_use]
     pub fn from_profile_scaled(profile: &TimingProfile, seconds_per_second: f32) -> Self {
-        let rate = f64::from(normalized_song_rate(seconds_per_second));
-        // Validate the shared rate once. The cast already saturates at the
-        // former f64 clamp bounds, which round to -2^63 and 2^63.
-        let scale_window_ns =
-            |seconds: f32| (f64::from(seconds) * rate * 1_000_000_000.0).round() as TimingNs;
+        #[inline(always)]
+        fn scale_window_ns(seconds: f32, seconds_per_second: f32) -> TimingNs {
+            let seconds_per_second = if seconds_per_second.is_finite() && seconds_per_second > 0.0 {
+                seconds_per_second
+            } else {
+                1.0
+            };
+            let nanos = f64::from(seconds) * f64::from(seconds_per_second) * 1_000_000_000.0;
+            nanos.round().clamp((i64::MIN + 1) as f64, i64::MAX as f64) as TimingNs
+        }
 
         Self {
-            windows_ns: profile.windows_s.map(scale_window_ns),
-            fa_plus_window_ns: profile.fa_plus_window_s.map(scale_window_ns),
-            mine_window_ns: scale_window_ns(profile.mine_window_s),
+            windows_ns: profile
+                .windows_s
+                .map(|seconds| scale_window_ns(seconds, seconds_per_second)),
+            fa_plus_window_ns: profile
+                .fa_plus_window_s
+                .map(|seconds| scale_window_ns(seconds, seconds_per_second)),
+            mine_window_ns: scale_window_ns(profile.mine_window_s, seconds_per_second),
         }
     }
 }
@@ -239,6 +244,16 @@ pub struct TimeSignatureSegment {
     pub beat: f32,
     pub numerator: i32,
     pub denominator: i32,
+}
+
+impl TimeSignatureSegment {
+    /// ITGmania TimeSignatureSegment::GetNoteRowsPerMeasure.
+    #[must_use]
+    pub fn note_rows_per_measure(&self) -> i64 {
+        (i64::from(ROWS_PER_BEAT) * 4 * i64::from(self.numerator)
+            / i64::from(self.denominator.max(1)))
+        .max(1)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -371,6 +386,7 @@ pub struct TimingData {
     pause_rows_sorted: [bool; 2],
     scroll_prefix_sorted: bool,
     bpms_strictly_sorted: bool,
+    monotonic_row_times: bool,
     // Calibration is stored in real seconds for native helpers with explicit rates.
     global_offset_sec: f32,
     global_offset_rate: f32,
@@ -399,6 +415,7 @@ impl Default for TimingData {
             pause_rows_sorted: [false; 2],
             scroll_prefix_sorted: false,
             bpms_strictly_sorted: false,
+            monotonic_row_times: true,
             global_offset_sec: 0.0,
             global_offset_rate: 1.0,
             global_offset_ns: 0,
@@ -461,6 +478,72 @@ pub struct SongPositionCache {
     last_seconds: f32,
     beat_start_ns: TimingNs,
     global_offset_ns: TimingNs,
+}
+
+/// A checked interval of the native float clock between timing events.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeSongPositionSpan {
+    from_seconds: f32,
+    end_elapsed: f32,
+    offset: f32,
+    start_time: f32,
+    start_beat: f32,
+    bps: f32,
+}
+
+impl NativeSongPositionSpan {
+    #[inline]
+    #[must_use]
+    pub fn crossed_row_at(&self, seconds: f32) -> Option<i32> {
+        let elapsed = seconds + self.offset;
+        if seconds >= self.from_seconds && elapsed < self.end_elapsed {
+            let beat = self.start_beat + (elapsed - self.start_time) * self.bps;
+            Some((beat * ROWS_PER_BEAT as f32) as i32)
+        } else {
+            None
+        }
+    }
+
+    /// The latest verified time before `next_row` can be crossed in this span.
+    #[must_use]
+    pub fn crossed_row_quiet_until(&self, seconds: f32, next_row: i32) -> Option<f32> {
+        let first_row = next_row.max(0);
+        // CrossedRows truncates toward zero, so row zero can be reached from
+        // a negative beat as soon as the scaled position is greater than -1.
+        let cutoff_beat =
+            (if first_row == 0 { -1 } else { first_row }) as f32 / ROWS_PER_BEAT as f32;
+        self.quiet_until(seconds, cutoff_beat, |beat| {
+            ((beat * ROWS_PER_BEAT as f32) as i32) < first_row
+        })
+    }
+
+    fn quiet_until(
+        &self,
+        seconds: f32,
+        cutoff_beat: f32,
+        is_quiet: impl Fn(f32) -> bool,
+    ) -> Option<f32> {
+        if seconds < self.from_seconds {
+            return None;
+        }
+        let estimate = (self.start_time + (cutoff_beat - self.start_beat) / self.bps) - self.offset;
+        let probe = estimate.min(self.end_elapsed - self.offset).next_down();
+        // Verify the inverse with the native forward arithmetic. With a
+        // positive slope and no intervening event, the row can only advance.
+        let safe = |time: f32| {
+            let elapsed = time + self.offset;
+            time > seconds
+                && elapsed.is_finite()
+                && elapsed < self.end_elapsed
+                && is_quiet(self.start_beat + (elapsed - self.start_time) * self.bps)
+        };
+        if safe(probe) {
+            Some(probe)
+        } else {
+            let midpoint = seconds.midpoint(probe);
+            safe(midpoint).then_some(midpoint)
+        }
+    }
 }
 
 impl SongPositionCache {
@@ -637,7 +720,7 @@ fn sorted_timing_table<T: Clone>(values: &[T], beat: impl Fn(&T) -> f32) -> Arc<
     output
 }
 
-fn bpm_points(bpms: &[(f32, f32)], song_offset_ns: TimingNs) -> (Arc<[BpmPoint]>, f32, TimingNs) {
+fn bpm_points(bpms: &[(f32, f32)]) -> (Arc<[BpmPoint]>, f32) {
     let bpms = if bpms.is_empty() {
         &[(0.0, 60.0)]
     } else {
@@ -658,14 +741,7 @@ fn bpm_points(bpms: &[(f32, f32)], song_offset_ns: TimingNs) -> (Arc<[BpmPoint]>
             .expect("new BPM table must be uniquely owned")
             .sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap_or(Ordering::Less));
     }
-    let first = points[0];
-    let first_time = if first.beat > 0.0 && first.bpm > 0.0 {
-        (first.beat - 0.0).mul_add(60.0 / first.bpm, 0.0)
-    } else {
-        0.0
-    };
-    let beat0_offset_ns = timing_ns_add_seconds(song_offset_ns, first_time);
-    (points, max_bpm, beat0_offset_ns)
+    (points, max_bpm)
 }
 
 // Stop/delay tables are private and immutable. Validate row order at load,
@@ -713,7 +789,10 @@ impl TimingData {
         let song_offset_ns = timing_ns_from_seconds(song_offset_sec);
         let global_offset_ns = timing_ns_from_seconds(global_offset_sec);
 
-        let (bpms, max_bpm, beat0_offset_ns) = bpm_points(&segments.bpms, song_offset_ns);
+        let (bpms, max_bpm) = bpm_points(&segments.bpms);
+        // Seed conversions at beat zero before timing events. A row-zero
+        // delay advances the clock before the beat-zero note and any warp.
+        let beat0_offset_ns = song_offset_ns.saturating_neg().saturating_sub(global_offset_ns);
 
         // sorted_timing_table orders non-NaN beats. Row rounding and the
         // saturating float-to-int cast are monotonic, including infinities.
@@ -724,6 +803,19 @@ impl TimingData {
         ];
         let scroll_prefix_sorted = scrolls.windows(2).all(|pair| pair[0].beat <= pair[1].beat);
         let bpms_strictly_sorted = bpms.windows(2).all(|pair| pair[0].beat < pair[1].beat);
+        // Leave room for the signed row differences in the timing walk.
+        let usable_row = |beat: f32| {
+            beat.is_finite() && beat_to_note_row(beat).unsigned_abs() <= i32::MAX as u32 / 2
+        };
+        let positive_pause = |beat, duration: f32| {
+            usable_row(beat) && duration.is_finite() && duration >= 0.0
+        };
+        let monotonic_row_times = warps.is_empty()
+            && bpms.iter().all(|point| {
+                usable_row(point.beat) && point.bpm.is_finite() && point.bpm / 60.0 > 0.0
+            })
+            && stops.iter().all(|stop| positive_pause(stop.beat, stop.duration))
+            && delays.iter().all(|delay| positive_pause(delay.beat, delay.duration));
         let mut timing_with_stops = Self {
             row_to_beat: if row_to_beat.is_empty() {
                 Arc::default()
@@ -743,6 +835,7 @@ impl TimingData {
             pause_rows_sorted,
             scroll_prefix_sorted,
             bpms_strictly_sorted,
+            monotonic_row_times,
             global_offset_sec,
             global_offset_rate: 1.0,
             global_offset_ns,
@@ -751,11 +844,6 @@ impl TimingData {
             native_group_offset_sec: 0.0,
             max_bpm,
         };
-
-        // Only the first BPM's canonical time anchors conversions. Later
-        // event timestamps are never read by the timing state machine.
-        timing_with_stops.beat0_offset_ns =
-            timing_with_stops.get_time_for_beat_internal_ns(timing_with_stops.bpms[0].beat);
 
         timing_with_stops.rebuild_speed_runtime();
 
@@ -797,14 +885,18 @@ impl TimingData {
             let start = i64::from(beat_to_note_row(signature.beat));
             let end = self.time_signatures.get(index + 1)
                 .map_or(i64::MAX, |next| i64::from(beat_to_note_row(next.beat)));
-            let rows_per_measure = (192 * i64::from(signature.numerator)
-                / i64::from(signature.denominator.max(1))).max(1);
+            let rows_per_measure = signature.note_rows_per_measure();
             if i64::from(row) < end {
                 return (measure + (i64::from(row) - start) / rows_per_measure).max(0) as usize;
             }
             measure += (end - start + rows_per_measure - 1) / rows_per_measure;
         }
         measure.max(0) as usize
+    }
+
+    #[must_use]
+    pub fn time_signature_segments(&self) -> &[TimeSignatureSegment] {
+        &self.time_signatures
     }
 
     #[inline(always)]
@@ -920,8 +1012,25 @@ impl TimingData {
     #[inline(always)]
     #[must_use]
     pub fn cutoff_row_for_note_row(&self, cutoff_note_row: i32) -> usize {
-        self.row_to_beat
-            .partition_point(|beat| beat_to_note_row(*beat) < cutoff_note_row)
+        // In this range f32 represents the halfway point exactly. At a tie,
+        // an odd cutoff rounds down to the preceding (even) row.
+        if !(-8_388_607..=8_388_608).contains(&cutoff_note_row) {
+            return self
+                .row_to_beat
+                .partition_point(|&beat| beat_to_note_row(beat) < cutoff_note_row);
+        }
+        let halfway = cutoff_note_row as f32 - 0.5;
+        let limit = if cutoff_note_row & 1 == 0 {
+            halfway
+        } else {
+            halfway.next_up()
+        };
+        // NaN converts to row zero, so it sorts below a positive cutoff.
+        self.row_to_beat.partition_point(|&beat| {
+            (beat * ROWS_PER_BEAT as f32)
+                .partial_cmp(&limit)
+                .map_or(cutoff_note_row > 0, Ordering::is_lt)
+        })
     }
 
     #[must_use]
@@ -1000,6 +1109,93 @@ impl TimingData {
         }
         cache.last_seconds = seconds;
         self.song_position_from_elapsed_time(seconds, cache)
+    }
+
+    /// A cutoff query can skip through this time if `next_row` remains pending.
+    /// The projection is confined to the native cursor's current linear span.
+    #[must_use]
+    pub fn note_cutoff_quiet_until(
+        &self,
+        seconds: f32,
+        next_row: usize,
+        cache: &SongPositionCache,
+    ) -> Option<f32> {
+        let beat = self.get_beat_for_row(next_row)?;
+        if !beat.is_finite() {
+            return None;
+        }
+        let cutoff_beat = (beat_to_note_row(beat) as f32 + 0.5) / ROWS_PER_BEAT as f32;
+        self.native_song_position_span(seconds, cache)?
+            .quiet_until(seconds, cutoff_beat, |beat| {
+                self.cutoff_row_for_note_row(beat_to_note_row(beat)) <= next_row
+            })
+    }
+
+    /// Project from a native position query at `seconds` to the next timing event.
+    #[must_use]
+    pub fn native_song_position_span(
+        &self,
+        seconds: f32,
+        cache: &SongPositionCache,
+    ) -> Option<NativeSongPositionSpan> {
+        let offset = self.global_offset_rate * self.global_offset_sec;
+        let now = seconds + offset;
+        let start = cache.start;
+        let bps = self.bpm_at_start(&start) / 60.0;
+        if !now.is_finite()
+            || now.to_bits() != cache.last_seconds.to_bits()
+            || !cache.time.is_finite()
+            || !bps.is_finite()
+            || bps <= 0.0
+            || start.is_warping
+        {
+            return None;
+        }
+
+        let mut row = i32::MAX;
+        let mut event = TimingEvent::NotFound;
+        find_event(
+            &mut row,
+            &mut event,
+            start,
+            0.0,
+            false,
+            &self.bpms,
+            &self.warps,
+            &self.stops,
+            &self.delays,
+        );
+        let end = if event == TimingEvent::NotFound {
+            f32::INFINITY
+        } else {
+            cache.time + note_row_to_beat(row.checked_sub(start.last_row)?) / bps
+        };
+        // A cursor inside a pause retains the prior linear span.
+        if end.is_nan() || now >= end {
+            return None;
+        }
+
+        Some(NativeSongPositionSpan {
+            from_seconds: seconds,
+            end_elapsed: end,
+            offset,
+            start_time: cache.time,
+            start_beat: note_row_to_beat(start.last_row),
+            bps,
+        })
+    }
+
+    /// A skipped query can still be the previous timestamp for rewind detection.
+    pub fn reset_song_position_cache_on_rewind(
+        &self,
+        seconds: f32,
+        previous_seconds: f32,
+        cache: &mut SongPositionCache,
+    ) {
+        let offset = self.global_offset_rate * self.global_offset_sec;
+        if seconds + offset < previous_seconds + offset {
+            cache.reset(self);
+        }
     }
 
     fn song_position_from_elapsed_time(
@@ -1212,6 +1408,13 @@ impl TimingData {
             .saturating_sub(self.global_offset_ns)
     }
 
+    /// Whether the prepared timing events guarantee nondecreasing song times
+    /// for normal row-grid queries. Warps and unusual timing use direct probes.
+    #[must_use]
+    pub const fn row_times_are_monotonic(&self) -> bool {
+        self.monotonic_row_times
+    }
+
     /// Whether row-grid queries can resume the beat-time cursor without
     /// changing the result of independent conversions. The cursor recovers
     /// its BPM from the last event's quantized row; subrow or duplicate BPMs
@@ -1230,6 +1433,30 @@ impl TimingData {
             previous = Some(point.beat);
         }
         true
+    }
+
+    /// Whether the native float cursor can resume with the same BPM and
+    /// event order as a fresh lookup from the start of the song.
+    #[must_use]
+    pub fn supports_exact_song_position_cache(&self) -> bool {
+        self.supports_row_time_cache()
+            // The origin reads the BPM at beat zero before consuming events.
+            // Before the first BPM event, a resumed cursor must recover that same BPM.
+            && self.bpms.get(1).is_none_or(|point| point.beat > 0.0)
+            && self.bpms.iter().all(|point| point.bpm / 60.0 > 0.0)
+            && self.stops.iter().all(|stop| {
+                stop.beat.is_finite() && stop.duration.is_finite() && stop.duration >= 0.0
+            })
+            && self.delays.iter().all(|delay| {
+                delay.beat.is_finite() && delay.duration.is_finite() && delay.duration >= 0.0
+            })
+            && self.warps.iter().all(|warp| {
+                warp.beat.is_finite()
+                    && warp.length >= 0.0
+                    && (warp.beat + warp.length).is_finite()
+            })
+            && (-self.native_song_offset_sec - self.native_group_offset_sec).is_finite()
+            && (self.global_offset_rate * self.global_offset_sec).is_finite()
     }
 
     #[inline]
@@ -1805,6 +2032,13 @@ impl TimingData {
     }
 
     #[must_use]
+    pub fn displayed_beat_is_identity(&self) -> bool {
+        self.scroll_prefix.is_empty()
+            || matches!(self.scroll_prefix.as_ref(), [segment]
+                if segment.beat == 0.0 && segment.cum_displayed == 0.0 && segment.ratio == 1.0)
+    }
+
+    #[must_use]
     pub fn get_displayed_beat(&self, beat: f32) -> f32 {
         if self.scroll_prefix.is_empty() {
             return beat;
@@ -1988,7 +2222,7 @@ pub struct LiveTimingSnapshot {
     pub all: TimingStats,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub struct LiveTimingStats {
     all_sum_abs_ms: f32,
     all_sum_ms: f32,
@@ -2001,26 +2235,6 @@ pub struct LiveTimingStats {
     recent_sum_abs_ms: f32,
     recent_sum_ms: f32,
     recent_sum_sq_ms: f32,
-    recent_max_abs_ms: f32,
-}
-
-impl std::fmt::Debug for LiveTimingStats {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The maximum cache is derived state; retain the public diagnostic view.
-        f.debug_struct("LiveTimingStats")
-            .field("all_sum_abs_ms", &self.all_sum_abs_ms)
-            .field("all_sum_ms", &self.all_sum_ms)
-            .field("all_sum_sq_ms", &self.all_sum_sq_ms)
-            .field("all_max_abs_ms", &self.all_max_abs_ms)
-            .field("all_count", &self.all_count)
-            .field("recent_errors_ms", &self.recent_errors_ms)
-            .field("recent_next", &self.recent_next)
-            .field("recent_len", &self.recent_len)
-            .field("recent_sum_abs_ms", &self.recent_sum_abs_ms)
-            .field("recent_sum_ms", &self.recent_sum_ms)
-            .field("recent_sum_sq_ms", &self.recent_sum_sq_ms)
-            .finish()
-    }
 }
 
 impl Default for LiveTimingStats {
@@ -2037,7 +2251,6 @@ impl Default for LiveTimingStats {
             recent_sum_abs_ms: 0.0,
             recent_sum_ms: 0.0,
             recent_sum_sq_ms: 0.0,
-            recent_max_abs_ms: 0.0,
         }
     }
 }
@@ -2128,12 +2341,8 @@ pub fn record_live_timing_stats(stats: &mut LiveTimingStats, judgment: &Judgment
     stats.all_max_abs_ms = stats.all_max_abs_ms.max(abs);
     stats.all_count = stats.all_count.saturating_add(1);
 
-    // An incoming NaN cannot replace an evicted maximum.
-    let mut max_expired = false;
     if stats.recent_len == LIVE_TIMING_RECENT {
         let old = stats.recent_errors_ms[stats.recent_next];
-        max_expired =
-            old.abs() == stats.recent_max_abs_ms && (abs < stats.recent_max_abs_ms || abs.is_nan());
         stats.recent_sum_ms -= old;
         stats.recent_sum_abs_ms -= old.abs();
         stats.recent_sum_sq_ms = old.mul_add(-old, stats.recent_sum_sq_ms);
@@ -2141,14 +2350,6 @@ pub fn record_live_timing_stats(stats: &mut LiveTimingStats, judgment: &Judgment
         stats.recent_len += 1;
     }
     stats.recent_errors_ms[stats.recent_next] = e;
-    stats.recent_max_abs_ms = if max_expired {
-        stats
-            .recent_errors_ms
-            .iter()
-            .fold(0.0_f32, |max, value| max.max(value.abs()))
-    } else {
-        stats.recent_max_abs_ms.max(abs)
-    };
     stats.recent_sum_ms += e;
     stats.recent_sum_abs_ms += abs;
     stats.recent_sum_sq_ms += sq;
@@ -2158,13 +2359,17 @@ pub fn record_live_timing_stats(stats: &mut LiveTimingStats, judgment: &Judgment
 #[inline(always)]
 #[must_use]
 pub fn live_timing_stats_snapshot(stats: &LiveTimingStats) -> LiveTimingSnapshot {
+    let mut recent_max_abs = 0.0_f32;
+    for e in stats.recent_errors_ms.iter().take(stats.recent_len) {
+        recent_max_abs = recent_max_abs.max(e.abs());
+    }
     LiveTimingSnapshot {
         recent: stats_from_sums(
             stats.recent_len as u32,
             stats.recent_sum_ms,
             stats.recent_sum_abs_ms,
             stats.recent_sum_sq_ms,
-            stats.recent_max_abs_ms,
+            recent_max_abs,
         ),
         all: stats_from_sums(
             stats.all_count,
@@ -3593,6 +3798,42 @@ mod tests {
     }
 
     #[test]
+    fn cutoff_lookup_preserves_even_ties_nan_and_saturation() {
+        let cutoffs = [
+            i32::MIN,
+            -8_388_609,
+            -8_388_608,
+            -8_388_607,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            23,
+            24,
+            8_388_607,
+            8_388_608,
+            8_388_609,
+            i32::MAX,
+        ];
+        let mut beats = vec![f32::NEG_INFINITY, -0.0, f32::NAN, f32::INFINITY];
+        for cutoff in cutoffs {
+            let tie = ((f64::from(cutoff) - 0.5) / f64::from(ROWS_PER_BEAT)) as f32;
+            beats.extend([tie.next_down(), tie, tie.next_up()]);
+        }
+        beats.sort_by_key(|&beat| beat_to_note_row(beat));
+        let timing = TimingData::from_segments(0.0, 0.0, &TimingSegments::default(), &beats);
+        for cutoff in cutoffs {
+            let expected = beats.partition_point(|&beat| beat_to_note_row(beat) < cutoff);
+            assert_eq!(
+                timing.cutoff_row_for_note_row(cutoff),
+                expected,
+                "row {cutoff}"
+            );
+        }
+    }
+
+    #[test]
     fn speed_runtime_covers_every_segment_after_clones_and_offsets() {
         for count in [0, 1, 2, 32] {
             let speeds = (0..count)
@@ -4658,6 +4899,50 @@ mod tests {
         assert!(!timing.is_warp_at_beat(60.0));
         assert!(timing.is_warp_at_beat(60.125));
         assert!(!timing.is_judgable_at_beat(60.125));
+    }
+
+    #[test]
+    fn beat_zero_delay_precedes_a_chain_of_warps() {
+        let segments = TimingSegments {
+            bpms: vec![(0.0, 110.0)],
+            delays: [(0.0, 0.545455), (8.0, 0.272727), (16.0, 0.136364)]
+                .into_iter()
+                .map(|(beat, duration)| DelaySegment { beat, duration })
+                .collect(),
+            warps: [0.0, 8.0, 16.0]
+                .into_iter()
+                .map(|beat| WarpSegment { beat, length: 8.0 })
+                .collect(),
+            ..TimingSegments::default()
+        };
+        let timing = TimingData::from_segments(0.0, 0.0, &segments, &[]);
+        let mut info_cache = BeatInfoCache::new(&timing);
+        for (seconds, beat) in [(0.0, 0.0), (0.54, 0.0), (0.55, 8.0), (0.82, 16.0), (0.1, 0.0)] {
+            let info = timing.get_beat_info_from_time(seconds);
+            assert_eq!(info.beat, beat, "music time {seconds}s");
+            assert!(info.is_in_delay, "music time {seconds}s");
+            let cached = timing.get_beat_info_from_time_cached(seconds, &mut info_cache);
+            assert_eq!(cached.beat, beat, "cached music time {seconds}s");
+            assert!(cached.is_in_delay, "cached music time {seconds}s");
+        }
+
+        let mut beat_cache = BeatTimeCache::new(&timing);
+        for (beat, seconds) in [
+            (0.0, 0.545455),
+            (8.0, 0.818182),
+            (8.375, 0.818182),
+            (24.0, 0.954546),
+        ] {
+            let time = timing.get_time_for_beat_ns(beat);
+            assert!(
+                (timing_ns_to_seconds(time) - seconds).abs() < 0.000001,
+                "beat {beat}"
+            );
+            assert_eq!(
+                timing.get_time_for_beat_ns_cached(beat, &mut beat_cache),
+                time
+            );
+        }
     }
 
     #[test]

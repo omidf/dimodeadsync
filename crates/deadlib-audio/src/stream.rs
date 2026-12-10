@@ -12,15 +12,13 @@ mod stretch;
 use deadlib_audio_core::{MusicBlockTiming, MusicBlockWriter, normalized_music_rate};
 use deadlib_audio_decode as decode;
 use deadlib_audio_decode::resample::{
-    OUT_FRAMES_PER_CALL, PLANAR_INPUT_CAP_FRAMES, PlanarAccum, append_channel_mapped_i16,
-    apply_fade_envelope, drop_front_samples, resampler_params, saturating_i64_from_u64,
-    write_channel_mapped_i16, write_resampler_output,
+    PLANAR_INPUT_CAP_FRAMES, PlanarAccum, append_channel_mapped_i16, apply_fade_envelope,
+    drop_front_samples, saturating_i64_from_u64, write_channel_mapped_i16, write_resampler_output,
 };
+use deadlib_audio_resample::{OUTPUT_FRAMES as OUT_FRAMES_PER_CALL, Resampler, SINC_LEN};
 #[cfg(windows)]
 use deadlib_platform::windows_rt::{ThreadRole, boost_current_thread};
-use log::{debug, error, warn};
-use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
-use rubato::{Async, FixedAsync, Indexing, ResampleError, Resampler, ResamplerConstructionError};
+use deadlib_log::{debug, error, warn};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -71,46 +69,11 @@ const MAX_SFX_PREALLOC_SAMPLES: usize = 8 * 1024 * 1024;
 /// a rate like 1.0001 could activate SOLA without triggering rebuild).
 const RATE_EPS: f32 = 0.0005;
 
-fn new_resampler(
-    ratio: f64,
-    max_relative_ratio: f64,
-    channels: usize,
-) -> Result<Async<f32>, ResamplerConstructionError> {
-    Async::new_sinc(
-        ratio,
-        max_relative_ratio,
-        &resampler_params(),
-        OUT_FRAMES_PER_CALL,
-        channels,
-        FixedAsync::Output,
-    )
-}
-
-// Both packet data and EOF padding already own planar vectors. The adapter
-// borrows them directly; Indexing selects the live prefix without allocating
-// per-channel slice handles, including for layouts wider than 7.1.
-fn process_resampler(
-    resampler: &mut Async<f32>,
-    input: &[Vec<f32>],
-    input_offset: usize,
-    output: &mut [Vec<f32>],
-) -> Result<(usize, usize), ResampleError> {
-    let channels = resampler.nbr_channels();
-    let input_frames = input_offset + resampler.input_frames_next();
-    let input = SequentialSliceOfVecs::new(input, channels, input_frames)
-        .expect("planar input holds every requested frame after the offset");
-    let output_frames = resampler.output_frames_max();
-    let mut output = SequentialSliceOfVecs::new_mut(output, channels, output_frames)
-        .expect("resampler output allocation matches its channel and frame counts");
-    let indexing = Indexing::new().input_offset(input_offset);
-    resampler.process_into_buffer(&input, &mut output, Some(&indexing))
-}
-
 fn compat_lead_frames(ratio: f64) -> usize {
     // Rubato 0.16 obtained the sinc lookahead by requesting extra input before
-    // its first fixed-output block. Rubato 4 emits that lookahead as leading
-    // output instead, so trim the equivalent frames to preserve our alignment.
-    let half_sinc = resampler_params().sinc_len / 2;
+    // its first fixed-output block. Our resampler preserves the later
+    // Rubato behavior and emits that lookahead as leading output instead.
+    let half_sinc = SINC_LEN / 2;
     (half_sinc.saturating_sub(1) as f64 * ratio).round() as usize
 }
 
@@ -149,7 +112,21 @@ struct MusicControl {
     rate_bits: AtomicU32,
     preserve_pitch: AtomicBool,
     generation: AtomicU64,
+    completed: AtomicBool,
     wake: DecoderWake,
+}
+
+impl MusicControl {
+    fn complete(&self, writer: &MusicBlockWriter) {
+        // Pair this store/load with runtime's generation store/completed load.
+        // SeqCst prevents both sides from missing each other's publication:
+        // either this load sees the command, or the manager sees completion
+        // and joins before publishing readiness with the returned writer.
+        self.completed.store(true, Ordering::SeqCst);
+        if !self.stop_signal.load(Ordering::Acquire) {
+            writer.publish_generation_ready(self.generation.load(Ordering::SeqCst));
+        }
+    }
 }
 
 struct DecoderWake {
@@ -193,7 +170,7 @@ struct MusicBackpressure {
     transition_published: usize,
 }
 
-// Keep enough already-decoded audio to cover the measured Ogg + rubato rebuild
+// Keep enough already-decoded audio to cover the measured Ogg + sinc rebuild
 // after a live rate change. The producer then refills in roughly 100 ms batches;
 // the 700 ms pool still leaves about 200 ms of unpublished transition capacity.
 const MUSIC_LOW_WATER_MS: usize = 400;
@@ -291,23 +268,6 @@ impl MusicBackpressure {
         }
         self.transition_published = self.transition_published.saturating_add(1);
         if !self.transition_ready && self.transition_published >= self.transition_prefill_blocks {
-            writer.publish_generation_ready(generation);
-            self.transition_ready = true;
-            if !self.await_render_drain {
-                self.transition = false;
-            }
-        }
-    }
-
-    /// Releases a short initial/final stream that cannot reach the normal
-    /// transition prefill. A live generation transition still waits for its
-    /// render-side drain acknowledgement before entering steady pacing.
-    fn finish_generation(&mut self, writer: &MusicBlockWriter, generation: u64) {
-        if self.transition
-            && !self.transition_ready
-            && self.transition_published > 0
-            && generation == self.generation
-        {
             writer.publish_generation_ready(generation);
             self.transition_ready = true;
             if !self.await_render_drain {
@@ -469,6 +429,7 @@ pub fn spawn_music_decoder_thread(
         rate_bits: AtomicU32::new(rate.to_bits()),
         preserve_pitch: AtomicBool::new(preserve_pitch),
         generation: AtomicU64::new(context.generation),
+        completed: AtomicBool::new(false),
         wake: DecoderWake::new(),
     });
     let decoder_control = Arc::clone(&control);
@@ -486,7 +447,10 @@ pub fn spawn_music_decoder_thread(
         match result {
             Ok(Ok(())) => {}
             Ok(Err(err)) => error!("Music decoder thread failed: {err}"),
-            Err(_) => error!("Music decoder thread panicked; transport writer recovered."),
+            Err(_) => {
+                decoder_control.complete(&writer);
+                error!("Music decoder thread panicked; transport writer recovered.");
+            }
         }
         writer
     });
@@ -551,11 +515,42 @@ fn music_decoder_thread_loop(
     writer: &mut MusicBlockWriter,
     context: MusicDecodeContext,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut backpressure = MusicBackpressure::new(
+        context.output.sample_rate_hz,
+        writer.capacity_blocks(),
+        context.generation,
+    );
+    let result = decode_music_segments(
+        path,
+        cut,
+        looping,
+        control,
+        writer,
+        context,
+        &mut backpressure,
+    );
+    // Completion releases a short prefix or an empty pending generation even
+    // if no output block adopted its rate/pitch change. Preserve decode errors.
+    control.complete(writer);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_music_segments(
+    path: PathBuf,
+    cut: Cut,
+    looping: bool,
+    control: &MusicControl,
+    writer: &mut MusicBlockWriter,
+    context: MusicDecodeContext,
+    backpressure: &mut MusicBackpressure,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let MusicControl {
         stop_signal: stop,
         rate_bits,
         preserve_pitch,
         generation,
+        completed: _,
         wake: _,
     } = control;
     let opened = decode::open_file(&path, context.decode_options)?;
@@ -565,8 +560,6 @@ fn music_decoder_thread_loop(
 
     let out_ch = context.output.channels;
     let out_hz = context.output.sample_rate_hz;
-    let mut backpressure =
-        MusicBackpressure::new(out_hz, writer.capacity_blocks(), context.generation);
     let is_ogg_stream = matches!(&reader, decode::Reader::Ogg(_));
 
     debug!(
@@ -592,7 +585,7 @@ fn music_decoder_thread_loop(
                 cut.start_sec,
                 music_sec_per_frame,
                 control,
-                &mut backpressure,
+                backpressure,
             )?;
         }
     }
@@ -628,16 +621,20 @@ fn music_decoder_thread_loop(
 
         let start_frame_f = (cut.start_sec * f64::from(in_hz)).max(0.0);
         let start_floor = start_frame_f.floor() as u64;
-        // Lewton can fail on seeks that land inside the first few OGG pages.
-        // Decoding and dropping <1s from the start is cheap and avoids those
-        // false preview failures.
+        // Keep short Vorbis cuts on the sequential path from the stream start.
+        // This preserves the initial overlap history while bounding the extra
+        // preview decoding to less than one second.
         let bypass_seek = is_ogg_stream && start_floor < u64::from(in_hz);
         let mut seek_ok = false;
         let mut seek_start_frame = 0u64;
         if start_floor > 0 && !bypass_seek {
             let seek_frame =
                 start_floor.saturating_sub(deadlib_audio_core::ring::PREROLL_IN_FRAMES);
-            match reader.seek_frame(seek_frame) {
+            // Validate the audible target too: pre-roll can begin before a hole
+            // even when the requested cut lies inside unavailable audio.
+            match reader
+                .seek_frame_with_preroll(start_floor, deadlib_audio_core::ring::PREROLL_IN_FRAMES)
+            {
                 Ok(()) => {
                     seek_ok = true;
                     seek_start_frame = reader.current_frame();
@@ -660,7 +657,11 @@ fn music_decoder_thread_loop(
         } else {
             0
         };
-        let mut to_drop_in: u64 = if seek_ok { 0 } else { start_floor };
+        let first_input_frame = if seek_ok {
+            seek_start_frame
+        } else {
+            start_floor
+        };
         let fade_in_frames = secs_to_frames(cut.fade_in_sec, out_hz);
         let fade_out_frames = secs_to_frames(cut.fade_out_sec, out_hz);
         let mut frames_left_out: Option<u64> = if cut.length_sec.is_finite() {
@@ -691,54 +692,72 @@ fn music_decoder_thread_loop(
         let mut next_music_output_sec =
             music_output_start_sec(seek_ok, seek_start_frame, cut.start_sec, in_hz);
 
-        #[inline(always)]
-        fn cap_out_frames(
-            out_tmp: &mut Vec<i16>,
-            out_ch: usize,
-            frames_left_out: &mut Option<u64>,
-        ) -> bool {
-            if let Some(left) = frames_left_out {
-                let frames = out_tmp.len() / out_ch;
-                if *left == 0 {
-                    out_tmp.clear();
-                    return true;
-                }
-                if (frames as u64) > *left {
-                    out_tmp.truncate((*left as usize) * out_ch);
-                    *left = 0;
-                    return true;
-                }
-                *left -= frames as u64;
-            }
-            false
-        }
-
         out_tmp.clear();
         pkt_buf.clear();
+        let mut next_input_frame = if seek_ok { seek_start_frame } else { 0 };
+        let mut pending_packet_start = None;
+        // Only the unconfirmed remainder of one produced chunk is held in
+        // out_tmp. Keep its original timing when later input makes it playable.
+        let mut pending_output: Option<(f64, u64)> = None;
+        let mut stages_have_input = false;
 
         loop {
             if stop.load(Ordering::Acquire) {
                 break 'main_loop;
             }
-            let eof = !reader.read_dec_packet_into(&mut pkt_buf)?;
-            if eof {
-                pkt_buf.clear();
-                stages.finish();
+            let packet_start = if let Some(start) = pending_packet_start.take() {
+                // The old interval has drained. Recovered audio has its own
+                // overlap/filter history and starts at its verified source time.
+                stages.reset();
+                stages_have_input = false;
+                preroll_out_frames = 0;
+                next_music_output_sec = first_input_frame.max(start) as f64 / f64::from(in_hz);
+                Some(start)
+            } else {
+                reader.read_playback_packet_into(&mut pkt_buf)?
+            };
+            let eof = packet_start.is_none();
+            let boundary = packet_start
+                .filter(|&start| start != next_input_frame)
+                .map(|start| {
+                    // Retain the new packet while flushing only the healthy
+                    // interval. Its timestamp must not label buffered old PCM.
+                    pending_packet_start = Some(start);
+                    let end = next_input_frame;
+                    next_input_frame = start;
+                    end as f64 / f64::from(in_hz)
+                })
+                .or_else(|| {
+                    // A terminal tail may be declined without yielding a new
+                    // packet. Drain only through the last actual source PCM.
+                    (eof && reader.current_frame() > next_input_frame)
+                        .then_some(next_input_frame as f64 / f64::from(in_hz))
+                });
+            let draining = eof || boundary.is_some();
+            if draining {
+                // A seek can clamp directly to EOF. With no source input,
+                // resampler padding would invent both audio and a timing map.
+                if stages_have_input {
+                    stages.finish();
+                }
             } else if pkt_buf.is_empty() {
                 continue;
+            } else {
+                next_input_frame = packet_start.unwrap() + (pkt_buf.len() / in_ch) as u64;
             }
-            let mut slice = &pkt_buf[..];
-            if !eof && to_drop_in > 0 {
+            let mut slice = if draining { &[][..] } else { &pkt_buf[..] };
+            if !draining {
                 let pkt_frames = (pkt_buf.len() / in_ch) as u64;
+                // A source-clock jump can pass a cut which was being reached
+                // by decoding from zero. Drop by source position, not PCM count.
+                let to_drop_in = first_input_frame.saturating_sub(packet_start.unwrap());
                 if to_drop_in >= pkt_frames {
-                    to_drop_in -= pkt_frames;
                     continue;
                 }
                 let drop_samples = (to_drop_in as usize) * in_ch;
                 slice = &pkt_buf[drop_samples..];
-                to_drop_in = 0;
             }
-            if !eof {
+            if !draining {
                 // Load the generation before the settings it tags — see note above.
                 output_generation = generation.load(Ordering::Acquire);
                 let desired_rate = f32::from_bits(rate_bits.load(Ordering::Acquire));
@@ -749,15 +768,48 @@ fn music_decoder_thread_loop(
                 };
                 desired_rate = desired_rate.clamp(MIN_MUSIC_RATE, MAX_MUSIC_RATE);
                 let desired_pp = preserve_pitch.load(Ordering::Acquire);
-                if (desired_rate - current_rate_f32).abs() > RATE_EPS || desired_pp != current_pp {
+                let settings_changed =
+                    (desired_rate - current_rate_f32).abs() > RATE_EPS || desired_pp != current_pp;
+                if let Some((step, produced_generation)) = pending_output
+                    && (produced_generation != output_generation || settings_changed)
+                {
+                    // A control can replace this stage with the direct path.
+                    // Retire its held output with the same cut/source accounting
+                    // as a superseded queued block, using the producing step.
+                    let frames =
+                        ((out_tmp.len() / out_ch) as u64).min(frames_left_out.unwrap_or(u64::MAX));
+                    if let Some(left) = &mut frames_left_out {
+                        *left -= frames;
+                    }
+                    frames_emitted_total = frames_emitted_total.saturating_add(frames);
+                    next_music_output_sec = (frames as f64).mul_add(step, next_music_output_sec);
+                    out_tmp.clear();
+                    pending_output = None;
+                    if matches!(frames_left_out, Some(0)) {
+                        break;
+                    }
+                }
+                if settings_changed {
+                    let was_direct = stages.is_direct();
                     current_rate_f32 = desired_rate;
                     current_pp = desired_pp;
                     stages.set_rate(current_rate_f32, current_pp)?;
+                    if !was_direct && stages.is_direct() {
+                        // Retired buffered output can run ahead of this packet.
+                        // Start direct PCM at its actual input position while
+                        // preserving the initial cut's existing clock convention.
+                        let slice_start =
+                            packet_start.unwrap() + ((pkt_buf.len() - slice.len()) / in_ch) as u64;
+                        next_music_output_sec = slice_start as f64 / f64::from(in_hz);
+                    }
                 }
             }
             if stages.is_direct() {
-                if eof {
-                    break;
+                if draining {
+                    if eof {
+                        break;
+                    }
+                    continue;
                 }
                 let music_sec_per_frame = 1.0 / f64::from(out_hz.max(1));
                 let mut direct = slice;
@@ -800,7 +852,7 @@ fn music_decoder_thread_loop(
                                 music_sec_per_frame,
                             },
                             control,
-                            &mut backpressure,
+                            backpressure,
                         )?;
                     } else {
                         if in_ch == out_ch {
@@ -823,7 +875,7 @@ fn music_decoder_thread_loop(
                                 music_sec_per_frame,
                             },
                             control,
-                            &mut backpressure,
+                            backpressure,
                         )?;
                     }
                 }
@@ -832,12 +884,21 @@ fn music_decoder_thread_loop(
                 }
                 continue;
             }
-            if !eof {
+            if !draining {
                 stages.push(slice);
+                stages_have_input = true;
             }
-            while let Some(music_sec_per_frame) = stages.pull(&mut out_tmp, out_ch)? {
+            loop {
+                let (music_sec_per_frame, block_generation, held) =
+                    if let Some((step, tag)) = pending_output.take() {
+                        (step, tag, true)
+                    } else if let Some(step) = stages.pull(&mut out_tmp, out_ch)? {
+                        (step, output_generation, false)
+                    } else {
+                        break;
+                    };
                 let produced_frames = out_tmp.len() / out_ch;
-                if preroll_out_frames > 0 {
+                if !held && preroll_out_frames > 0 {
                     let drop_frames = (preroll_out_frames as usize).min(produced_frames);
                     let drop_samples = drop_frames * out_ch;
                     if drop_samples > 0 {
@@ -847,27 +908,66 @@ fn music_decoder_thread_loop(
                             .mul_add(music_sec_per_frame, next_music_output_sec);
                     }
                 }
-                let finished = cap_out_frames(&mut out_tmp, out_ch, &mut frames_left_out);
-                if !out_tmp.is_empty() {
-                    if let Some(fade) = fade_spec {
-                        apply_fade_envelope(&mut out_tmp, out_ch, frames_emitted_total, fade);
-                    }
+                let available = out_tmp.len() / out_ch;
+                let requested =
+                    (available as u64).min(frames_left_out.unwrap_or(u64::MAX)) as usize;
+                if !held && let Some(fade) = fade_spec {
+                    // The envelope interpolates across the produced chunk.
+                    // Apply it once before a timing hold splits that chunk.
+                    apply_fade_envelope(
+                        &mut out_tmp[..requested * out_ch],
+                        out_ch,
+                        frames_emitted_total,
+                        fade,
+                    );
+                }
+                let confirmed_end = boundary.or_else(|| {
+                    (!draining && is_ogg_stream)
+                        .then_some(next_input_frame as f64 / f64::from(in_hz))
+                });
+                let publish_frames = if let Some(end) = confirmed_end {
+                    // A short SOLA onset can run ahead of received source time.
+                    // Publish only whole confirmed intervals; later contiguous
+                    // input releases the held remainder without changing PCM.
+                    let confirmed = ((end - next_music_output_sec) / music_sec_per_frame)
+                        .floor()
+                        .max(0.0) as usize;
+                    requested.min(confirmed)
+                } else {
+                    requested
+                };
+                let publish_samples = publish_frames * out_ch;
+                if let Some(left) = &mut frames_left_out {
+                    *left -= publish_frames as u64;
+                }
+                if publish_frames != 0 {
                     frames_emitted_total =
-                        frames_emitted_total.saturating_add((out_tmp.len() / out_ch) as u64);
+                        frames_emitted_total.saturating_add(publish_frames as u64);
                     next_music_output_sec = push_music_block(
                         writer,
-                        &out_tmp,
+                        &out_tmp[..publish_samples],
                         out_ch,
                         MusicBlockTiming {
-                            generation: output_generation,
+                            generation: block_generation,
                             music_start_sec: next_music_output_sec,
                             music_sec_per_frame,
                         },
                         control,
-                        &mut backpressure,
+                        backpressure,
                     )?;
                 }
-                if finished {
+                if matches!(frames_left_out, Some(0)) {
+                    break;
+                }
+                if publish_frames < available {
+                    if !draining {
+                        drop_front_samples(&mut out_tmp, publish_samples);
+                        pending_output = Some((music_sec_per_frame, block_generation));
+                    } else {
+                        // The remaining mapped interval is unavailable. No old
+                        // filter/window state crosses into the recovered input.
+                        out_tmp.clear();
+                    }
                     break;
                 }
             }
@@ -876,7 +976,9 @@ fn music_decoder_thread_loop(
             }
         }
 
-        if !looping || stop.load(Ordering::Acquire) {
+        // An empty cut or a start beyond EOF never reaches push backpressure.
+        // Reopening it cannot make progress and would spin until cancellation.
+        if !looping || frames_emitted_total == 0 || stop.load(Ordering::Acquire) {
             break 'main_loop;
         }
         match decode::open_file(&path, context.decode_options) {
@@ -889,9 +991,6 @@ fn music_decoder_thread_loop(
                 break 'main_loop;
             }
         }
-    }
-    if !stop.load(Ordering::Acquire) {
-        backpressure.finish_generation(writer, generation.load(Ordering::Acquire));
     }
     Ok(())
 }
@@ -910,31 +1009,145 @@ pub fn load_and_resample_sfx(
     options: decode::DecodeOptions,
 ) -> Result<Arc<[i16]>, Box<dyn std::error::Error + Send + Sync>> {
     let opened = decode::open_file(path, options)?;
+    if let Some(samples) = opened.reader.try_load_parallel(options) {
+        if opened.sample_rate_hz == output.sample_rate_hz {
+            if opened.channels == output.channels {
+                return Ok(samples);
+            }
+            let mut mapped = Vec::new();
+            append_channel_mapped_i16(&samples, opened.channels, output.channels, &mut mapped);
+            return Ok(Arc::from(mapped));
+        }
+        let mut chunks = samples.chunks(PLANAR_INPUT_CAP_FRAMES * opened.channels);
+        return resample_sfx(
+            opened.channels,
+            opened.sample_rate_hz,
+            opened.frames_total_hint,
+            output,
+            |packet| {
+                let Some(chunk) = chunks.next() else {
+                    return Ok(false);
+                };
+                packet.clear();
+                packet.extend_from_slice(chunk);
+                Ok(true)
+            },
+        );
+    }
     let mut reader = opened.reader;
-    let in_ch = opened.channels;
-    let in_hz = opened.sample_rate_hz;
-    let frames_total_hint = opened.frames_total_hint;
+    resample_sfx(
+        opened.channels,
+        opened.sample_rate_hz,
+        opened.frames_total_hint,
+        output,
+        |out| reader.read_dec_packet_into(out),
+    )
+}
+
+/// Decodes bundled WAV bytes at preparation time and maps them to the output format.
+pub fn load_and_resample_wav_sfx(
+    bytes: &[u8],
+    output: OutputFormat,
+) -> Result<Arc<[i16]>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut reader = decode::wav::open_bytes(bytes)?;
+    resample_sfx(
+        reader.channels(),
+        reader.sample_rate_hz(),
+        Some(reader.frames_total()),
+        output,
+        |out| reader.read_dec_packet_into(out),
+    )
+}
+
+// Decode directly into the final shared allocation when the bounded length hint
+// is exact. Incorrect hints retain every sample through the collection fallback.
+fn collect_same_format_sfx(
+    output_capacity: usize,
+    mut read_packet: impl FnMut(&mut Vec<i16>) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>,
+) -> Result<Arc<[i16]>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut packet = Vec::new();
+    if output_capacity == 0 {
+        let mut samples = Vec::new();
+        while read_packet(&mut packet)? {
+            samples.extend_from_slice(&packet);
+        }
+        return Ok(Arc::from(samples));
+    }
+
+    let mut samples = Arc::<[i16]>::new_uninit_slice(output_capacity);
+    let destination = Arc::get_mut(&mut samples).expect("new sample allocation is uniquely owned");
+    let mut written = 0;
+    while read_packet(&mut packet)? {
+        if packet.len() > destination.len() - written {
+            let mut fallback = Vec::with_capacity(written.saturating_add(packet.len()));
+            // SAFETY: only this prefix has been initialized by the copies below.
+            // MaybeUninit<i16> has the same layout and alignment as i16, and the
+            // Arc stays alive until the prefix has been copied into the Vec.
+            let prefix =
+                unsafe { std::slice::from_raw_parts(destination.as_ptr().cast::<i16>(), written) };
+            fallback.extend_from_slice(prefix);
+            drop(samples);
+            fallback.extend_from_slice(&packet);
+            while read_packet(&mut packet)? {
+                fallback.extend_from_slice(&packet);
+            }
+            return Ok(Arc::from(fallback));
+        }
+        // SAFETY: the remaining-length check proves this entire destination
+        // range is writable. The separately owned packet cannot overlap it.
+        // No uninitialized element is exposed as an i16 before it is written.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                packet.as_ptr(),
+                destination.as_mut_ptr().add(written).cast::<i16>(),
+                packet.len(),
+            );
+        }
+        written += packet.len();
+    }
+    if written == output_capacity {
+        // SAFETY: every element was initialized, and EOF was observed after
+        // filling the allocation, so later packets or errors are not skipped.
+        return Ok(unsafe { samples.assume_init() });
+    }
+    // SAFETY: the same initialized-prefix invariant applies after a short EOF.
+    // The uninitialized suffix is excluded, and the Arc owns the source until
+    // Arc::from has copied that prefix into an exactly sized final allocation.
+    let prefix = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<i16>(), written) };
+    Ok(Arc::from(prefix))
+}
+
+#[cfg(test)]
+#[path = "stream/sfx_collect_tests.rs"]
+mod sfx_collect_tests;
+
+fn resample_sfx(
+    in_ch: usize,
+    in_hz: u32,
+    frames_total_hint: Option<u64>,
+    output: OutputFormat,
+    mut read_packet: impl FnMut(&mut Vec<i16>) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>,
+) -> Result<Arc<[i16]>, Box<dyn std::error::Error + Send + Sync>> {
     let out_ch = output.channels;
     let out_hz = output.sample_rate_hz;
     let output_capacity = sfx_output_capacity(frames_total_hint, in_hz, output);
 
     if in_hz == out_hz {
+        if in_ch == out_ch {
+            return collect_same_format_sfx(output_capacity, read_packet);
+        }
         let mut pkt_buf = Vec::new();
         let mut decoded_data = Vec::with_capacity(output_capacity);
-        while reader.read_dec_packet_into(&mut pkt_buf)? {
+        while read_packet(&mut pkt_buf)? {
             if !pkt_buf.is_empty() {
-                if in_ch == out_ch {
-                    decoded_data.extend_from_slice(&pkt_buf);
-                } else {
-                    append_channel_mapped_i16(&pkt_buf, in_ch, out_ch, &mut decoded_data);
-                }
+                append_channel_mapped_i16(&pkt_buf, in_ch, out_ch, &mut decoded_data);
             }
         }
         return Ok(Arc::from(decoded_data));
     }
 
     let ratio = f64::from(out_hz) / f64::from(in_hz);
-    let mut resampler = new_resampler(ratio, 1.0, in_ch)?;
+    let mut resampler = Resampler::new(ratio, 1.0, in_ch)?;
 
     let mut in_planar = PlanarAccum::new(in_ch, PLANAR_INPUT_CAP_FRAMES);
     let mut resample_out = vec![vec![0.0; resampler.output_frames_max()]; in_ch];
@@ -943,7 +1156,7 @@ pub fn load_and_resample_sfx(
     let mut resampled_data = Vec::with_capacity(output_capacity);
     let mut resampler_lead_frames = compat_lead_frames(ratio);
 
-    while reader.read_dec_packet_into(&mut pkt_buf)? {
+    while read_packet(&mut pkt_buf)? {
         if pkt_buf.is_empty() {
             continue;
         }
@@ -953,13 +1166,13 @@ pub fn load_and_resample_sfx(
             if in_planar.available_frames() < need {
                 break;
             }
-            let produced_frames = process_resampler(
-                &mut resampler,
-                &in_planar.channels,
-                in_planar.start_frame,
-                &mut resample_out,
-            )?
-            .1;
+            let produced_frames = resampler
+                .process(
+                    &in_planar.channels,
+                    in_planar.start_frame,
+                    &mut resample_out,
+                )?
+                .1;
             in_planar.consume_frames(need);
             if produced_frames == 0 {
                 break;
@@ -976,13 +1189,9 @@ pub fn load_and_resample_sfx(
         for channel in &mut in_planar.channels {
             channel.resize(start + need, 0.0);
         }
-        let produced_frames = process_resampler(
-            &mut resampler,
-            &in_planar.channels,
-            start,
-            &mut resample_out,
-        )?
-        .1;
+        let produced_frames = resampler
+            .process(&in_planar.channels, start, &mut resample_out)?
+            .1;
         if produced_frames > 0 {
             write_resampler_output(&resample_out, produced_frames, out_ch, &mut out_tmp);
             trim_resampler_lead(&mut out_tmp, out_ch, &mut resampler_lead_frames);
@@ -995,8 +1204,9 @@ pub fn load_and_resample_sfx(
     for channel in &mut in_planar.channels {
         channel.resize(need, 0.0);
     }
-    let produced_frames =
-        process_resampler(&mut resampler, &in_planar.channels, 0, &mut resample_out)?.1;
+    let produced_frames = resampler
+        .process(&in_planar.channels, 0, &mut resample_out)?
+        .1;
     if produced_frames > 0 {
         write_resampler_output(&resample_out, produced_frames, out_ch, &mut out_tmp);
         trim_resampler_lead(&mut out_tmp, out_ch, &mut resampler_lead_frames);
@@ -1004,6 +1214,9 @@ pub fn load_and_resample_sfx(
     }
     Ok(Arc::from(resampled_data))
 }
+
+#[cfg(test)]
+static MUSIC_CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -1019,13 +1232,162 @@ mod tests {
 
     const SAMPLE_RATE: u32 = 48_000;
 
-    fn control(generation: u64) -> MusicControl {
+    pub(super) fn control(generation: u64) -> MusicControl {
         MusicControl {
             stop_signal: AtomicBool::new(false),
             rate_bits: AtomicU32::new(1.0f32.to_bits()),
             preserve_pitch: AtomicBool::new(false),
             generation: AtomicU64::new(generation),
+            completed: AtomicBool::new(false),
             wake: DecoderWake::new(),
+        }
+    }
+
+    pub(super) struct TerminalWav(pub(super) std::path::PathBuf);
+
+    impl TerminalWav {
+        pub(super) fn new(actual_frames: u32, declared_frames: u32) -> Self {
+            static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "deadlib-terminal-playback-{}-{id}.wav",
+                std::process::id()
+            ));
+            let size = declared_frames * 2;
+            let mut bytes = Vec::with_capacity(44 + actual_frames as usize * 2);
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&(36 + size).to_le_bytes());
+            bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+            bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+            bytes.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+            bytes.extend_from_slice(b"\x02\0\x10\0data");
+            bytes.extend_from_slice(&size.to_le_bytes());
+            for _ in 0..actual_frames {
+                bytes.extend_from_slice(&12_000_i16.to_le_bytes());
+            }
+            std::fs::write(&path, bytes).expect("write terminal playback fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for TerminalWav {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn partial_prefill_finalization_preserves_the_decode_error() {
+        const GENERATION: u64 = 81;
+        let wav = TerminalWav::new(4_096, 8_192);
+        let (mut stream, _render) = music_transport(SAMPLE_RATE, 2);
+        let control = control(GENERATION);
+        let result = super::music_decoder_thread_loop(
+            wav.0.clone(),
+            super::Cut::default(),
+            false,
+            &control,
+            &mut stream.writer,
+            super::MusicDecodeContext {
+                decode_options: Default::default(),
+                output: OutputFormat {
+                    sample_rate_hz: SAMPLE_RATE,
+                    channels: 2,
+                },
+                generation: GENERATION,
+            },
+        );
+
+        let error = result.expect_err("finalizing a valid prefix must not hide its decode error");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::UnexpectedEof)
+        );
+        assert_eq!(
+            stream.writer.outstanding_blocks(),
+            4_096 / deadlib_audio_core::ring::MUSIC_BLOCK_FRAMES
+        );
+    }
+
+    #[test]
+    fn looping_empty_cuts_finish_without_cancellation() {
+        const TIMEOUT: Duration = Duration::from_secs(3);
+        for (name, cut) in [
+            (
+                "zero length",
+                super::Cut {
+                    length_sec: 0.0,
+                    ..super::Cut::default()
+                },
+            ),
+            (
+                "start after EOF",
+                super::Cut {
+                    start_sec: 2.0,
+                    ..super::Cut::default()
+                },
+            ),
+        ] {
+            let wav = TerminalWav::new(32, 32);
+            let (stream, _render) = music_transport(SAMPLE_RATE, 2);
+            let control = Arc::new(control(82));
+            let worker_control = Arc::clone(&control);
+            let path = wav.0.clone();
+            let thread = std::thread::spawn(move || {
+                worker_control.wake.register_current();
+                let mut writer = stream.writer;
+                let result = super::music_decoder_thread_loop(
+                    path,
+                    cut,
+                    true,
+                    &worker_control,
+                    &mut writer,
+                    super::MusicDecodeContext {
+                        decode_options: Default::default(),
+                        output: OutputFormat {
+                            sample_rate_hz: SAMPLE_RATE,
+                            channels: 2,
+                        },
+                        generation: 82,
+                    },
+                );
+                (writer, result)
+            });
+
+            // Wall-clock time only bounds a broken no-progress loop. On a
+            // failure, cancel and reap the worker before making assertions.
+            let deadline = Instant::now() + TIMEOUT;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let completed_without_cancel = thread.is_finished();
+            if !completed_without_cancel {
+                control.stop_signal.store(true, Ordering::Release);
+                control.wake.notify();
+                let cleanup_deadline = Instant::now() + TIMEOUT;
+                while !thread.is_finished() && Instant::now() < cleanup_deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                if !thread.is_finished() {
+                    // Do not turn a second cancellation defect into an
+                    // unbounded join in the test process.
+                    drop(thread);
+                    panic!("{name}: decoder ignored cancellation after its completion deadline");
+                }
+            }
+            let (writer, result) = thread.join().expect("decoder worker panicked");
+            assert!(
+                completed_without_cancel,
+                "{name}: an empty looping segment required cancellation"
+            );
+            result.expect("an empty segment should terminate successfully");
+            assert_eq!(
+                writer.outstanding_blocks(),
+                0,
+                "{name}: queued unexpected audio"
+            );
         }
     }
 
@@ -1225,36 +1587,6 @@ mod tests {
             backpressure.high_blocks + 1
         );
         assert!(next > 1.0);
-    }
-
-    #[test]
-    fn short_initial_stream_publishes_its_partial_prefill_at_eof() {
-        const CHANNELS: usize = 2;
-        const GENERATION: u64 = 21;
-        let (mut stream, _render) = music_transport(SAMPLE_RATE, CHANNELS);
-        let control = control(GENERATION);
-        let mut backpressure =
-            MusicBackpressure::new(SAMPLE_RATE, stream.writer.capacity_blocks(), GENERATION);
-        let samples = [1, -1];
-        push_music_block(
-            &mut stream.writer,
-            &samples,
-            CHANNELS,
-            MusicBlockTiming {
-                generation: GENERATION,
-                music_start_sec: 0.0,
-                music_sec_per_frame: 1.0 / f64::from(SAMPLE_RATE),
-            },
-            &control,
-            &mut backpressure,
-        )
-        .expect("short stream block publishes");
-
-        assert!(backpressure.transition);
-        assert!(!backpressure.transition_ready);
-        backpressure.finish_generation(&stream.writer, GENERATION);
-        assert!(backpressure.transition_ready);
-        assert!(!backpressure.transition);
     }
 
     #[test]

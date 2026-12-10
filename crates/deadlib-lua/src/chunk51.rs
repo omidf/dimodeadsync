@@ -153,17 +153,7 @@ impl Decoder {
                 + p.lines.capacity() * 4
                 + p.locals.capacity() * std::mem::size_of::<Local>()
                 + p.names.capacity() * std::mem::size_of::<Option<Box<[u8]>>>();
-            bytes += p
-                .constants
-                .iter()
-                .map(|k| {
-                    if let Constant::String(s) = k {
-                        s.len()
-                    } else {
-                        0
-                    }
-                })
-                .sum::<usize>();
+            bytes += p.constants.iter().map(Constant::owned_bytes).sum::<usize>();
             bytes += p
                 .locals
                 .iter()
@@ -289,10 +279,27 @@ impl Decoder {
                 | Task::Names(_, 0) => {
                     self.tasks.pop();
                 }
-                Task::Code(id, n) => {
-                    let word = u32::from_ne_bytes(read!(4).try_into().unwrap());
-                    self.chunk.prototypes[id].code.try_push(word)?;
-                    *self.tasks.last_mut().unwrap() = Task::Code(id, n - 1);
+                Task::Code(id, n) | Task::Lines(id, n) => {
+                    let first = u32::from_ne_bytes(read!(4).try_into().unwrap());
+                    let p = &mut self.chunk.prototypes[id];
+                    let is_code = matches!(task, Task::Code(..));
+                    let out = if is_code { &mut p.code } else { &mut p.lines };
+                    out.try_push(first)?;
+
+                    // Copy only whole words that fit without growing the vector.
+                    // The scalar push keeps the original allocation points.
+                    let (words, _) = input[self.position..].as_chunks::<4>();
+                    let ready = (n - 1).min(words.len()).min(out.capacity() - out.len());
+                    if ready != 0 {
+                        out.extend(words[..ready].iter().copied().map(u32::from_ne_bytes));
+                        self.position += ready * 4;
+                    }
+                    let remaining = n - 1 - ready;
+                    *self.tasks.last_mut().unwrap() = if is_code {
+                        Task::Code(id, remaining)
+                    } else {
+                        Task::Lines(id, remaining)
+                    };
                 }
                 Task::Constants(id, n) => {
                     let kind = read!(1)[0];
@@ -331,11 +338,6 @@ impl Decoder {
                     *self.tasks.last_mut().unwrap() = Task::Children(id, n - 1);
                     self.tasks.try_push(Task::Function(Some(id)))?;
                 }
-                Task::Lines(id, n) => {
-                    let line = u32::from_ne_bytes(read!(4).try_into().unwrap());
-                    self.chunk.prototypes[id].lines.try_push(line)?;
-                    *self.tasks.last_mut().unwrap() = Task::Lines(id, n - 1);
-                }
                 Task::Locals(id, n) => {
                     self.chunk.prototypes[id]
                         .locals
@@ -370,6 +372,21 @@ impl Decoder {
                     *self.tasks.last_mut().unwrap() = Task::String(target, Some(size));
                 }
                 Task::String(target, Some(size)) => {
+                    if let StringTarget::Constant(id) = target {
+                        if size == 0 {
+                            return Err(invalid("bad constant"));
+                        }
+                        let bytes = &read!(size)[..size - 1];
+                        let value = Constant::try_string(bytes)?;
+                        if let Some(events) = &mut self.native_events {
+                            events.try_push(crate::parser::NativeRootEvent::Constant(
+                                Constant::try_string(bytes)?,
+                            ))?;
+                        }
+                        self.chunk.prototypes[id].constants.try_push(value)?;
+                        self.tasks.pop();
+                        continue;
+                    }
                     let value: Option<Box<[u8]>> = if size == 0 {
                         None
                     } else {
@@ -381,9 +398,6 @@ impl Decoder {
                         use crate::parser::NativeRootEvent;
                         events.try_push(match target {
                             StringTarget::Source(_) => NativeRootEvent::Source(bytes.try_boxed()?),
-                            StringTarget::Constant(_) => {
-                                NativeRootEvent::Constant(Constant::String(bytes.try_boxed()?))
-                            }
                             _ => {
                                 NativeRootEvent::DebugString(crate::memory::text::Text::new(bytes)?)
                             }
@@ -391,11 +405,7 @@ impl Decoder {
                     }
                     match target {
                         StringTarget::Source(id) => self.chunk.prototypes[id].source = value,
-                        StringTarget::Constant(id) => self.chunk.prototypes[id]
-                            .constants
-                            .try_push(Constant::String(
-                                value.ok_or_else(|| invalid("bad constant"))?,
-                            ))?,
+                        StringTarget::Constant(_) => unreachable!("constant already read"),
                         StringTarget::Local(id) => {
                             self.chunk.prototypes[id].locals.last_mut().unwrap().name = value
                         }

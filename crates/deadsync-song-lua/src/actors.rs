@@ -89,6 +89,7 @@ mod song_properties;
 pub(super) mod song_tree;
 mod sound;
 mod sound_manager;
+mod sprite_animation;
 mod sprites;
 mod state_snapshot;
 mod text;
@@ -99,7 +100,7 @@ pub(crate) mod chronological;
 mod wrappers;
 use deadlib_lua::{Error, ErrorKind, HostCall, Root, TableId, Value, Vm, compile_named};
 use lifecycle::{Lifecycle, TweenStep};
-use rustc_hash::{FxHashMap, FxHashSet};
+use deadlib_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -142,6 +143,8 @@ struct Actor {
     state: ActorSnapshot,
     base_transform: crate::base_transform::BaseTransform,
     pose_exported: bool,
+    // Lua transform/tint setters opt engine HUD roots into captured rendering.
+    authored_transform: bool,
     current: TweenPose,
     queue: VecDeque<TweenStep>,
     replay: Option<song_replay::State>,
@@ -158,6 +161,7 @@ struct Actor {
     active_commands: HashSet<Vec<u8>>,
     propagate: bool,
     effects: effects::State,
+    sprite_animation: Option<sprite_animation::State>,
     sound: Option<TableId>,
     offline_template: bool,
     offline_instance: bool,
@@ -168,17 +172,21 @@ struct Actor {
     raw_instance: bool,
     model_materials: Vec<Option<crate::model_texture::Clock>>,
     known: fields::Known,
+    motion_mirrors_absent_at: Option<u32>,
+    baked_capture_reset: Option<function_capture::ResetVersion>,
 }
 struct TemplateState {
     state: ActorSnapshot,
     base_transform: crate::base_transform::BaseTransform,
     pose_exported: bool,
+    authored_transform: bool,
     pose: TweenPose,
     hibernate: f32,
     update_rate: f32,
     propagate: bool,
     update_error_reported: bool,
     effects: effects::State,
+    sprite_animation: Option<sprite_animation::State>,
     capture: Option<capture::Capture>,
     preparation_getters: Option<[f32; 4]>,
 }
@@ -188,12 +196,14 @@ impl From<&Actor> for TemplateState {
             state: actor.state.clone(),
             base_transform: actor.base_transform,
             pose_exported: actor.pose_exported,
+            authored_transform: actor.authored_transform,
             pose: *actor.destination(),
             hibernate: actor.hibernate,
             update_rate: actor.update_rate,
             propagate: actor.propagate,
             update_error_reported: actor.update_error_reported,
             effects: actor.effects,
+            sprite_animation: actor.sprite_animation.clone(),
             capture: actor.capture.clone(),
             preparation_getters: actor.preparation_getters,
         }
@@ -211,6 +221,7 @@ impl Actor {
             raw_live_epoch: false,
             base_transform: Default::default(),
             pose_exported: false,
+            authored_transform: false,
             load_name,
             current: crate::SongLuaOverlayState::default().into(),
             queue: VecDeque::new(),
@@ -242,6 +253,7 @@ impl Actor {
             active_commands: HashSet::new(),
             propagate: false,
             effects: effects::State::default(),
+            sprite_animation: None,
             sound: None,
             offline_template: false,
             offline_instance: false,
@@ -252,6 +264,8 @@ impl Actor {
             raw_instance: false,
             model_materials: Vec::new(),
             known: fields::Known::default(),
+            motion_mirrors_absent_at: None,
+            baked_capture_reset: None,
         }
     }
     fn sync_rotation_getters(&mut self) {
@@ -288,9 +302,27 @@ struct Scene {
     initial_states: Option<super::song_layers::SongInitialStates>,
     song_session: Option<song_activation::Session>,
 }
+
+pub(crate) fn configure_column_turns(
+    call: &mut HostCall<'_>,
+    context: &crate::SongLuaCompileContext,
+) {
+    call.store().column_take_from = Some(std::array::from_fn(|player| {
+        context.players[player].column_take_from
+    }));
+    call.store().initial_turn_options = Some(std::array::from_fn(|player| {
+        context.players[player].turn_option
+    }));
+}
+
 #[derive(Default)]
 struct Store {
     clock: Arc<super::Clock>,
+    media_probes: super::SongLuaMediaProbes,
+    column_take_from: Option<[[usize; deadsync_core::input::MAX_COLS]; crate::LUA_PLAYERS]>,
+    initial_turn_options: Option<[deadsync_gameplay::GameplayTurnOption; crate::LUA_PLAYERS]>,
+    spline_workspace: splines::Workspace,
+    replay_getter_fields: Option<Box<deadlib_lua::NumberFields<{ song_replay::GETTER_SCALAR_COUNT }>>>,
     playback: bool,
     replay_frame: Option<(u64, f64)>,
     replay_dispatch: Option<song_immediate::Dispatch>,
@@ -302,6 +334,8 @@ struct Store {
     startup_queues: Option<Vec<TableId>>,
     startup_discovery: bool,
     capture_scope: Option<f32>,
+    perframe_state_reader: Option<perframes::StateRead>,
+    perframe_state_writer: Option<perframes::StateWrite>,
     ease_probe_active: bool,
     command_locals: Option<command_locals::Scope>,
     action_capture: Option<action_capture::State>,
@@ -309,12 +343,13 @@ struct Store {
     song_broadcasts: Option<song_capture::Broadcasts>,
     live_sources: Option<Vec<crate::SongLuaLiveBroadcast>>,
     trace: live_trace::State,
-    theme_callbacks: rustc_hash::FxHashMap<CallbackId, bool>,
-    present_paths: rustc_hash::FxHashSet<std::path::PathBuf>,
+    theme_callbacks: deadlib_hash::FxHashMap<CallbackId, bool>,
+    present_paths: deadlib_hash::FxHashMap<std::path::PathBuf, std::path::PathBuf>,
     entry_actors: Option<live_layers::EntryActors>,
     song_callback_depth: usize,
     trace_dynamic_commands: bool,
     next: u64,
+    wrapper_epoch: u64,
     actors: registry::Registry<Actor>,
     actor_order: Vec<TableId>,
     scenes: FxHashMap<u64, Scene>,
@@ -336,6 +371,8 @@ struct Store {
     fixture_pose_observer: Option<song_messages::Capture>,
     sounds: Vec<crate::SongLuaActorSound>,
     prepared_sounds: Vec<crate::SongLuaSoundEvent>,
+    movie_textures: FxHashMap<String, std::sync::Weak<Mutex<sprite_animation::Movie>>>,
+    movie_sprites: FxHashSet<TableId>,
     sprite_textures: Vec<(u64, crate::SongLuaSpriteTexture)>,
     judgment_textures: Vec<(usize, crate::SongLuaJudgmentTexture)>,
     sound_capture: Option<bool>,
@@ -535,10 +572,12 @@ impl Actors {
         vm: &mut Vm,
         clock: Arc<super::Clock>,
         players: usize,
+        media_probes: super::SongLuaMediaProbes,
         #[cfg(feature = "test-support")] observations: super::observations::Observations,
     ) -> Result<Self, Error> {
         vm.set_host_state(Box::new(Store {
             clock,
+            media_probes,
             graph_size: crate::graph_display_body_size(players),
             #[cfg(feature = "test-support")]
             observations,
@@ -640,7 +679,6 @@ impl Actors {
         for name in [
             "GetFakeParent",
             "SetFakeParent",
-            "RemoveWrapperState",
             "SetRateScalingEnabled",
             "GetRateScalingEnabled",
             "get_tween_uses_effect_delta",
@@ -700,7 +738,7 @@ impl Actors {
         for &name in effects::METHODS {
             install_method(vm, actor, name, Op::Effect(name), &captures)?;
         }
-        for name in ["AddWrapperState", "GetWrapperState", "GetNumWrapperStates"] {
+        for name in ["AddWrapperState", "RemoveWrapperState", "GetWrapperState", "GetNumWrapperStates"] {
             install_method(vm, actor, name, Op::Wrapper(name), &captures)?;
         }
         for name in ["play", "pause"] {
@@ -1023,10 +1061,10 @@ impl Actors {
         sources: &[(Value, crate::SongLuaDrawSource)],
     ) -> Result<Vec<(usize, crate::SongLuaDrawFrame)>, String> {
         let bindings = self.draw_sources(vm, sources)?;
-        let Some(capture) = vm.store().draw_capture.take() else {
+        let Some(mut capture) = vm.store().draw_capture.take() else {
             return Ok(Vec::new());
         };
-        crate::draw_commands::convert(capture.frames, &capture.labels, &bindings)
+        capture.take_frames(&bindings)
     }
     pub(crate) fn take_live_draw_frames(
         &self,
@@ -1034,21 +1072,17 @@ impl Actors {
         sources: &[(Value, crate::SongLuaDrawSource)],
     ) -> Result<Vec<crate::SongLuaDrawFrame>, String> {
         if vm.store().draw_capture.as_ref().is_none_or(|capture| {
-            !capture.frames.iter().any(|frame| frame.immediate) || capture.context.is_some()
+            capture.frames.is_empty() || capture.context.is_some()
         }) {
             return Ok(Vec::new());
         }
         let bindings = self.draw_sources(vm, sources)?;
         let mut capture = vm.store().draw_capture.take().unwrap();
-        let immediate = capture
-            .frames
-            .extract_if(.., |frame| frame.immediate)
-            .collect();
-        let result = crate::draw_commands::convert(immediate, &capture.labels, &bindings);
-        if capture.frames.is_empty() && capture.calls.is_empty() && capture.targets.is_empty() {
-            capture.bytes = 0;
-            capture.frame_ops = 0;
-            capture.labels.clear();
+        // Completed normal callbacks carry per-call pose/camera state too.
+        // Drain both kinds once; the frame flag preserves their draw semantics.
+        let result = capture.take_frames(&bindings);
+        if capture.is_idle() {
+            capture.reset_storage();
         }
         vm.store().draw_capture = Some(capture);
         result.map(|frames| frames.into_iter().map(|(_, frame)| frame).collect())
@@ -1057,8 +1091,8 @@ impl Actors {
         &self,
         vm: &mut Vm,
         sources: &[(Value, crate::SongLuaDrawSource)],
-    ) -> Result<rustc_hash::FxHashMap<usize, crate::SongLuaDrawSource>, String> {
-        let mut bindings = rustc_hash::FxHashMap::default();
+    ) -> Result<deadlib_hash::FxHashMap<usize, crate::SongLuaDrawSource>, String> {
+        let mut bindings = deadlib_hash::FxHashMap::default();
         for &(value, source) in sources {
             let Value::Table(actor) = value else {
                 return Err("draw source must be an owned actor".into());
@@ -1274,6 +1308,7 @@ impl Actors {
                 .map(|(snapshot, id)| {
                     let mut render = snapshot.render;
                     effects::render_time(&store.actors[id], frame_clock, &mut render);
+                    sprite_animation::render(&store.actors[id], &mut render);
                     render
                 })
                 .collect(),
@@ -1520,6 +1555,26 @@ fn run_actor_function(
     command_locals::capture(call, function)?;
     run_scoped(call, actor, function, params)
 }
+// ActorFrame::RunCommands forwards the selected function, without looking up
+// the command name again on its children. HandleMessage performs the separate
+// recursive named dispatch after this function has run on every receiver.
+fn run_commands(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    function: Value,
+    params: Option<Value>,
+) -> Result<(), Error> {
+    call.with_roots(&[function, params.unwrap_or(Value::Nil)], |call| {
+        if call.store().actors[&actor].propagate {
+            for child in children(call, actor)? {
+                run_commands(call, child, function, params)?;
+            }
+            Ok(())
+        } else {
+            run(call, actor, function, params)
+        }
+    })
+}
 // A function's identity. It carries the function's generation, so a later
 // function never has the identity of a collected one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1655,13 +1710,27 @@ fn run_guarded_command(
     params: Option<Value>,
     drain: bool,
 ) -> Result<(), Error> {
-    let inserted = call
-        .store()
-        .actors
-        .get_mut(&actor)
-        .unwrap()
-        .active_commands
-        .insert(field.clone());
+    // Observation belongs to the selected command's owner, even when native
+    // propagation invokes its function with a different actor as self.
+    call.with_roots(&[function, params.unwrap_or(Value::Nil)], |call| {
+        let observed = command_observed(call, actor, &field, function)?;
+        run_guarded_command_function(call, actor, field, function, params, drain, observed)
+    })
+}
+fn run_guarded_command_function(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    field: Vec<u8>,
+    function: Value,
+    params: Option<Value>,
+    drain: bool,
+    observed: bool,
+) -> Result<(), Error> {
+    let Some(instance) = call.store().actors.get_mut(&actor) else {
+        // A prior callback can delete a wrapper retained by this frame's plan.
+        return Ok(());
+    };
+    let inserted = instance.active_commands.insert(field.clone());
     if !inserted {
         return Ok(());
     }
@@ -1671,8 +1740,15 @@ fn run_guarded_command(
     // Keep the selected function alive if a callback replaces its own field or
     // forces GC. Never hold a store borrow while entering authored Lua.
     let result = call.with_roots(&[function, params.unwrap_or(Value::Nil)], |call| {
+        if call.store().actors[&actor].propagate {
+            for child in children(call, actor)? {
+                run_guarded_command_function(
+                    call, child, field.clone(), function, params, drain, observed,
+                )?;
+            }
+            return Ok(());
+        }
         let theme = theme_callback(call, function)?;
-        let observed = command_observed(call, actor, &field, function)?;
         match run_callback(call, actor, function, params, observed, Some(&field)) {
             Err(error) if theme && error.kind() == ErrorKind::Runtime => {
                 call.store().diagnostics.push(error.to_string());
@@ -1689,12 +1765,9 @@ fn run_guarded_command(
         }
         Ok(())
     });
-    call.store()
-        .actors
-        .get_mut(&actor)
-        .unwrap()
-        .active_commands
-        .remove(&field);
+    if let Some(instance) = call.store().actors.get_mut(&actor) {
+        instance.active_commands.remove(&field);
+    }
     capture::command_end(call.store(), actor, previous_capture_start);
     result
 }
@@ -1786,6 +1859,7 @@ fn release(call: &mut HostCall<'_>, id: u64) -> Result<bool, Error> {
         call.raw_table_set(registry, Value::Table(actor), Value::Nil)?;
         let store = call.store();
         store.actors.remove(&actor);
+        store.movie_sprites.remove(&actor);
         store.retired_subscriptions.remove(&actor);
         #[cfg(feature = "test-support")]
         store.message_ranks.remove(&actor);
@@ -1941,8 +2015,10 @@ fn build(
             instance.state.render = template.state.render;
             instance.base_transform = template.base_transform;
             instance.pose_exported = template.pose_exported;
+            instance.authored_transform = template.authored_transform;
             instance.state.rotation = template.state.rotation;
             instance.effects = template.effects;
+            instance.sprite_animation = template.sprite_animation.clone();
             if store.preparing {
                 instance.capture = template.capture.clone().or(instance.capture);
                 instance.preparation_getters = template.preparation_getters;
@@ -2728,8 +2804,12 @@ fn callback(call: &mut HostCall<'_>) -> Result<(), Error> {
         }
         Op::Sort => sort(call, actor)?,
         Op::Propagate => {
-            call.store().actors.get_mut(&actor).unwrap().propagate =
-                !matches!(arg(call, 1), Value::Nil | Value::Boolean(false));
+            let enabled = match arg(call, 1) {
+                Value::Boolean(value) => value,
+                Value::Number(value) => value.trunc() != 0.0,
+                _ => return Err(call.error(b"propagate expects a boolean or number")),
+            };
+            call.store().actors.get_mut(&actor).unwrap().propagate = enabled;
         }
         Op::AddCommand | Op::GetCommand => {
             let name = arg(call, 1);
@@ -2786,15 +2866,7 @@ fn callback(call: &mut HostCall<'_>) -> Result<(), Error> {
                         )?;
                     }
                 }
-                _ => {
-                    let propagate = call.store().actors[&actor].propagate;
-                    if !propagate {
-                        run_named(call, actor, &name, params)?;
-                    }
-                    for child in children(call, actor)? {
-                        play(call, child, &name, params, true)?;
-                    }
-                }
+                _ => play(call, actor, &name, params, true)?,
             }
         }
         Op::Recursive => {
@@ -2814,7 +2886,7 @@ fn callback(call: &mut HostCall<'_>) -> Result<(), Error> {
                     })?,
                     _ => {
                         for child in children(call, actor)? {
-                            run(call, child, function, params)?;
+                            run_commands(call, child, function, params)?;
                         }
                     }
                 }

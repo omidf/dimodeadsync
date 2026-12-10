@@ -11,14 +11,118 @@ impl NativeStack<'_, '_> {
     /// # Errors
     /// Rejects a pending error, full native stack, table overflow or allocation failure.
     pub fn create_table(&mut self, array: usize, records: usize) -> Result<(), Error> {
+        self.push_new_table(|vm| vm.try_table_with_capacity(array, records))
+            .map(|_| ())
+    }
+
+    /// Create and push a table holding the supplied numbers at indices 1 onward.
+    ///
+    /// # Errors
+    /// Rejects a pending error, full native stack, table overflow or allocation failure.
+    pub fn create_number_array(&mut self, numbers: &[f64]) -> Result<(), Error> {
+        self.push_new_table(|vm| vm.try_allocate_number_array(numbers))
+            .map(|_| ())
+    }
+
+    /// Read a numeric row without placing its table on the stack.
+    pub fn read_unpublished_triplet(
+        &mut self,
+        owner: isize,
+        field: &'static [u8],
+        index: usize,
+    ) -> Result<Option<[f64; 3]>, Error> {
+        self.check_error()?;
+        let Value::Table(owner) = self.indexed_value(owner)? else {
+            return Ok(None);
+        };
+        let key = self.call.intern_static(field)?;
+        Ok(self
+            .call
+            .unpublished_triplets(owner, key)
+            .map(|read| read(index)))
+    }
+
+    /// Push a dense table of fresh row tables, each containing fresh number arrays.
+    ///
+    /// # Errors
+    /// Returns an error for a full stack, oversized table, pending error, or allocation failure.
+    pub fn create_nested_number_arrays<const AXES: usize, const NUMBERS: usize>(
+        &mut self,
+        rows: impl ExactSizeIterator<Item = [[f64; NUMBERS]; AXES]>,
+    ) -> Result<(), Error> {
+        let count = rows.len();
+        let root = self.push_new_table(|vm| vm.try_allocate_dense_table(count))?;
+        let vm = &mut self.call.vm;
+        // This builds only fresh tables, with no collection or Lua reentry between
+        // allocations. Allocation already marks each new table during propagation.
+        for (index, row) in rows.take(count).enumerate() {
+            let row_id = vm.try_allocate_dense_table(AXES)?;
+            vm.tables[slot_index(root.0)].set_grown_list(index, Value::Table(row_id));
+            for (axis, values) in row.into_iter().enumerate() {
+                let leaf = vm.try_allocate_dense_table(NUMBERS)?;
+                vm.tables[slot_index(leaf.0)].initialize_number_array(&values);
+                vm.tables[slot_index(row_id.0)].set_grown_list(axis, Value::Table(leaf));
+            }
+        }
+        Ok(())
+    }
+
+    /// Assign fresh numeric row tables to a field of a plain table. Its
+    /// storage can be reused until Lua or the host reads the field.
+    /// Leaves the native stack at its original height on success.
+    ///
+    /// # Errors
+    /// Rejects an invalid index or a target with a metatable. Propagates
+    /// table assignment, stack and allocation errors.
+    pub fn set_number_rows<T>(
+        &mut self,
+        index: usize,
+        name: &'static [u8],
+        rows: &[T],
+        encode: impl Fn(&T) -> [[f64; 3]; 3],
+    ) -> Result<(), Error> {
+        let index = isize::try_from(index)
+            .ok()
+            .filter(|index| *index > 0)
+            .ok_or_else(|| self.error(b"invalid native stack index"))?;
+        let Value::Table(owner) = self.indexed_value(index)? else {
+            return Err(self.error(b"number rows require a table"));
+        };
+        let vm = &self.call.vm;
+        if vm.table(Value::Table(owner))?.metatable().is_some() {
+            return Err(self.error(b"number rows require a table without a metatable"));
+        }
+        let watch = vm.sort_fast_context() && vm.tables.memory().allocator().is_none();
+        self.create_nested_number_arrays(rows.iter().map(encode))?;
+        let value = self.indexed_value(-1)?;
+        self.push_bytes(name)?;
+        let key = self.indexed_value(-1)?;
+        self.push(value)?;
+        self.set_table(index, true)?;
+        self.set_top(self.top() - 1)?;
+        if watch && let (Value::String(key), Value::Table(root)) = (key, value) {
+            // No Lua or host code received the root from the construction
+            // stack. The raw field assignment is its only reference.
+            self.call
+                .vm
+                .watch_unpublished_rows(owner, key, root, crate::table::NumberRows::Nested);
+        }
+        Ok(())
+    }
+
+    fn push_new_table(
+        &mut self,
+        allocate: impl FnOnce(&mut Vm) -> Result<TableId, Error>,
+    ) -> Result<TableId, Error> {
         self.check_error()?;
         if self.top() == limits::MAX_CSTACK {
             return Err(self.error(b"native stack overflow"));
         }
         self.call.vm.reserve_registers(self.end() + 1)?;
-        let table = Value::Table(self.call.vm.try_table_with_capacity(array, records)?);
+        let table = allocate(self.call.vm)?;
         self.call.vm.gc.pending = true;
-        self.push(table)
+        self.push(Value::Table(table))?;
+        Ok(table)
     }
     fn read_table(
         &mut self,

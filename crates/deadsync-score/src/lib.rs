@@ -1,15 +1,14 @@
 use bincode::{Decode, Encode};
-use chrono::{DateTime, TimeZone, Utc};
+use deadlib_os::calendar::{UtcDateTime, parse_rfc3339};
 use deadsync_core::input::InputSource;
 use deadsync_core::note::NoteType;
 use deadsync_core::song_time::{SongTimeNs, song_time_ns_from_seconds, song_time_ns_invalid};
 use deadsync_rules::note::{HoldResult, MineResult, Note};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::{judgment, timing};
-use log::{debug, warn};
-use rustc_hash::FxBuildHasher;
-use serde::Serialize;
-use smallvec::{SmallVec, smallvec};
+use deadlib_log::{debug, warn};
+use deadlib_hash::FxBuildHasher;
+use deadlib_collection::{SmallVec, smallvec};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Write as _;
@@ -25,7 +24,10 @@ pub mod import;
 pub mod itl;
 pub mod leaderboard;
 pub mod local_store;
+pub mod name_entry;
+pub mod radar;
 pub mod select_music;
+pub mod session_summary;
 pub mod stage_stats;
 pub use column_judgments::*;
 pub use event_progress::*;
@@ -83,27 +85,30 @@ pub use leaderboard::*;
 pub use local_store::*;
 pub use select_music::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
-pub enum Grade {
-    Quint,
-    Tier01,
-    Tier02,
-    Tier03,
-    Tier04,
-    Tier05,
-    Tier06,
-    Tier07,
-    Tier08,
-    Tier09,
-    Tier10,
-    Tier11,
-    Tier12,
-    Tier13,
-    Tier14,
-    Tier15,
-    Tier16,
-    Tier17,
-    Failed,
+bincode::wire_unit_enum! {
+    range;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Grade {
+        Quint = 0,
+        Tier01 = 1,
+        Tier02 = 2,
+        Tier03 = 3,
+        Tier04 = 4,
+        Tier05 = 5,
+        Tier06 = 6,
+        Tier07 = 7,
+        Tier08 = 8,
+        Tier09 = 9,
+        Tier10 = 10,
+        Tier11 = 11,
+        Tier12 = 12,
+        Tier13 = 13,
+        Tier14 = 14,
+        Tier15 = 15,
+        Tier16 = 16,
+        Tier17 = 17,
+        Failed = 18,
+    }
 }
 
 impl Grade {
@@ -173,19 +178,23 @@ impl Grade {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
-pub struct CachedScore {
-    pub grade: Grade,
-    pub score_percent: f64,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct CachedScore {
+        pub grade: Grade,
+        pub score_percent: f64,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+    }
 }
 
-/// An earned full-combo lamp, independent of the highest percentage score.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
-pub struct CachedLamp {
-    pub index: u8,
-    pub judge_count: Option<u8>,
+bincode::wire_struct! {
+    /// An earned full-combo lamp, independent of the highest percentage score.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CachedLamp {
+        pub index: u8,
+        pub judge_count: Option<u8>,
+    }
 }
 
 impl CachedLamp {
@@ -219,24 +228,28 @@ pub struct CachedWheelScores {
     pub pass_rate_hundredths: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
-pub struct LocalScoreBestScalar {
-    pub grade: Grade,
-    pub percent: f64,
+bincode::wire_struct! {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct LocalScoreBestScalar {
+        pub grade: Grade,
+        pub percent: f64,
+    }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Encode, Decode)]
-pub struct LocalScoreIndex {
-    pub best_itg: HashMap<String, CachedScore>,
-    pub best_ex: HashMap<String, LocalScoreBestScalar>,
-    pub best_hard_ex: HashMap<String, LocalScoreBestScalar>,
-    pub best_pass_rate: HashMap<String, u32>,
-    // Part of the session profile index under the local-score mutex, with at
-    // most one lamp per saved chart. Rebuilt at profile load and updated on
-    // score append; wheel reads only look up entries, never scan or insert.
-    // Misses fall back to available score lamps. No independent eviction or
-    // maintenance; snapshots, destruction and logging follow the score index.
-    pub best_lamp: HashMap<String, CachedLamp>,
+bincode::wire_struct! {
+    #[derive(Debug, Default, Clone, PartialEq)]
+    pub struct LocalScoreIndex {
+        pub best_itg: HashMap<String, CachedScore>,
+        pub best_ex: HashMap<String, LocalScoreBestScalar>,
+        pub best_hard_ex: HashMap<String, LocalScoreBestScalar>,
+        pub best_pass_rate: HashMap<String, u32>,
+        // Part of the session profile index under the local-score mutex, with at
+        // most one lamp per saved chart. Rebuilt at profile load and updated on
+        // score append; wheel reads only look up entries, never scan or insert.
+        // Misses fall back to available score lamps. No independent eviction or
+        // maintenance; snapshots, destruction and logging follow the score index.
+        pub best_lamp: HashMap<String, CachedLamp>,
+    }
 }
 
 #[derive(Default)]
@@ -393,7 +406,7 @@ impl AcScoreCacheState {
         ex_percent: f64,
         hard_ex_percent: f64,
         is_fail: bool,
-        submitted_at: DateTime<Utc>,
+        submitted_at: UtcDateTime,
     ) -> Option<Arc<HashMap<String, ArrowCloudScores>>> {
         let new_scores = ArrowCloudScores {
             itg: arrowcloud_score_from_submit_percent(itg_percent, is_fail, submitted_at),
@@ -1251,7 +1264,7 @@ pub fn runtime_merge_ac_submit_scores(
     ex_percent: f64,
     hard_ex_percent: f64,
     is_fail: bool,
-    submitted_at: DateTime<Utc>,
+    submitted_at: UtcDateTime,
     score_paths: ProfilePathsFn,
 ) -> ScoreCacheRuntimeResult {
     let mut result = runtime_ensure_ac_score_cache_loaded(profile_id, score_paths);
@@ -1286,7 +1299,7 @@ pub fn runtime_write_ac_submit_scores(
     ex_percent: f64,
     hard_ex_percent: f64,
     is_fail: bool,
-    submitted_at: DateTime<Utc>,
+    submitted_at: UtcDateTime,
     score_paths: ProfilePathsFn,
 ) -> Vec<(ScoreCacheRuntimeKind, ScoreCacheRuntimeResult)> {
     vec![(
@@ -1377,7 +1390,7 @@ pub fn runtime_write_logged_ac_submit_scores(
     ex_percent: f64,
     hard_ex_percent: f64,
     is_fail: bool,
-    submitted_at: DateTime<Utc>,
+    submitted_at: UtcDateTime,
     score_paths: ProfilePathsFn,
 ) {
     log_score_cache_results(runtime_write_ac_submit_scores(
@@ -2211,7 +2224,7 @@ fn merged_profile_scores_from_sources<'a>(
 
     let capacity =
         local.map_or(0, HashMap::len) + gs.map_or(0, HashMap::len) + ac.map_or(0, HashMap::len);
-    let mut merged = hashbrown::HashMap::with_capacity_and_hasher(capacity, FxBuildHasher);
+    let mut merged = deadlib_collection::HashMap::with_capacity_and_hasher(capacity, FxBuildHasher);
     let mut insert = |chart_hash: &'a str, score: CachedScore| {
         merged
             .entry(chart_hash)
@@ -2238,11 +2251,18 @@ fn merged_profile_scores_from_sources<'a>(
             }
         }
     }
-    collect_sorted_profile_scores(
-        merged
-            .into_iter()
-            .map(|(hash, score)| (hash.to_owned(), score)),
-    )
+    // Sort dense borrowed records before cloning chart hashes into the
+    // output. The map's probe index can be dropped without another rehash.
+    let sorted = if merged.keys().all(|hash| hash.len() == 16) {
+        merged.into_sorted_by_key(|hash, _| {
+            u128::from_be_bytes(hash.as_bytes().try_into().expect("16-byte chart hash"))
+        })
+    } else {
+        merged.into_sorted_by_key(|hash, _| *hash)
+    };
+    sorted
+        .map(|(hash, score)| (hash.to_owned(), score))
+        .collect()
 }
 
 impl HeldScoreCaches {
@@ -2860,29 +2880,32 @@ impl RejectReason {
     }
 }
 
-/// Server-side grade name returned by `ArrowCloud`'s grading systems.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
-pub enum ArrowCloudServerGrade {
-    Sex,
-    Quint,
-    Quad,
-    Tristar,
-    Twostar,
-    Star,
-    SPlus,
-    S,
-    SMinus,
-    APlus,
-    A,
-    AMinus,
-    BPlus,
-    B,
-    BMinus,
-    CPlus,
-    C,
-    CMinus,
-    D,
-    Failed,
+bincode::wire_unit_enum! {
+    range;
+    /// Server-side grade name returned by `ArrowCloud`'s grading systems.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ArrowCloudServerGrade {
+        Sex = 0,
+        Quint = 1,
+        Quad = 2,
+        Tristar = 3,
+        Twostar = 4,
+        Star = 5,
+        SPlus = 6,
+        S = 7,
+        SMinus = 8,
+        APlus = 9,
+        A = 10,
+        AMinus = 11,
+        BPlus = 12,
+        B = 13,
+        BMinus = 14,
+        CPlus = 15,
+        C = 16,
+        CMinus = 17,
+        D = 18,
+        Failed = 19,
+    }
 }
 
 impl ArrowCloudServerGrade {
@@ -2947,7 +2970,7 @@ pub struct ArrowCloudScore {
     /// 0.0..=1.0, from the API percent divided by 100.
     pub score_percent: f64,
     pub server_grade: Option<ArrowCloudServerGrade>,
-    pub played_at: Option<DateTime<Utc>>,
+    pub played_at: Option<UtcDateTime>,
     pub play_id: Option<i64>,
     pub is_fail: bool,
 }
@@ -2977,7 +3000,7 @@ impl<C> Decode<C> for ArrowCloudScore {
         let played_at_ms = Option::<i64>::decode(decoder)?;
         let play_id = Option::<i64>::decode(decoder)?;
         let is_fail = bool::decode(decoder)?;
-        let played_at = played_at_ms.and_then(|ms| Utc.timestamp_millis_opt(ms).single());
+        let played_at = played_at_ms.and_then(|ms| UtcDateTime::from_millis(ms));
         Ok(Self {
             score_percent,
             server_grade,
@@ -3019,12 +3042,14 @@ impl ArrowCloudScore {
     }
 }
 
-/// Cached AC scores for a single chart, one entry per global leaderboard.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Encode, Decode)]
-pub struct ArrowCloudScores {
-    pub itg: Option<ArrowCloudScore>,
-    pub ex: Option<ArrowCloudScore>,
-    pub hard_ex: Option<ArrowCloudScore>,
+bincode::wire_struct! {
+    /// Cached AC scores for a single chart, one entry per global leaderboard.
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    pub struct ArrowCloudScores {
+        pub itg: Option<ArrowCloudScore>,
+        pub ex: Option<ArrowCloudScore>,
+        pub hard_ex: Option<ArrowCloudScore>,
+    }
 }
 
 impl ArrowCloudScores {
@@ -3046,53 +3071,6 @@ impl ArrowCloudScores {
     }
 }
 
-#[inline]
-fn arrowcloud_canonical_utc(date: &str) -> Option<DateTime<Utc>> {
-    let bytes = date.as_bytes();
-    if (bytes.len() == 20 || bytes.len() == 24)
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[10] == b'T'
-        && bytes[13] == b':'
-        && bytes[16] == b':'
-        && bytes[bytes.len() - 1] == b'Z'
-        && (bytes.len() == 20 || bytes[19] == b'.')
-        && bytes[5] <= b'1'
-        && bytes[17] < b'6'
-    {
-        let digits = |part: &[u8]| {
-            part.iter().try_fold(0u32, |value, &byte| {
-                byte.is_ascii_digit()
-                    .then(|| value * 10 + u32::from(byte - b'0'))
-            })
-        };
-        let canonical = || {
-            let year = digits(&bytes[..4])?;
-            let month = digits(&bytes[5..7])?;
-            let day = digits(&bytes[8..10])?;
-            let hour = digits(&bytes[11..13])?;
-            let minute = digits(&bytes[14..16])?;
-            let second = digits(&bytes[17..19])?;
-            let millis = if bytes.len() == 24 {
-                digits(&bytes[20..23])?
-            } else {
-                0
-            };
-            // Chrono's general parser retains its leap-second representation.
-            if second >= 60 {
-                return None;
-            }
-            chrono::NaiveDate::from_ymd_opt(year as i32, month, day)?
-                .and_hms_milli_opt(hour, minute, second, millis)
-                .map(|time| time.and_utc())
-        };
-        if let Some(parsed) = canonical() {
-            return Some(parsed);
-        }
-    }
-    None
-}
-
 pub fn arrowcloud_score_from_retrieve_fields(
     score: Option<f64>,
     grade: Option<&str>,
@@ -3102,13 +3080,7 @@ pub fn arrowcloud_score_from_retrieve_fields(
 ) -> Option<ArrowCloudScore> {
     let percent_0_100 = score?.clamp(0.0, 100.0);
     let server_grade = grade.and_then(ArrowCloudServerGrade::from_server_str);
-    let played_at = date.and_then(|date| {
-        arrowcloud_canonical_utc(date).or_else(|| {
-            DateTime::parse_from_rfc3339(date)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc))
-        })
-    });
+    let played_at = date.and_then(parse_rfc3339);
     Some(ArrowCloudScore {
         score_percent: percent_0_100 / 100.0,
         server_grade,
@@ -3122,7 +3094,7 @@ pub fn arrowcloud_score_from_retrieve_fields(
 pub fn arrowcloud_score_from_submit_percent(
     percent_0_100: f64,
     is_fail: bool,
-    submitted_at: DateTime<Utc>,
+    submitted_at: UtcDateTime,
 ) -> Option<ArrowCloudScore> {
     if !percent_0_100.is_finite() {
         return None;
@@ -3323,9 +3295,9 @@ impl ArrowCloudLeaderboard {
     }
 }
 
-impl Serialize for ArrowCloudLeaderboard {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u32(self.id())
+impl deadlib_serialize::json::Encode for ArrowCloudLeaderboard {
+    fn encode<const PRETTY: bool>(&self, writer: &mut deadlib_serialize::json::Writer<'_, PRETTY>) {
+        deadlib_serialize::json::Encode::encode(&self.id(), writer);
     }
 }
 
@@ -4405,19 +4377,23 @@ pub fn fix_local_ex_grade(grade: Grade, ex_score_percent: f64) -> Grade {
 pub const LOCAL_SCORE_VERSION: u16 = 1;
 pub const LOCAL_SCORE_INDEX_VERSION: u16 = 5;
 
-#[derive(Debug, Clone, Encode, Decode)]
-struct LocalScoreIndexFile {
-    version: u16,
-    index: LocalScoreIndex,
+bincode::wire_struct! {
+    #[derive(Debug, Clone)]
+    struct LocalScoreIndexFile {
+        version: u16,
+        index: LocalScoreIndex,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
-pub struct LocalReplayEdge {
-    pub event_music_time_ns: SongTimeNs,
-    pub lane: u8,
-    pub pressed: bool,
-    // 0 = Keyboard, 1 = Gamepad
-    pub source: u8,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct LocalReplayEdge {
+        pub event_music_time_ns: SongTimeNs,
+        pub lane: u8,
+        pub pressed: bool,
+        // 0 = Keyboard, 1 = Gamepad
+        pub source: u8,
+    }
 }
 
 impl LocalReplayEdge {
@@ -4723,52 +4699,56 @@ pub fn local_summary_score_save_decision(
     LocalSummaryScoreSaveDecision::Save
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Encode, Decode)]
-pub struct LocalScoreHeader {
-    pub version: u16,
-    pub played_at_ms: i64,
-    pub music_rate: f32,
-    pub score_percent: f64,
-    pub grade_code: u8,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
-    pub ex_score_percent: f64,
-    pub hard_ex_score_percent: f64,
-    // Fantastic, Excellent, Great, Decent, WayOff, Miss (row judgments)
-    pub judgment_counts: [u32; 6],
-    pub holds_held: u32,
-    pub holds_total: u32,
-    pub rolls_held: u32,
-    pub rolls_total: u32,
-    pub mines_avoided: u32,
-    pub mines_total: u32,
-    pub hands_achieved: u32,
-    pub fail_time: Option<f32>,
-    pub beat0_time_ns: SongTimeNs,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct LocalScoreHeader {
+        pub version: u16,
+        pub played_at_ms: i64,
+        pub music_rate: f32,
+        pub score_percent: f64,
+        pub grade_code: u8,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+        pub ex_score_percent: f64,
+        pub hard_ex_score_percent: f64,
+        // Fantastic, Excellent, Great, Decent, WayOff, Miss (row judgments)
+        pub judgment_counts: [u32; 6],
+        pub holds_held: u32,
+        pub holds_total: u32,
+        pub rolls_held: u32,
+        pub rolls_total: u32,
+        pub mines_avoided: u32,
+        pub mines_total: u32,
+        pub hands_achieved: u32,
+        pub fail_time: Option<f32>,
+        pub beat0_time_ns: SongTimeNs,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub struct LocalScoreEntry {
-    pub version: u16,
-    pub played_at_ms: i64,
-    pub music_rate: f32,
-    pub score_percent: f64,
-    pub grade_code: u8,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
-    pub ex_score_percent: f64,
-    pub hard_ex_score_percent: f64,
-    pub judgment_counts: [u32; 6],
-    pub holds_held: u32,
-    pub holds_total: u32,
-    pub rolls_held: u32,
-    pub rolls_total: u32,
-    pub mines_avoided: u32,
-    pub mines_total: u32,
-    pub hands_achieved: u32,
-    pub fail_time: Option<f32>,
-    pub beat0_time_ns: SongTimeNs,
-    pub replay: Vec<LocalReplayEdge>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct LocalScoreEntry {
+        pub version: u16,
+        pub played_at_ms: i64,
+        pub music_rate: f32,
+        pub score_percent: f64,
+        pub grade_code: u8,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+        pub ex_score_percent: f64,
+        pub hard_ex_score_percent: f64,
+        pub judgment_counts: [u32; 6],
+        pub holds_held: u32,
+        pub holds_total: u32,
+        pub rolls_held: u32,
+        pub rolls_total: u32,
+        pub mines_avoided: u32,
+        pub mines_total: u32,
+        pub hands_achieved: u32,
+        pub fail_time: Option<f32>,
+        pub beat0_time_ns: SongTimeNs,
+        pub replay: Vec<LocalReplayEdge>,
+    }
 }
 
 impl LocalScoreEntry {
@@ -5134,23 +5114,27 @@ pub fn update_local_score_index(
 }
 
 #[cfg(test)]
-#[derive(Debug, Clone, Encode, Decode)]
-struct GsScoreEntryV1 {
-    score_percent: f64,
-    grade_code: u8,
-    lamp_index: Option<u8>,
-    username: String,
-    fetched_at_ms: i64,
+bincode::wire_struct! {
+    #[derive(Debug, Clone)]
+    struct GsScoreEntryV1 {
+        score_percent: f64,
+        grade_code: u8,
+        lamp_index: Option<u8>,
+        username: String,
+        fetched_at_ms: i64,
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Encode, Decode)]
-pub struct GsScoreEntry {
-    pub score_percent: f64,
-    pub grade_code: u8,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
-    pub username: String,
-    pub fetched_at_ms: i64,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct GsScoreEntry {
+        pub score_percent: f64,
+        pub grade_code: u8,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+        pub username: String,
+        pub fetched_at_ms: i64,
+    }
 }
 
 #[must_use]
@@ -5180,25 +5164,29 @@ pub fn cached_score_from_gs_entry(entry: &GsScoreEntry) -> CachedScore {
     ))
 }
 
-#[derive(bincode::BorrowDecode)]
-struct GsScoreEntryV1Ref<'a> {
-    score_percent: f64,
-    grade_code: u8,
-    lamp_index: Option<u8>,
-    username: &'a str,
-    fetched_at_ms: i64,
+bincode::wire_struct! {
+    borrow;
+    struct GsScoreEntryV1Ref<'a> {
+        score_percent: f64,
+        grade_code: u8,
+        lamp_index: Option<u8>,
+        username: &'a str,
+        fetched_at_ms: i64,
+    }
 }
 
 // The wire fields/order match GsScoreEntry. Readers that only compare or
 // summarize scores can borrow the username from their reusable input buffer.
-#[derive(bincode::BorrowDecode)]
-pub(crate) struct GsScoreEntryRef<'a> {
-    pub score_percent: f64,
-    pub grade_code: u8,
-    pub lamp_index: Option<u8>,
-    pub lamp_judge_count: Option<u8>,
-    pub username: &'a str,
-    pub fetched_at_ms: i64,
+bincode::wire_struct! {
+    borrow;
+    pub(crate) struct GsScoreEntryRef<'a> {
+        pub score_percent: f64,
+        pub grade_code: u8,
+        pub lamp_index: Option<u8>,
+        pub lamp_judge_count: Option<u8>,
+        pub username: &'a str,
+        pub fetched_at_ms: i64,
+    }
 }
 
 impl GsScoreEntryRef<'_> {
@@ -7961,7 +7949,7 @@ mod tests {
                 itg: Some(ArrowCloudScore {
                     score_percent: 0.9,
                     server_grade: None,
-                    played_at: Some(Utc.timestamp_opt(1, 0).unwrap()),
+                    played_at: Some(UtcDateTime::from_timestamp(1, 0).unwrap()),
                     play_id: Some(1),
                     is_fail: false,
                 }),
@@ -10034,9 +10022,9 @@ mod tests {
 
     #[test]
     fn arrowcloud_leaderboard_serializes_as_integer() {
-        let json = serde_json::to_string(&ArrowCloudLeaderboard::Itg).unwrap();
+        let json = deadlib_serialize::json::to_string(&ArrowCloudLeaderboard::Itg);
         assert_eq!(json, "3");
-        let json = serde_json::to_string(&ArrowCloudLeaderboard::ALL_GLOBAL).unwrap();
+        let json = deadlib_serialize::json::to_string(&ArrowCloudLeaderboard::ALL_GLOBAL);
         assert_eq!(json, "[4,2,3]");
     }
 
@@ -10177,7 +10165,7 @@ mod tests {
 
     #[test]
     fn arrowcloud_submit_percent_clamps_and_rejects_nan() {
-        let submitted_at = Utc.timestamp_millis_opt(1_777_835_417_504).unwrap();
+        let submitted_at = UtcDateTime::from_millis(1_777_835_417_504).unwrap();
         let score = arrowcloud_score_from_submit_percent(120.0, false, submitted_at)
             .expect("finite submit percent should decode");
 
@@ -11612,7 +11600,7 @@ mod tests {
         let original = ArrowCloudScore {
             score_percent: 0.9989,
             server_grade: Some(ArrowCloudServerGrade::Tristar),
-            played_at: Some(Utc.timestamp_millis_opt(1_777_835_417_504).unwrap()),
+            played_at: Some(UtcDateTime::from_millis(1_777_835_417_504).unwrap()),
             play_id: Some(12345),
             is_fail: false,
         };
@@ -11654,7 +11642,7 @@ mod tests {
             itg: arrowcloud_score_from_submit_percent(
                 98.5,
                 false,
-                Utc.timestamp_opt(1, 0).unwrap(),
+                UtcDateTime::from_timestamp(1, 0).unwrap(),
             ),
             ..ArrowCloudScores::default()
         };

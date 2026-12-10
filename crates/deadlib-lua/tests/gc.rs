@@ -1,4 +1,74 @@
 use deadlib_lua::{Value, Vm, compile};
+
+#[test]
+fn dormant_threads_keep_their_entry_and_environment_through_full_collections() {
+    let program = compile(
+        br#"
+        local weak = setmetatable({}, {__mode = 'v'})
+        local function make_thread()
+            local payload = {answer = 42}
+            local entry = function() return payload.answer end
+            local environment = {marker = 19}
+            local thread = coroutine.create(entry)
+            debug.setfenv(thread, environment)
+            weak[1], weak[2], weak[3] = entry, environment, payload
+            return thread
+        end
+        local thread = make_thread()
+        for i = 1, 5 do collectgarbage('collect') end
+        assert(type(weak[1]) == 'function')
+        assert(debug.getfenv(thread) == weak[2] and weak[2].marker == 19)
+        assert(weak[3].answer == 42)
+        local ok, answer = coroutine.resume(thread)
+        assert(ok)
+        return answer
+        "#,
+    )
+    .unwrap();
+    assert_eq!(Vm::new().execute(&program).unwrap(), [Value::Number(42.0)]);
+}
+
+#[test]
+fn parked_stack_maps_keep_live_locals_and_varargs_and_release_dead_slots() {
+    let program = compile(
+        br#"
+        local weak = setmetatable({}, {__mode = 'v'})
+        do
+            local environment = {marker = 17}
+            debug.setfenv(coroutine.yield, environment)
+            weak[4] = environment
+        end
+        local function entry(...)
+            local kept = {answer = 42}
+            weak[1] = kept
+            do
+                local discarded = {}
+                weak[2] = discarded
+            end
+            coroutine.yield(19)
+            return kept.answer, ...
+        end
+        local thread = coroutine.create(entry)
+        local extra = {marker = 23}
+        weak[3] = extra
+        local ok, yielded = coroutine.resume(thread, extra)
+        assert(ok and yielded == 19)
+        extra = nil
+        coroutine.yield = nil
+        for i = 1, 4 do collectgarbage('collect') end
+        local name, kept = debug.getlocal(thread, 1, 2)
+        assert(name == 'kept' and kept == weak[1])
+        assert(weak[2] == nil and weak[3].marker == 23)
+        assert(weak[4].marker == 17)
+        local done, answer, argument = coroutine.resume(thread)
+        assert(done and argument == weak[3])
+        return answer
+        "#,
+    )
+    .unwrap();
+    assert_eq!(Vm::new().execute(&program).unwrap(), [Value::Number(42.0)]);
+}
+
 #[derive(Debug, PartialEq)]
 enum Scalar {
     Nil,
@@ -49,6 +119,34 @@ fn weak_tables_preserve_lua51_strings_cycles_and_strong_values() {
 }
 
 #[test]
+fn scalar_weak_arrays_keep_the_metatable_and_track_new_weak_values() {
+    let program = compile(
+        br#"
+        local t = setmetatable({17, false}, {
+            __mode = string.rep('x', 256) .. 'v',
+            payload = {42},
+        })
+        collectgarbage('collect')
+        assert(t[1] == 17 and t[2] == false)
+        assert(getmetatable(t).payload[1] == 42)
+
+        local function insert_values(t)
+            t[1] = {}
+            t.temporary = {}
+        end
+        insert_values(t)
+        collectgarbage('collect')
+        assert(t[1] == nil and t.temporary == nil and t[2] == false)
+        return getmetatable(t).payload[1]
+        "#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(vm.execute(&program).unwrap(), [Value::Number(42.0)]);
+    }
+}
+
+#[test]
 fn collected_threads_close_surviving_cells_and_preserve_identity() {
     for source in [
         "collectgarbage('stop');local w=setmetatable({},{__mode='v'});local f;do local co=coroutine.wrap(function()local n=10;coroutine.yield(function()n=n+1;return n end)end);f=co();w[1]=co end;collectgarbage();return w[1],f(),f()",
@@ -88,6 +186,45 @@ keep=nil;collectgarbage()
 return n,keys,values,next(w)=='strings remain strong'
 "#,
     );
+}
+
+#[test]
+fn weak_hash_cleanup_preserves_field_versions_and_deleted_cursors() {
+    let prepare = compile(
+        br#"
+collectgarbage('stop')
+weak = setmetatable({false}, {__mode='v'})
+weak[1] = {}
+for i = 1, 100 do weak['field'..i] = {} end
+weak[true] = {}
+weak.live = 42
+return weak
+"#,
+    )
+    .unwrap();
+    let collect = compile(
+        br#"
+collectgarbage('collect')
+local k,v = next(weak)
+assert(k == 'live' and v == 42 and next(weak,k) == nil)
+assert(pcall(next, weak, 'field100'))
+"#,
+    )
+    .unwrap();
+    for native in [false, true] {
+        let mut vm = if native {
+            Vm::try_new_with_lua51_table_order().unwrap()
+        } else {
+            Vm::new()
+        };
+        let [Value::Table(table)] = *vm.execute(&prepare).unwrap() else {
+            panic!("expected a weak table");
+        };
+        let before = vm.raw_fields_version(table).unwrap();
+        vm.execute(&collect).unwrap();
+        let expected = before.wrapping_add(if native { 201 } else { 101 });
+        assert_eq!(vm.raw_fields_version(table).unwrap(), expected);
+    }
 }
 
 #[test]

@@ -14,19 +14,15 @@ use crate::theme::{
     MachineFlowOptions, ThemePresentationOptions, ThemeShortcutOptions, load_machine_flow_options,
     load_theme_presentation_options, load_theme_shortcut_options,
 };
-use deadlib_audio::LinuxAudioBackend;
-use deadlib_audio_core::AudioOutputMode;
-use deadlib_input_native::WindowsPadBackend;
+use deadlib_audio_core::{AudioOutputMode, LinuxAudioBackend};
 use deadlib_platform::display::FullscreenType;
-use deadlib_present::color::Color;
-use deadlib_render_core::{BackendType, PresentModePolicy};
+use deadlib_platform::input::{KeyCode, WindowsPadBackend};
+use deadlib_render_core::{BackendType, PresentModePolicy, color::Color};
+use deadsync_core::lights::{DriverKind, GameplayPadLightMode, SerialPortName};
+use deadsync_input::devices::SmxPadPreset;
 use deadsync_input::parse_keycode_to_key;
-use deadsync_lights::{
-    SerialPortName, parse_driver_or_default, parse_gameplay_pad_lights_or_default,
-};
 use std::path::Path;
 use std::str::FromStr;
-use winit::keyboard::KeyCode;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConfigLoadDefaults<F, P, V, W, S, L, M, D, G, R, C, K> {
@@ -190,12 +186,22 @@ pub fn load_app_config(conf: &SimpleIni, default: Config) -> Config {
             legacy_unhinged_policy: PresentModePolicy::Immediate,
             parse_video_renderer: |value| BackendType::from_str(value).ok(),
             parse_gamepad_backend: |value| WindowsPadBackend::from_str(value).ok(),
-            parse_smx_pad_config: |value| deadsync_smx::SmxPadPreset::from_str(value).ok(),
+            parse_smx_pad_config: |value| SmxPadPreset::from_str(value).ok(),
             parse_linux_backend: |value| LinuxAudioBackend::from_str(value).ok(),
             parse_audio_output_mode: |value| AudioOutputMode::from_str(value).ok(),
             parse_input_debounce_seconds: deadsync_input::parse_input_debounce_seconds,
-            parse_lights_driver: parse_driver_or_default,
-            parse_gameplay_pad_lights: parse_gameplay_pad_lights_or_default,
+            parse_lights_driver: |raw, default| {
+                raw.parse().unwrap_or_else(|_| {
+                    deadlib_log::warn!("Ignoring unknown LightsDriver value '{raw}'");
+                    default
+                })
+            },
+            parse_gameplay_pad_lights: |raw, default| {
+                raw.parse().unwrap_or_else(|_| {
+                    deadlib_log::warn!("Ignoring unknown GameplayPadLights value '{raw}'");
+                    default
+                })
+            },
             parse_lights_com_port: SerialPortName::parse,
             parse_color: Color::from_hex,
             parse_key: parse_keycode_to_key,
@@ -274,6 +280,7 @@ const fn apply_system_opts(loaded: SystemOptions, cfg: &mut Config) {
     cfg.translated_titles = loaded.translated_titles;
     cfg.bg_brightness = loaded.bg_brightness;
     cfg.song_lua_mode = loaded.song_lua_mode;
+    cfg.fast_note_rendering = loaded.fast_note_rendering;
     cfg.center_1player_notefield = loaded.center_1player_notefield;
     cfg.center_image_translate_x = loaded.center_image_translate_x;
     cfg.center_image_translate_y = loaded.center_image_translate_y;
@@ -301,6 +308,7 @@ const fn apply_system_opts(loaded: SystemOptions, cfg: &mut Config) {
     cfg.smx_underglow_grb = loaded.smx_underglow_grb;
     cfg.gfx_debug = loaded.gfx_debug;
     cfg.global_offset_seconds = loaded.global_offset_seconds;
+    cfg.pad_stick_seconds = loaded.pad_stick_seconds;
     cfg.language_flag = loaded.language_flag;
     cfg.log_level = loaded.log_level;
     cfg.log_to_file = loaded.log_to_file;
@@ -308,7 +316,7 @@ const fn apply_system_opts(loaded: SystemOptions, cfg: &mut Config) {
 }
 
 const fn apply_system_hardware_opts(
-    hardware: SystemInputHardwareLoadOptions<WindowsPadBackend, deadsync_smx::SmxPadPreset>,
+    hardware: SystemInputHardwareLoadOptions<WindowsPadBackend, SmxPadPreset>,
     cfg: &mut Config,
 ) {
     cfg.windows_gamepad_backend = hardware.gamepad_backend;
@@ -399,11 +407,7 @@ const fn apply_select_music_opts(loaded: SelectMusicOptions, cfg: &mut Config) {
 
 const fn apply_runtime_opts(
     loaded: RuntimeOptions,
-    io: RuntimeIoLoadOptions<
-        deadsync_lights::DriverKind,
-        deadsync_lights::GameplayPadLightMode,
-        SerialPortName,
-    >,
+    io: RuntimeIoLoadOptions<DriverKind, GameplayPadLightMode, SerialPortName>,
     cfg: &mut Config,
 ) {
     cfg.fastload = loaded.fastload;
@@ -417,6 +421,7 @@ const fn apply_runtime_opts(
     cfg.delayed_back = loaded.delayed_back;
     cfg.three_key_navigation = loaded.three_key_navigation;
     cfg.use_fsrs = loaded.use_fsrs;
+    cfg.snek_sensor_debugging = loaded.snek_sensor_debugging;
     cfg.pac_drive_light_ordering = loaded.pac_drive_light_ordering;
     cfg.lights_simplify_bass = loaded.lights_simplify_bass;
     cfg.only_dedicated_menu_buttons = loaded.only_dedicated_menu_buttons;
@@ -430,7 +435,7 @@ const fn apply_runtime_opts(
 }
 
 const fn apply_theme_presentation(loaded: ThemePresentationOptions, cfg: &mut Config) {
-    cfg.simply_love_color = loaded.simply_love_color;
+    cfg.theme_color = loaded.theme_color;
     cfg.show_select_music_gameplay_timer = loaded.show_select_music_gameplay_timer;
     cfg.keyboard_features = loaded.keyboard_features;
     cfg.visual_style = loaded.visual_style;
@@ -451,6 +456,7 @@ const fn apply_machine_flow(
 ) {
     cfg.machine_show_eval_summary = loaded.machine_show_eval_summary;
     cfg.machine_easter_eggs = loaded.machine_easter_eggs;
+    cfg.christmas_mode = loaded.christmas_mode;
     cfg.machine_nice_sound = loaded.machine_nice_sound;
     cfg.machine_show_name_entry = loaded.machine_show_name_entry;
     cfg.machine_show_gameover = loaded.machine_show_gameover;

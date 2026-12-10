@@ -531,3 +531,270 @@ return same, version(t) ~= first
         [Value::Boolean(true), Value::Boolean(true)]
     );
 }
+
+#[test]
+fn next_fixed_results_keep_deleted_controls_errors_and_call_hooks() {
+    let mut vm = Vm::new();
+    assert_eq!(
+        execute(
+            &mut vm,
+            br#"
+local function advance(t, key)
+    assert(t)
+    local k, v = next(t, key)
+    return k, v
+end
+local t = {11, nil, 33}
+local k, v = advance(t, nil)
+assert(k == 1 and v == 11)
+t[k] = nil
+k, v = advance(t, k)
+assert(k == 3 and v == 33)
+k, v = advance(t, k)
+assert(k == nil and v == nil)
+local ok, message = pcall(advance, t, 'missing')
+assert(not ok and string.find(message, "invalid key to 'next'", 1, true))
+
+local native_next, calls = next, 0
+debug.sethook(function(event)
+    if event == 'call' and debug.getinfo(2, 'f').func == native_next then
+        calls = calls + 1
+    end
+end, 'c')
+k, v = advance(t, nil)
+debug.sethook()
+return k, v, calls
+"#,
+        ),
+        [Value::Number(3.0), Value::Number(33.0), Value::Number(1.0)]
+    );
+}
+
+#[test]
+fn table_search_preserves_native_fallbacks_and_false_keys() {
+    let mut vm = Vm::new();
+    assert_eq!(
+        execute(
+            &mut vm,
+            br#"
+local absent = {}
+scan_next, scan_table, scan_assert = next, {alpha = 42, beta = false}, assert
+local function search(name)
+    local n, v
+    while 1 do
+        n, v = scan_next(scan_table, n)
+        if not n then return absent end
+        scan_assert(v ~= nil)
+        if n == name then return v end
+    end
+end
+assert(search('alpha') == 42 and search('beta') == false)
+assert(search('gamma') == absent and search(nil) == absent)
+scan_table[false] = 'end of scan'
+assert(search(false) == absent)
+scan_table[false] = nil
+local original_next = scan_next
+scan_next = function(t, key) return nil end
+assert(search('alpha') == absent)
+scan_next = original_next
+local calls = 0
+scan_assert = function(value)
+    assert(value)
+    calls = calls + 1
+end
+assert(search('alpha') == 42 and calls > 0)
+return true
+"#,
+        ),
+        [Value::Boolean(true)]
+    );
+}
+
+#[test]
+fn pairs_search_preserves_false_keys_and_replaced_iterators() {
+    let mut vm = Vm::new();
+    assert_eq!(
+        execute(
+            &mut vm,
+            br#"
+scan_pairs, scan_table = pairs, {alpha = false, [false] = 42}
+local function search(name)
+    for n, v in scan_pairs(scan_table) do
+        if n == name then return v end
+    end
+    return nil
+end
+assert(search('alpha') == false and search(false) == 42)
+assert(search(nil) == nil and search('missing') == nil)
+scan_pairs = function()
+    return function(_, key)
+        if key == nil then return 'alpha', 100 end
+    end, nil, nil
+end
+assert(search('alpha') == 100 and search(false) == nil)
+return true
+"#,
+        ),
+        [Value::Boolean(true)]
+    );
+}
+
+#[test]
+fn checked_pairs_count_preserves_updates_and_assertion_failures() {
+    let mut vm = Vm::new();
+    let program = compile(
+        br#"
+        local sentinel = {saved = 17}
+        local function capture() return sentinel.saved end
+        checked_counter = {count = 5}
+        checked_assert = assert
+        function check_pairs(t)
+            for k, v in pairs(t) do
+                checked_counter.count = checked_counter.count + 2
+                checked_assert(k and v and t[k] == v)
+            end
+        end
+        check_pairs({4, 0, 12, label = 9})
+        assert(checked_counter.count == 13 and capture() == 17)
+        check_pairs({})
+        assert(checked_counter.count == 13)
+        checked_assert = function(condition)
+            assert(condition)
+            checked_counter.calls = (checked_counter.calls or 0) + 1
+        end
+        check_pairs({1, 2, 3})
+        assert(checked_counter.count == 19 and checked_counter.calls == 3)
+        checked_assert = assert
+        check_pairs({1, false, 3, 4})
+    "#,
+    )
+    .unwrap();
+    let error = vm.execute(&program).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Runtime);
+    assert!(error.message().contains("assertion failed"), "{error}");
+    assert_eq!(
+        execute(&mut vm, b"return checked_counter.count"),
+        [Value::Number(23.0)]
+    );
+}
+
+#[test]
+fn dense_global_array_writes_preserve_hash_entries_and_newindex() {
+    let mut vm = Vm::new();
+    assert_eq!(
+        execute(
+            &mut vm,
+            br#"
+local function fill()
+    for i = 1, 20 do write_target[i] = i end
+end
+
+write_target = {name = 6}
+fill()
+assert(write_target.name == 6 and write_target[1] == 1 and write_target[20] == 20)
+
+write_target = {[3] = 90, [21] = 110, tag = 4}
+fill()
+assert(write_target[3] == 3 and write_target[21] == 110 and write_target.tag == 4)
+
+local count = 0
+write_target = setmetatable({}, {
+    __newindex = function(t, k, v)
+        count = count + 1
+        rawset(t, k, v + 1)
+    end,
+})
+fill()
+assert(count == 20 and write_target[1] == 2 and write_target[20] == 21)
+return true
+"#,
+        ),
+        [Value::Boolean(true)]
+    );
+}
+
+#[test]
+fn filtered_string_keys_respect_the_modulo_binding_and_table_metatable() {
+    let mut vm = Vm::new();
+    assert_eq!(
+        execute(
+            &mut vm,
+            br#"
+        local function populate(target, first, last)
+            for i = first, last do
+                if math.mod(i, 3) ~= 1 then
+                    target['key.' .. i] = i
+                end
+            end
+        end
+        local t = {}
+        populate(t, 0, 3201)
+        for i = 0, 3201 do
+            local expected = nil
+            if i % 3 ~= 1 then expected = i end
+            assert(t['key.' .. i] == expected)
+        end
+        local writes = 0
+        local proxy = setmetatable({}, {__newindex = function(_, key, value)
+            assert(key == 'key.' .. value)
+            writes = writes + 1
+        end})
+        populate(proxy, 0, 20)
+        assert(writes == 14)
+        local original = math.mod
+        math.mod = function() return 1 end
+        t = {}
+        populate(t, 0, 20)
+        assert(next(t) == nil)
+        math.mod = original
+        populate(t, 4294967260, 4294967295)
+        assert(t['key.4294967295'] == 4294967295 and t['key.4294967293'] == nil)
+        return true
+    "#,
+        ),
+        [Value::Boolean(true)]
+    );
+}
+
+#[test]
+fn filtered_string_keys_recheck_native_bindings_after_a_finalizer() {
+    let mut vm = Vm::new();
+    assert_eq!(
+        execute(
+            &mut vm,
+            br#"
+        local original = math.mod
+        collectgarbage('collect')
+        collectgarbage('setpause', 140)
+        collectgarbage('stop')
+        local finalized = 0
+        local proxy = newproxy(true)
+        getmetatable(proxy).__gc = function()
+            finalized = finalized + 1
+            math.mod = function() return 1 end
+        end
+        proxy = nil
+        collectgarbage('restart')
+        local target = {}
+        for i = 0, 49999 do
+            if math.mod(i, 3) ~= 1 then
+                target['record.' .. i] = i
+            end
+        end
+        assert(finalized == 1)
+        assert(target['record.0'] == 0 and target['record.49998'] == nil)
+        local last = 0
+        for key, value in pairs(target) do
+            assert(key == 'record.' .. value and original(value, 3) ~= 1)
+            if value > last then last = value end
+        end
+        for i = 0, last do
+            if original(i, 3) ~= 1 then assert(target['record.' .. i] == i) end
+        end
+        math.mod = original
+        return true
+    "#,
+        ),
+        [Value::Boolean(true)]
+    );
+}

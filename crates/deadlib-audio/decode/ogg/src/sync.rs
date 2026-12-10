@@ -1,6 +1,5 @@
 //! Buffered transport synchronization, separate from strict page grammar.
 use crate::{Error, MAX_PAGE_SIZE, Page, PageHeader, crc};
-use core::ops::Range;
 use std::io::{Read, Seek, SeekFrom};
 
 /// A complete, CRC-verified transport page. Synchronization preserves unknown
@@ -29,7 +28,7 @@ impl<'a> SyncedPage<'a> {
     /// Apply the published version/flag rules. Length and CRC have already
     /// been verified by synchronization, so conversion requires no new CRC pass.
     pub fn validated(self) -> Result<Page<'a>, Error> {
-        crate::page::header_size(self.bytes)?;
+        crate::page::check_version_flags(self.bytes[4], self.bytes[5])?;
         Ok(Page::verified(self.bytes))
     }
 }
@@ -62,7 +61,7 @@ pub struct SyncBuffer {
     filled: usize,
     length: usize,
     position: u64,
-    current: Option<(u64, Range<usize>)>,
+    returned: usize,
     unsynced: bool,
     limit: usize,
 }
@@ -88,7 +87,7 @@ impl SyncBuffer {
             filled: 0,
             length: 0,
             position: 0,
-            current: None,
+            returned: 0,
             unsynced: false,
             limit: max_buffered_bytes,
         }
@@ -113,17 +112,24 @@ impl SyncBuffer {
         self.filled = 0;
         self.length = 0;
         self.position = position;
-        self.current = None;
+        self.returned = 0;
         self.unsynced = false;
     }
     /// Append bytes, compacting consumed storage when needed. A rejected append
     /// leaves bytes, position, hole state and the last page unchanged.
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.prepare(bytes.len())?;
+        let spare = self
+            .data
+            .capacity()
+            .min(self.limit)
+            .saturating_sub(self.filled);
+        if bytes.len() > spare {
+            self.prepare(bytes.len())?;
+        }
         self.data.truncate(self.filled);
         self.data.extend_from_slice(bytes);
         self.filled = self.data.len();
-        self.current = None;
+        self.returned = 0;
         Ok(())
     }
     fn prepare(&mut self, additional: usize) -> Result<(), Error> {
@@ -152,14 +158,15 @@ impl SyncBuffer {
         Ok(())
     }
     pub fn current_page(&self) -> Option<LocatedSyncedPage<'_>> {
-        self.current
-            .as_ref()
-            .map(|(offset, range)| LocatedSyncedPage {
-                offset: *offset,
-                page: SyncedPage {
-                    bytes: &self.data[range.clone()],
-                },
-            })
+        (self.returned != 0).then(|| self.page())
+    }
+    fn page(&self) -> LocatedSyncedPage<'_> {
+        LocatedSyncedPage {
+            offset: self.position - self.returned as u64,
+            page: SyncedPage {
+                bytes: &self.data[self.start - self.returned..self.start],
+            },
+        }
     }
     fn advance(&mut self, bytes: usize) -> Result<(), Error> {
         let next = self
@@ -173,46 +180,43 @@ impl SyncBuffer {
     }
     fn step(&mut self) -> Result<Step, Error> {
         let bytes = &self.data[self.start..self.filled];
-        self.current = None;
+        self.returned = 0;
         // Appends preserve an already recognized header and its declared length.
-        if self.length != 0 && bytes.len() < self.length {
-            return Ok(Step::NeedMore);
-        }
-        if bytes.len() < 27 {
-            return Ok(Step::NeedMore);
-        }
-        if bytes.starts_with(b"OggS") {
-            let length = if self.length != 0 {
-                self.length
-            } else {
-                let header = 27 + bytes[26] as usize;
-                if bytes.len() < header {
-                    return Ok(Step::NeedMore);
-                }
-                self.length = header + crate::page::body_size(&bytes[27..header]);
-                self.length
-            };
-            if bytes.len() < length {
+        let mut length = self.length;
+        if length == 0 {
+            let Some(header) = bytes.first_chunk::<27>() else {
                 return Ok(Step::NeedMore);
+            };
+            if header.starts_with(b"OggS") {
+                let end = 27 + header[26] as usize;
+                let Some(lacing) = bytes.get(27..end) else {
+                    return Ok(Step::NeedMore);
+                };
+                length = end + crate::page::body_size(lacing);
+                self.length = length;
             }
-            let expected = u32::from_le_bytes(bytes[22..26].try_into().unwrap());
-            if crc::page_crc(&bytes[..length]) == expected {
-                let offset = self.position;
-                let range = self.start..self.start + length;
+        }
+        if length != 0 {
+            let Some(page) = bytes.get(..length) else {
+                return Ok(Step::NeedMore);
+            };
+            let expected = u32::from_le_bytes(page[22..26].try_into().unwrap());
+            if crc::page_crc(page) == expected {
                 self.advance(length)?;
-                self.current = Some((offset, range));
+                self.returned = length;
                 self.unsynced = false;
                 return Ok(Step::Page);
             }
         }
+        let first = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) ^ 0x4f4f_4f4f;
+        let matches = first.wrapping_sub(0x0101_0101) & !first & 0x8080_8080;
         let skip = if bytes[1] == b'O' {
             1
-        } else if bytes[2] == b'O' {
-            2
-        } else if bytes[3] == b'O' {
-            3
+        } else if matches != 0 {
+            // Borrow propagation can mark later lanes, but the first is exact.
+            1 + matches.trailing_zeros() as usize / 8
         } else {
-            capture_byte(&bytes[4..]).map_or(bytes.len(), |n| n + 4)
+            capture_byte(&bytes[5..]).map_or(bytes.len(), |n| n + 5)
         };
         self.advance(skip)?;
         Ok(Step::Skipped(skip))
@@ -221,21 +225,37 @@ impl SyncBuffer {
         Ok(match self.step()? {
             Step::NeedMore => PageSeek::NeedMore,
             Step::Skipped(n) => PageSeek::Skipped(n),
-            Step::Page => PageSeek::Page(self.current_page().unwrap()),
+            Step::Page => PageSeek::Page(self.page()),
         })
     }
     pub fn page_out(&mut self) -> Result<PageOut<'_>, Error> {
         loop {
             match self.step()? {
                 Step::NeedMore => return Ok(PageOut::NeedMore),
-                Step::Page => return Ok(PageOut::Page(self.current_page().unwrap())),
+                Step::Page => return Ok(PageOut::Page(self.page())),
                 Step::Skipped(_) if !self.unsynced => {
                     self.unsynced = true;
                     return Ok(PageOut::Hole);
                 }
-                Step::Skipped(_) => {}
+                Step::Skipped(_) => self.scan_unsynced()?,
             }
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn scan_unsynced(&mut self) -> Result<(), Error> {
+        let bytes = &self.data[self.start..self.filled];
+        // A sequence of small skips can report an overflow after advancing partway.
+        if bytes.len() < 27 || self.position.checked_add(bytes.len() as u64).is_none() {
+            return Ok(());
+        }
+        // Only search positions where step could inspect a full fixed header.
+        let searchable = bytes.len() - 26;
+        let skip = crate::reader::capture_pattern(&bytes[..searchable + 3]).unwrap_or_else(|| {
+            let tail = &bytes[searchable..];
+            capture_byte(tail).map_or(bytes.len(), |skip| searchable + skip)
+        });
+        self.advance(skip)
     }
 }
 
@@ -322,7 +342,7 @@ impl<R: Read> SyncReader<R> {
                 return Ok(SyncRead::Boundary);
             }
             match self.sync.step()? {
-                Step::Page => return Ok(SyncRead::Page(self.sync.current_page().unwrap())),
+                Step::Page => return Ok(SyncRead::Page(self.sync.page())),
                 Step::Skipped(_) => continue,
                 Step::NeedMore => {}
             }
@@ -365,6 +385,36 @@ impl<R: Read + Seek> SyncReader<R> {
     }
 }
 
+#[inline(never)]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[allow(unsafe_code)]
+fn capture_byte(bytes: &[u8]) -> Option<usize> {
+    // SAFETY: SSE2 is enabled for this build target.
+    unsafe { capture_byte_sse2(bytes) }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "sse2")]
+fn capture_byte_sse2(bytes: &[u8]) -> Option<usize> {
+    use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_movemask_epi8, _mm_set_epi64x, _mm_set1_epi8};
+
+    let (words, tail) = bytes.as_chunks::<16>();
+    for (i, word) in words.iter().enumerate() {
+        let bits = u128::from_ne_bytes(*word);
+        let lanes = _mm_set_epi64x((bits >> 64) as i64, bits as i64);
+        let matches = _mm_movemask_epi8(_mm_cmpeq_epi8(lanes, _mm_set1_epi8(b'O' as i8)));
+        if matches != 0 {
+            return Some(i * 16 + matches.trailing_zeros() as usize);
+        }
+    }
+    tail.iter()
+        .position(|&byte| byte == b'O')
+        .map(|i| bytes.len() - tail.len() + i)
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 #[inline(never)]
 fn capture_byte(bytes: &[u8]) -> Option<usize> {
     let (words, tail) = bytes.as_chunks::<8>();

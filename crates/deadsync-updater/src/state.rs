@@ -14,33 +14,20 @@
 //! purpose.  The updater cache contains opaque `ETag` strings the user
 //! has no business seeing or editing.
 
-use semver::Version;
-use serde::{Deserialize, Serialize};
+use deadlib_serialize::json;
+use deadsync_version::Version;
 use std::path::Path;
 use std::sync::{LazyLock, RwLock};
 use std::thread;
 
+pub use crate::wire::{CachedAsset, CachedRelease, UpdaterCache};
 use crate::{
     ENV_RELEASE_URL_OVERRIDE, FetchOutcome, ReleaseAsset, ReleaseInfo, UpdateState, UpdaterError,
     check_agent, classify, fetch_latest_release,
 };
+
 /// Filename inside `cache_dir` that persists the updater cache.
 pub const CACHE_FILENAME: &str = "updater_state.json";
-
-/// Minimal serializable mirror of [`ReleaseAsset`].  Lives in the
-/// persisted cache so a `304 Not Modified` on the next launch can
-/// restore the previously-seen [`UpdateState::Available`] without an
-/// extra network round-trip and without losing the `Available` snapshot
-/// to GitHub's 60/hr unauthenticated rate limit.
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CachedAsset {
-    pub name: String,
-    pub browser_download_url: String,
-    #[serde(default)]
-    pub size: u64,
-    #[serde(default)]
-    pub digest: Option<String>,
-}
 
 impl From<&ReleaseAsset> for CachedAsset {
     fn from(a: &ReleaseAsset) -> Self {
@@ -62,23 +49,6 @@ impl From<CachedAsset> for ReleaseAsset {
             digest: a.digest,
         }
     }
-}
-
-/// Minimal serializable mirror of [`ReleaseInfo`].  Excludes the
-/// derived [`semver::Version`] (re-parsed from `tag` on load) so an
-/// out-of-band tag rename in the cache file just demotes us to "no
-/// snapshot available" rather than a deserialization failure.
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CachedRelease {
-    pub tag: String,
-    #[serde(default)]
-    pub html_url: String,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub published_at: Option<String>,
-    #[serde(default)]
-    pub assets: Vec<CachedAsset>,
 }
 
 impl CachedRelease {
@@ -106,26 +76,6 @@ impl CachedRelease {
             assets: self.assets.into_iter().map(ReleaseAsset::from).collect(),
         })
     }
-}
-
-/// Persisted-across-launches cache.  Hand-written serde so an unknown
-/// field in the JSON file from a future build doesn't crash startup.
-#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdaterCache {
-    /// Tag string of the last release we successfully classified.
-    /// Informational; persisted alongside the `ETag` so the cache file
-    /// records both the conditional-request key and the release it
-    /// applied to.
-    #[serde(default)]
-    pub last_seen_tag: Option<String>,
-    #[serde(default)]
-    pub etag: Option<String>,
-    /// Last release we classified as [`UpdateState::Available`].  Set
-    /// when a `Fresh` poll yields `Available`, cleared on `UpToDate`,
-    /// left untouched on `UnknownLatest`.  Lets a 304 (or an offline
-    /// startup) re-materialize the banner without re-fetching.
-    #[serde(default)]
-    pub cached_release: Option<CachedRelease>,
 }
 
 static CACHE: LazyLock<RwLock<UpdaterCache>> =
@@ -167,7 +117,7 @@ fn write_cache(new_cache: UpdaterCache) {
     }
     let path = crate::cache_dir().join(CACHE_FILENAME);
     if let Err(err) = save_cache_to(&path, &new_cache) {
-        log::warn!(
+        deadlib_log::warn!(
             "Failed to persist updater cache to {}: {err}",
             path.display()
         );
@@ -178,8 +128,7 @@ fn save_cache_to(path: &Path, cache: &UpdaterCache) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(cache)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let json = json::to_string_pretty(cache);
     std::fs::write(path, json)
 }
 
@@ -236,14 +185,14 @@ fn sanitize_loaded_cache(
     if !needs_strip {
         return cache;
     }
-    log::warn!(
+    deadlib_log::warn!(
         "Discarding persisted updater cache: cached release asset URL host \
          is not a canonical GitHub host (likely written while \
          {ENV_RELEASE_URL_OVERRIDE} was set)."
     );
     cache.cached_release = None;
     if let Err(err) = save_cache_to(path, &cache) {
-        log::warn!(
+        deadlib_log::warn!(
             "Failed to rewrite cleansed updater cache to {}: {err}",
             path.display(),
         );
@@ -287,7 +236,7 @@ fn extract_host(url: &str) -> Option<&str> {
 
 fn load_cache_from(path: &Path) -> Option<UpdaterCache> {
     let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice::<UpdaterCache>(&bytes).ok()
+    json::decode_slice::<UpdaterCache>(&bytes).ok()
 }
 
 /// Reconcile a Fresh fetch outcome with the persisted cache.  Pure so
@@ -344,33 +293,33 @@ pub fn run_check_once() {
     let outcome = match fetch_latest_release(&agent, prev_etag.as_deref()) {
         Ok(o) => o,
         Err(UpdaterError::Network(msg)) => {
-            log::info!("Update check failed (network): {msg}");
+            deadlib_log::info!("Update check failed (network): {msg}");
             return;
         }
         Err(UpdaterError::HttpStatus(code)) => {
-            log::warn!("Update check returned HTTP {code}");
+            deadlib_log::warn!("Update check returned HTTP {code}");
             return;
         }
         Err(UpdaterError::RateLimited) => {
-            log::info!("Update check skipped: GitHub rate limit reached");
+            deadlib_log::info!("Update check skipped: GitHub rate limit reached");
             return;
         }
         Err(UpdaterError::Parse(msg)) => {
-            log::warn!("Update check parse error: {msg}");
+            deadlib_log::warn!("Update check parse error: {msg}");
             return;
         }
         Err(other) => {
             // Download/checksum errors aren't producible by the JSON
             // poll path today, but a catch-all keeps the match exhaustive
             // as the error enum grows.
-            log::warn!("Update check failed: {other}");
+            deadlib_log::warn!("Update check failed: {other}");
             return;
         }
     };
 
     match outcome {
         FetchOutcome::NotModified => {
-            log::debug!("Update check: 304 Not Modified");
+            deadlib_log::debug!("Update check: 304 Not Modified");
         }
         FetchOutcome::Fresh { info, etag } => {
             let tag = info.tag.clone();
@@ -379,12 +328,12 @@ pub fn run_check_once() {
             let next = apply_fresh_to_cache(prev_cache, &state, &tag, etag);
             write_cache(next);
             match state {
-                UpdateState::UpToDate => log::info!("Update check: up to date"),
+                UpdateState::UpToDate => deadlib_log::info!("Update check: up to date"),
                 UpdateState::Available(ref info) => {
-                    log::info!("Update available: {} ({})", info.tag, info.html_url);
+                    deadlib_log::info!("Update available: {} ({})", info.tag, info.html_url);
                 }
                 UpdateState::UnknownLatest => {
-                    log::info!("Update check: latest release tag did not parse as semver");
+                    deadlib_log::info!("Update check: latest release tag did not parse as semver");
                 }
             }
         }
@@ -400,7 +349,7 @@ pub fn spawn_startup_check() {
         .spawn(run_check_once)
         .map(|_| ())
         .unwrap_or_else(|err| {
-            log::warn!("Failed to spawn updater thread: {err}");
+            deadlib_log::warn!("Failed to spawn updater thread: {err}");
         });
 }
 
@@ -438,7 +387,7 @@ mod tests {
     #[test]
     fn legacy_cache_without_cached_release_loads_with_none() {
         // Files written by older builds (before cached_release was
-        // added) lack the key entirely; serde must not reject them.
+        // added) lack the key entirely; the native decoder must not reject them.
         let dir = tempdir_for("updater-cache-legacy");
         let path = dir.join(CACHE_FILENAME);
         std::fs::create_dir_all(&dir).unwrap();
@@ -457,7 +406,7 @@ mod tests {
     fn fresh_release(tag: &str) -> ReleaseInfo {
         ReleaseInfo {
             tag: tag.to_owned(),
-            version: semver::Version::parse(tag.trim_start_matches('v')).unwrap(),
+            version: Version::parse(tag.trim_start_matches('v')).unwrap(),
             html_url: format!("https://example/{tag}"),
             body: String::new(),
             published_at: None,
@@ -554,7 +503,7 @@ mod tests {
         };
         let info = cached.clone().into_release_info().expect("parses");
         assert_eq!(info.tag, "v1.2.3");
-        assert_eq!(info.version, semver::Version::parse("1.2.3").unwrap());
+        assert_eq!(info.version, Version::parse("1.2.3").unwrap());
         assert_eq!(info.assets.len(), 1);
         assert_eq!(info.assets[0].size, 1024);
         // Round-trip through from_release_info should be lossless.

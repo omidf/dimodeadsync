@@ -13,7 +13,7 @@
 //! -- the pack names -- and matches them against SMO's catalog by name, because
 //! itgdb's ids are its own and mean nothing to the download host.
 
-use deadsync_net as network;
+use crate::network;
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
@@ -141,19 +141,19 @@ fn start_request(force: bool) {
 fn finish_request(generation: u64, result: Result<HashSet<String>, String>) {
     let mut runtime = lock_runtime();
     if runtime.generation != generation {
-        log::debug!("Discarding stale itgdb generation {generation}.");
+        deadlib_log::debug!("Discarding stale itgdb generation {generation}.");
         return;
     }
     let mut snapshot = (*runtime.snapshot).clone();
     match result {
         Ok(names) => {
-            log::info!("itgdb lists {} dedicated doubles packs.", names.len());
+            deadlib_log::info!("itgdb lists {} dedicated doubles packs.", names.len());
             snapshot.phase = ItgdbPhase::Ready;
             snapshot.dedicated = Arc::new(names);
             snapshot.message = None;
         }
         Err(message) => {
-            log::warn!("Could not read the itgdb doubles category: {message}");
+            deadlib_log::warn!("Could not read the itgdb doubles category: {message}");
             snapshot.phase = ItgdbPhase::Error;
             snapshot.message = Some(message);
         }

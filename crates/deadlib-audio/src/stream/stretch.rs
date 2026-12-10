@@ -609,33 +609,73 @@ fn find_closest_match(buffer: &[i16], correlate: &[i16]) -> usize {
     // candidate has an exact integer sum. Larger sums cannot win, including
     // after float rounding. Keep comparisons and rejection entirely in PCM.
     if first_score <= 512.0 {
-        return find_closest_match_pcm(buffer, correlate, (first_score * 32768.0) as u32);
+        let best_score = (first_score * 32768.0) as u32;
+        // A rounded score of exactly 512 can hide additional PCM quanta.
+        // The rolling sum requires the exact initial sum.
+        if first_score < 512.0
+            && correlate.len() >= 32
+            && correlate[1..].iter().all(|&sample| sample == correlate[0])
+        {
+            return find_closest_flat_match(buffer, correlate.len(), correlate[0], best_score);
+        }
+        return find_closest_match_pcm(buffer, correlate, best_score);
     }
     find_closest_match_after_first(buffer, correlate, first_score)
 }
 
-fn find_closest_match_pcm(buffer: &[i16], correlate: &[i16], best_score: u32) -> usize {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if correlate.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: runtime detection checks CPU and OS support for AVX2.
-        // The specialized search uses the same safe slice operations.
-        return unsafe { find_closest_match_pcm_avx2(buffer, correlate, best_score) };
+// For a constant pattern, adjacent candidates differ only in the outgoing
+// and incoming samples. Once the first score is within the exact f32 range,
+// no larger integer sum can win even if it would round in the float path.
+fn find_closest_flat_match(buffer: &[i16], len: usize, sample: i16, first_score: u32) -> usize {
+    let mut score = u64::from(first_score);
+    let mut best_score = score;
+    let mut best_offset = 0;
+    for (index, (&old, &new)) in buffer.iter().zip(&buffer[len..]).enumerate() {
+        score -= u64::from(old.abs_diff(sample));
+        score += u64::from(new.abs_diff(sample));
+        if score < best_score {
+            best_score = score;
+            best_offset = index + 1;
+            if score == 0 {
+                break;
+            }
+        }
     }
-    find_closest_match_pcm_inner(buffer, correlate, best_score)
+    best_offset
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-/// # Safety
-/// The caller must establish CPU and OS support for AVX2 before entering.
-unsafe fn find_closest_match_pcm_avx2(buffer: &[i16], correlate: &[i16], best_score: u32) -> usize {
-    find_closest_match_pcm_inner(buffer, correlate, best_score)
-}
-
-#[inline(always)]
-fn find_closest_match_pcm_inner(buffer: &[i16], correlate: &[i16], mut best_score: u32) -> usize {
+fn find_closest_match_pcm(buffer: &[i16], correlate: &[i16], mut best_score: u32) -> usize {
+    // At 0.25 normalized units (8192 PCM quanta), a single sample often
+    // rejects a candidate. Switch phases only when the bound improves so
+    // the ordinary grouped scan pays no per-candidate threshold check.
+    if best_score <= 8192 {
+        return find_closest_match_tight_pcm(buffer, correlate, best_score);
+    }
     let mut best_offset = 0;
     for (offset, frames) in buffer.windows(correlate.len()).enumerate().skip(1) {
+        let score = pcm_correlation_score(frames, correlate, best_score);
+        if score < best_score {
+            if score == 0 {
+                return offset;
+            }
+            if score <= 8192 {
+                return offset + find_closest_match_tight_pcm(&buffer[offset..], correlate, score);
+            }
+            best_score = score;
+            best_offset = offset;
+        }
+    }
+    best_offset
+}
+
+fn find_closest_match_tight_pcm(buffer: &[i16], correlate: &[i16], mut best_score: u32) -> usize {
+    let mut best_offset = 0;
+    for (offset, frames) in buffer.windows(correlate.len()).enumerate().skip(1) {
+        // A single sample can rule out a candidate once the best match is
+        // close. Avoid a 32-sample reduction for these obvious misses.
+        if u32::from(frames[0].abs_diff(correlate[0])) >= best_score {
+            continue;
+        }
         let score = pcm_correlation_score(frames, correlate, best_score);
         if score < best_score {
             if score == 0 {
@@ -686,6 +726,15 @@ fn find_closest_match_after_first(buffer: &[i16], correlate: &[i16], mut best_sc
             // Absolute differences cannot beat zero; keep the first exact match.
             if score == 0.0 {
                 return i;
+            }
+            if score <= 512.0 {
+                // Later candidates cannot improve this exact score through
+                // float rounding; finish the search with grouped PCM sums.
+                return i + find_closest_match_pcm(
+                    &buffer[i..],
+                    correlate,
+                    (score * 32768.0) as u32,
+                );
             }
             best_score = score;
             best_offset = i;
@@ -758,6 +807,10 @@ fn correlation_score(frames: &[i16], correlate: &[i16], best_score: f32) -> f32 
 #[cfg(test)]
 #[path = "stretch/perf_tests.rs"]
 pub(super) mod perf_tests;
+
+#[cfg(all(test, windows))]
+#[path = "stretch/cycle_bench.rs"]
+mod cycle_bench;
 
 #[cfg(test)]
 mod tests {

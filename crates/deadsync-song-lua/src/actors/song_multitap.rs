@@ -22,11 +22,40 @@ pub(super) struct Plan {
     pub(super) roots: TableId,
     jobs: Vec<Job>,
     orders: Arc<FxHashMap<TableId, usize>>,
+    screen_actors: Arc<FxHashSet<TableId>>,
     counter: usize,
     slots: Vec<(usize, Option<usize>)>,
     actor_count: usize,
     scratch: Mutex<Vec<Deltas>>,
     live: bool,
+    controls: FrameControls,
+}
+
+struct FrameControls {
+    inactive: Value,
+    delta: Value,
+    hibernating: Value,
+    hibernate_seconds: Value,
+    update_rate: Value,
+    update_pending: Value,
+    update_previous: Value,
+    update_function: Value,
+}
+
+impl FrameControls {
+    fn new(call: &mut HostCall<'_>) -> Result<Self, Error> {
+        let mut key = |field: Field| call.intern_static(field.name().as_bytes());
+        Ok(Self {
+            inactive: key(Field::LIVE_INACTIVE)?,
+            delta: key(Field::LIVE_DELTA)?,
+            hibernating: key(Field::THEME_HIBERNATING)?,
+            hibernate_seconds: key(Field::HIBERNATE_SECONDS)?,
+            update_rate: key(Field::UPDATE_RATE)?,
+            update_pending: key(Field::UPDATE_PENDING)?,
+            update_previous: key(Field::UPDATE_PREVIOUS)?,
+            update_function: key(Field::UPDATE_FUNCTION)?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -57,6 +86,33 @@ struct Advance {
 }
 
 impl Actors {
+    pub(crate) fn compiler_screen_actors(
+        &self,
+        vm: &mut Vm,
+        root: Value,
+    ) -> Result<Arc<FxHashSet<TableId>>, Error> {
+        let callback = vm.new_host_function(
+            |call| {
+                let root = table(call, call.captures()[2])?;
+                build(call, root, false)?;
+                Ok(())
+            },
+            &[
+                Value::Table(self.registry),
+                Value::Table(self.helpers),
+                root,
+            ],
+        )?;
+        vm.call(callback, &[])?;
+        Ok(vm
+            .store()
+            .multitap_plan
+            .as_ref()
+            .unwrap()
+            .screen_actors
+            .clone())
+    }
+
     pub(crate) fn advance_compiler_replay(
         &self,
         vm: &mut Vm,
@@ -64,6 +120,7 @@ impl Actors {
         root: Value,
         frame: usize,
         delta: f64,
+        catalog: Root,
     ) -> Result<bool, Error> {
         let Some(seconds) = self.set_song_replay_frame(vm, screen, frame) else {
             return Ok(false);
@@ -75,12 +132,15 @@ impl Actors {
         };
         let previous = std::mem::replace(&mut vm.store().replay_advancing, true);
         let result = (|| {
+            let catalog = vm.rooted(catalog)?;
             let function = vm.new_host_function_with_data(
                 advance,
                 &[
                     Value::Table(self.registry),
                     Value::Table(self.helpers),
                     root,
+                    Value::Nil,
+                    catalog,
                 ],
                 Advance {
                     delta,
@@ -162,6 +222,7 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
         let guard = call.store();
         guard.replay_clock.as_mut().and_then(|clock| {
             clock.orders = plan.orders.clone();
+            clock.screen_actors = plan.screen_actors.clone();
             clock.phase.take()
         })
     };
@@ -179,23 +240,28 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                             call.call(entry, &[Value::Table(actor)])?;
                         }
                     }
-                    let (mut incoming, mut span) =
-                        parent.map_or((Some(delta), Some(delta as f32)), |p| match source {
+                    let (mut incoming, mut span) = parent.map_or_else(
+                        || {
+                            let (delta, span) = call
+                                .store_ref()
+                                .replay_clock
+                                .as_ref()
+                                .and_then(|clock| clock.root_delta(actor))
+                                .unwrap_or((delta, delta as f32));
+                            (Some(delta), Some(span))
+                        },
+                        |p| match source {
                             DeltaSource::Children => deltas[p].children,
                             DeltaSource::Wrappers => deltas[p].wrappers,
                             DeltaSource::Columns => deltas[p].input,
-                        });
-                    // Nothing writes to the actor between these reads.
-                    let [inactive, own, hibernating, left] = fields::get_all(
-                        call,
-                        actor,
-                        [
-                            Field::LIVE_INACTIVE,
-                            Field::LIVE_DELTA,
-                            Field::THEME_HIBERNATING,
-                            Field::HIBERNATE_SECONDS,
-                        ],
-                    )?;
+                        },
+                    );
+                    // The keys persist with the plan. The values can change
+                    // at any authored callback, so read them on every visit.
+                    let inactive = call.raw_table_get(actor, plan.controls.inactive)?;
+                    let own = call.raw_table_get(actor, plan.controls.delta)?;
+                    let hibernating = call.raw_table_get(actor, plan.controls.hibernating)?;
+                    let left = call.raw_table_get(actor, plan.controls.hibernate_seconds)?;
                     if truthy(inactive) {
                         incoming = None;
                         span = None;
@@ -222,12 +288,18 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                 }
                 Job::Texture(_) => {
                     if let Some(d) = deltas[slot].input.0 {
+                        sprite_animation::advance(call, actor, d as f32)?;
                         models::advance_materials(call.store(), actor, d as f32);
                     }
                 }
                 Job::PlayerFeedback(_) => {
                     let catalog = table(call, call.captures()[4])?;
-                    live_feedback::update(call, statistics.as_ref().unwrap(), catalog, actor)?;
+                    if let Some(statistics) = statistics.as_ref() {
+                        live_feedback::update(call, statistics, catalog, actor)?;
+                    } else {
+                        live_feedback::hud_position(call, catalog, actor)?;
+                        live_feedback::note_field_zoom(call, catalog, actor)?;
+                    }
                 }
                 Job::Transition(_) => {
                     if deltas[slot].children.0.is_some() {
@@ -238,13 +310,12 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                         } else if let Some(child) = transitions::child(call, actor)?
                             && lifecycle::time_left(call, child)? == 0.
                         {
-                            let key = call.intern_static(b"__songlua_transition_state")?;
-                            call.raw_table_set(actor, key, Value::Number(2.))?;
+                            transitions::finish(call, actor)?;
                         }
                     }
                 }
                 Job::Advance(_, order, recurring) => {
-                    let rate = fields::get(call, actor, Field::UPDATE_RATE)?;
+                    let rate = call.raw_table_get(actor, plan.controls.update_rate)?;
                     let rate = if rate == Value::Nil {
                         call.store()
                             .actors
@@ -258,7 +329,7 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                         deltas[slot].wrappers.1,
                     );
                     if let Some(d) = deltas[slot].children.0 {
-                        phase(call.store(), order, d as f32);
+                        phase(call.store(), actor, order, d as f32);
                         if call.store().actors.contains_key(&actor) {
                             effects::advance(call, actor, d as f32)?;
                             lifecycle::advance_queue(
@@ -269,21 +340,21 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
                             )?;
                             capture::advance_ready(call, actor)?;
                             if !recurring {
-                                recurring_update(call, actor, d as f32)?;
+                                recurring::advance_frame(call, actor, d as f32)?;
                             }
                         }
                     }
                 }
                 Job::Recurring(_, order) => {
                     if let Some(d) = deltas[slot].children.0 {
-                        phase(call.store(), order, d as f32);
-                        recurring_update(call, actor, d as f32)?;
+                        phase(call.store(), actor, order, d as f32);
+                        recurring::advance_frame(call, actor, d as f32)?;
                     }
                 }
                 Job::Callback(_, order) => {
                     if let Some(d) = deltas[slot].children.0 {
-                        phase(call.store(), order, d as f32);
-                        callback(call, actor, d)?;
+                        phase(call.store(), actor, order, d as f32);
+                        callback(call, actor, d, &plan.controls)?;
                         #[cfg(feature = "test-support")]
                         live_observation::observe(call, actor)?;
                     }
@@ -301,9 +372,9 @@ fn advance(call: &mut HostCall<'_>) -> Result<(), Error> {
 fn truthy(value: Value) -> bool {
     !matches!(value, Value::Nil | Value::Boolean(false))
 }
-fn phase(store: &mut Store, order: usize, delta: f32) {
+fn phase(store: &mut Store, actor: TableId, order: usize, delta: f32) {
     if let Some(clock) = &mut store.replay_clock {
-        clock.enter(order, delta);
+        clock.enter(actor, order, delta);
     }
 }
 // `hibernating` and `left` are the actor's theme hibernation flag and its
@@ -342,28 +413,19 @@ fn hibernate(
     }
     Ok((left <= 0.).then(|| f64::from(-left)))
 }
-fn recurring_update(call: &mut HostCall<'_>, actor: TableId, delta: f32) -> Result<(), Error> {
-    let consumed = call
-        .store()
-        .replay_clock
-        .as_ref()
-        .is_some_and(|c| c.consumed_recurring(actor));
-    if !consumed {
-        recurring::advance(call, actor, delta)?;
-    }
-    Ok(())
-}
-fn callback(call: &mut HostCall<'_>, actor: TableId, delta: f64) -> Result<(), Error> {
-    let [pending, previous, current] = fields::get_all(
-        call,
-        actor,
-        [
-            Field::UPDATE_PENDING,
-            Field::UPDATE_PREVIOUS,
-            Field::UPDATE_FUNCTION,
-        ],
-    )?;
-    let function = if truthy(pending) { previous } else { current };
+fn callback(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    delta: f64,
+    controls: &FrameControls,
+) -> Result<(), Error> {
+    let pending = call.raw_table_get(actor, controls.update_pending)?;
+    let key = if truthy(pending) {
+        controls.update_previous
+    } else {
+        controls.update_function
+    };
+    let function = call.raw_table_get(actor, key)?;
     if function == Value::Nil {
         return Ok(());
     }
@@ -548,7 +610,20 @@ fn collect(
     source: DeltaSource,
 ) -> Result<(), Error> {
     collect_self(call, plan, actor, parent, source)?;
-    for i in 1usize.. {
+    collect_children(call, plan, actor, 1, None)?;
+    collect_after_children(call, plan, actor)
+}
+fn collect_children(
+    call: &mut HostCall<'_>,
+    plan: &mut Plan,
+    actor: TableId,
+    first: usize,
+    end: Option<usize>,
+) -> Result<(), Error> {
+    for i in first.. {
+        if end.is_some_and(|end| i >= end) {
+            break;
+        }
         let child = call.raw_table_get(actor, Value::Number(i as f64))?;
         if child == Value::Nil {
             break;
@@ -560,6 +635,13 @@ fn collect(
             })?;
         }
     }
+    Ok(())
+}
+fn collect_after_children(
+    call: &mut HostCall<'_>,
+    plan: &mut Plan,
+    actor: TableId,
+) -> Result<(), Error> {
     if call.store().actors.contains_key(&actor)
         && let Some(stream) = song_meters::stream(call, actor)?
     {
@@ -569,7 +651,7 @@ fn collect(
         .store()
         .actors
         .get(&actor)
-        .is_some_and(|a| a.model_materials.iter().any(Option::is_some))
+        .is_some_and(|a| a.sprite_animation.is_some() || a.model_materials.iter().any(Option::is_some))
     {
         plan.jobs.push(Job::Texture(actor));
     }
@@ -596,11 +678,13 @@ fn build(call: &mut HostCall<'_>, root: TableId, live: bool) -> Result<Arc<Plan>
             roots,
             jobs: Vec::new(),
             orders: Arc::new(FxHashMap::default()),
+            screen_actors: Arc::default(),
             counter: 0,
             slots: Vec::new(),
             actor_count: 0,
             scratch: Mutex::new(Vec::new()),
             live,
+            controls: FrameControls::new(call)?,
         };
         let globals = table(call, helper(call, 5)?)?;
         let top = raw(call, globals, "__songlua_top_screen")?;
@@ -637,6 +721,26 @@ fn build(call: &mut HostCall<'_>, root: TableId, live: bool) -> Result<Arc<Plan>
                 Ok(())
             })?;
         }
+        let background_layers = if let Value::Table(top) = top {
+            let store = call.store_ref();
+            store
+                .actors
+                .get(&top)
+                .and_then(|actor| store.scenes.get(&actor.scene))
+                .and_then(|scene| scene.song_session.as_ref())
+                .filter(|session| session.roots == root)
+                .map(|session| session.background_layer_count)
+        } else {
+            None
+        };
+        let mut screen_actors: FxHashSet<_> = plan.jobs.iter().map(|job| job.actor()).collect();
+        if let Some(count) = background_layers {
+            // The aggregate is a private layer list. Enter it once so background
+            // and foreground children keep their existing delta ancestry.
+            collect_self(call, &mut plan, root, None, DeltaSource::Children)?;
+            collect_children(call, &mut plan, root, 1, Some(count + 1))?;
+        }
+        let player_start = plan.jobs.len();
         for key in [
             "__songlua_top_screen_player_1",
             "__songlua_top_screen_player_2",
@@ -646,15 +750,30 @@ fn build(call: &mut HostCall<'_>, root: TableId, live: bool) -> Result<Arc<Plan>
                 let player = table(call, player)?;
                 retain(call, &plan, player)?;
                 collect(call, &mut plan, player, None, DeltaSource::Children)?;
-                if live {
+                // ScreenGameplay only initializes and updates enabled Players
+                // attached to its child list. Private compatibility handles for
+                // disabled players must not receive Player::Update HUD writes.
+                let attached = matches!(top, Value::Table(screen)
+                    if call.store_ref().actors.get(&screen)
+                        .is_some_and(|screen| screen.children.contains(&player)));
+                if attached {
                     plan.jobs.push(Job::PlayerFeedback(player));
                 }
             }
         }
-        collect(call, &mut plan, root, None, DeltaSource::Children)?;
-        for actor in after {
-            collect(call, &mut plan, actor, None, DeltaSource::Children)?;
+        screen_actors.extend(plan.jobs[player_start..].iter().map(|job| job.actor()));
+        if let Some(count) = background_layers {
+            collect_children(call, &mut plan, root, count + 1, None)?;
+            collect_after_children(call, &mut plan, root)?;
+        } else {
+            collect(call, &mut plan, root, None, DeltaSource::Children)?;
         }
+        for actor in after {
+            let start = plan.jobs.len();
+            collect(call, &mut plan, actor, None, DeltaSource::Children)?;
+            screen_actors.extend(plan.jobs[start..].iter().map(|job| job.actor()));
+        }
+        plan.screen_actors = Arc::new(screen_actors);
         if top != Value::Nil {
             plan.jobs
                 .push(Job::Callback(table(call, top)?, plan.counter));
@@ -732,5 +851,6 @@ fn update_only(call: &mut HostCall<'_>) -> Result<(), Error> {
             _ => Ok(false),
         }
     })?;
+    let eligible = eligible && live_feedback::analytic_multitap_fields(call)?;
     call.push(Value::Boolean(eligible))
 }

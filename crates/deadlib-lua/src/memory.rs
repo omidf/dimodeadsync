@@ -14,14 +14,29 @@ use std::{
     },
 };
 
+mod ast_buffer;
+pub(crate) use ast_buffer::AstBuffer;
 mod buffer;
+pub(crate) mod capture_pool;
+mod hash_slots;
+pub(crate) mod recycled_buffers;
 pub(crate) use buffer::Buffer;
+pub(crate) use hash_slots::HashSlots;
 pub(crate) mod bytes;
 mod shared;
+pub(crate) mod short_strings;
+mod unique;
+pub(crate) use unique::Unique;
 pub(crate) mod text;
-pub(crate) use shared::Shared;
+pub(crate) use shared::{Shared, SharedOriginal};
 pub(crate) mod compilation;
 pub(crate) mod fallible;
+mod packed_code;
+mod packed_constants;
+mod packed_debug;
+pub(crate) use packed_code::{CompactMetadata, MetadataPool, MetadataView, PackedCode};
+pub(crate) use packed_constants::PackedConstants;
+pub(crate) use packed_debug::{ActiveLines, PackedDebug};
 
 pub(crate) type Callback =
     unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize) -> *mut c_void;
@@ -125,6 +140,9 @@ impl Drop for Release {
 }
 
 impl Memory {
+    /// An allocation-free handle for the unbounded default domain.
+    pub(crate) const GLOBAL: Self = Self(None);
+
     /// A Rust-owned allocation domain with a strict byte ceiling. Unlike the
     /// internal callback allocator, it supports each allocation's full alignment.
     pub(crate) fn bounded(limit: usize) -> Result<Self, Error> {
@@ -159,6 +177,10 @@ impl Memory {
         state
             .limit
             .map(|limit| (state.usage.bytes, state.peak, limit))
+    }
+
+    pub(crate) fn uses_global_allocator(&self) -> bool {
+        self.owner().is_none()
     }
 
     pub(crate) fn reserve_external(
@@ -232,13 +254,6 @@ impl Memory {
         Ok(Self(Some(owner)))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "C allocator entry points await complete storage migration"
-        )
-    )]
     pub(crate) fn allocator(&self) -> Option<Allocator> {
         self.owner().and_then(|owner| owner.lock().allocator)
     }
@@ -413,3 +428,16 @@ impl Owner {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// Save the active field, load the incoming field, and pass on the placeholder.
+#[inline(always)]
+pub(crate) fn rotate_thread_field<T>(active: &mut T, outgoing: &mut T, incoming: &mut T) {
+    // SAFETY: the three exclusive borrows refer to disjoint fields. Each
+    // initialized value ends in one owner and none of these moves can unwind.
+    unsafe {
+        let spare = std::ptr::read(outgoing);
+        std::ptr::copy_nonoverlapping(active, outgoing, 1);
+        std::ptr::copy_nonoverlapping(incoming, active, 1);
+        std::ptr::write(incoming, spare);
+    }
+}

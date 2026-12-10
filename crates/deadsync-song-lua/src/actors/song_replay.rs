@@ -387,22 +387,24 @@ pub(super) fn raw_set(
         call.raw_table_set(actor, key, value)
     })
 }
-// `raw_set` for a field name built at run time.
-pub(super) fn raw_set_named(
-    call: &mut HostCall<'_>,
-    actor: TableId,
-    key: &str,
-    value: Value,
-) -> Result<(), Error> {
-    call.with_roots(&[value], |call| {
-        let key = call.try_intern(key.as_bytes())?;
-        call.raw_table_set(actor, key, value)
-    })
-}
-
 /// Preparation exports the sampled current pose and queued destination to
 /// Lua. No store borrow survives allocation or a host API operation.
 pub(super) fn sync_getters(call: &mut HostCall<'_>, id: TableId) -> Result<(), Error> {
+    sync_getters_inner(call, id, false)
+}
+
+/// The chronological writer owns this callback and has yet to open its stack.
+pub(super) fn sync_frame_getters(call: &mut HostCall<'_>, id: TableId) -> Result<(), Error> {
+    sync_getters_inner(call, id, true)
+}
+
+pub(super) const GETTER_SCALAR_COUNT: usize = 21;
+
+fn sync_getters_inner(
+    call: &mut HostCall<'_>,
+    id: TableId,
+    presize_arrays: bool,
+) -> Result<(), Error> {
     let poses = {
         let store = call.store();
         let fallback = song_pose::mode(&store, id);
@@ -425,39 +427,88 @@ pub(super) fn sync_getters(call: &mut HostCall<'_>, id: TableId) -> Result<(), E
     let Some((current, dest)) = poses else {
         return Ok(());
     };
-    for (key, value) in [
-        ("__songlua_state_aux", dest.aux),
-        ("__songlua_state_x", dest.x),
-        ("__songlua_state_y", dest.y),
-        ("__songlua_state_z", dest.z),
-        ("__songlua_state_zoom", dest.zoom),
-        ("__songlua_state_zoom_x", dest.zoom_x),
-        ("__songlua_state_zoom_y", dest.zoom_y),
-        ("__songlua_state_zoom_z", dest.zoom_z),
-        ("__songlua_state_rot_x_deg", dest.rot_x_deg),
-        ("__songlua_state_rot_y_deg", dest.rot_y_deg),
-        ("__songlua_state_rot_z_deg", dest.rot_z_deg),
-        ("__songlua_state_skew_x", dest.skew_x),
-        ("__songlua_state_skew_y", dest.skew_y),
-        ("__songlua_state_cropleft", dest.cropleft),
-        ("__songlua_state_cropright", dest.cropright),
-        ("__songlua_state_croptop", dest.croptop),
-        ("__songlua_state_cropbottom", dest.cropbottom),
-        ("__songlua_state_fadeleft", dest.fadeleft),
-        ("__songlua_state_faderight", dest.faderight),
-        ("__songlua_state_fadetop", dest.fadetop),
-        ("__songlua_state_fadebottom", dest.fadebottom),
-    ] {
-        raw_set(call, id, key, Value::Number(f64::from(value)))?;
-    }
-    for (key, values) in [
+    const SCALARS: [&[u8]; GETTER_SCALAR_COUNT] = [
+        b"__songlua_state_aux",
+        b"__songlua_state_x",
+        b"__songlua_state_y",
+        b"__songlua_state_z",
+        b"__songlua_state_zoom",
+        b"__songlua_state_zoom_x",
+        b"__songlua_state_zoom_y",
+        b"__songlua_state_zoom_z",
+        b"__songlua_state_rot_x_deg",
+        b"__songlua_state_rot_y_deg",
+        b"__songlua_state_rot_z_deg",
+        b"__songlua_state_skew_x",
+        b"__songlua_state_skew_y",
+        b"__songlua_state_cropleft",
+        b"__songlua_state_cropright",
+        b"__songlua_state_croptop",
+        b"__songlua_state_cropbottom",
+        b"__songlua_state_fadeleft",
+        b"__songlua_state_faderight",
+        b"__songlua_state_fadetop",
+        b"__songlua_state_fadebottom",
+    ];
+    let numbers = [
+        dest.aux,
+        dest.x,
+        dest.y,
+        dest.z,
+        dest.zoom,
+        dest.zoom_x,
+        dest.zoom_y,
+        dest.zoom_z,
+        dest.rot_x_deg,
+        dest.rot_y_deg,
+        dest.rot_z_deg,
+        dest.skew_x,
+        dest.skew_y,
+        dest.cropleft,
+        dest.cropright,
+        dest.croptop,
+        dest.cropbottom,
+        dest.fadeleft,
+        dest.faderight,
+        dest.fadetop,
+        dest.fadebottom,
+    ]
+    .map(f64::from);
+    let mut fields = call
+        .store()
+        .replay_getter_fields
+        .take()
+        .unwrap_or_else(|| Box::new(deadlib_lua::NumberFields::new(&SCALARS)));
+    let result = call.raw_table_write_number_fields(id, &mut fields, &numbers);
+    call.store().replay_getter_fields = Some(fields);
+    result?;
+    let vectors = [
         ("__songlua_diffuse", dest.diffuse),
         ("__songlua_state_diffuse", dest.diffuse),
         ("__songlua_state_glow", dest.glow),
         ("__songlua_state_quaternion", dest.quaternion),
-    ] {
-        let value = sprites::vector_value(call, &values)?;
-        raw_set(call, id, key, value)?;
+    ];
+    if presize_arrays {
+        // These are final raw publications. All authored assignments have
+        // returned, and each temporary table is popped after publication.
+        let mut stack = call.native_stack()?;
+        let top = stack.top();
+        stack.push(Value::Table(id))?;
+        let actor = stack.top_offset();
+        for (key, values) in vectors {
+            stack.create_number_array(&values.map(f64::from))?;
+            let value = stack.value(-1).unwrap();
+            stack.raw_set_static(actor, key.as_bytes(), value)?;
+            stack.set_top(top + 1)?;
+        }
+        stack.set_top(top)?;
+        stack.finish(0)?;
+    } else {
+        for (key, values) in vectors {
+            let key = call.intern_static(key.as_bytes())?;
+            let value = sprites::vector_value(call, &values)?;
+            call.raw_table_set(id, key, value)?;
+        }
     }
     let colors = if let Some(colors) = dest.vertex_colors {
         let table = call.try_new_table()?;
@@ -630,6 +681,7 @@ impl Actors {
         vm: &mut Vm,
         screen: ActorScene,
         actors: &[Value],
+        mut poses: Option<&mut [crate::SongLuaOverlayState]>,
     ) -> bool {
         let store = vm.store();
         let Some((owner, second)) = store.replay_frame else {
@@ -638,27 +690,26 @@ impl Actors {
         if owner != screen.id {
             return false;
         }
-        let Some(scene) = store.scenes.get(&screen.id) else {
+        let Some(scene) = store.scenes.get_mut(&screen.id) else {
             return false;
         };
-        if !scene
+        let Some(capture) = scene
             .song_session
-            .as_ref()
-            .is_some_and(|s| s.messages.is_some())
-        {
+            .as_mut()
+            .and_then(|session| session.messages.as_mut())
+        else {
             return false;
-        }
-        let ids = scene.actors.clone();
+        };
         // Getter-only fallback state also uses State, but has no native queue.
         // Sample the complete native replay set, including callback-only actors.
-        for id in ids {
+        for &id in &scene.actors {
             let actor = store.actors.get_mut(&id).unwrap();
             if actor.capture.is_none() {
                 lifecycle::sample_replay(actor, second as f32);
             }
         }
-        for value in actors {
-            let Value::Table(id) = *value else {
+        for (pose_index, &value) in actors.iter().enumerate() {
+            let Value::Table(id) = value else {
                 continue;
             };
             let Some(actor) = store.actors.get(&id).filter(|a| a.capture.is_none()) else {
@@ -668,16 +719,12 @@ impl Actors {
                 continue;
             };
             let (targets, pose) = (replay.targets, actor.current);
-            let capture = store
-                .scenes
-                .get_mut(&screen.id)
-                .unwrap()
-                .song_session
-                .as_mut()
-                .unwrap()
-                .messages
-                .as_mut()
-                .unwrap();
+            if let Some(state) = poses
+                .as_deref_mut()
+                .and_then(|poses| poses.get_mut(pose_index))
+            {
+                pose.write_to(state);
+            }
             if let Some(&index) = capture.indices.get(&id) {
                 capture.immediate.publish_pose(index, targets, pose);
             }

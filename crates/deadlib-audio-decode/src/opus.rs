@@ -1,7 +1,8 @@
-use ogg::{Packet, PacketReader};
-use opusic_c::{Channels, Decoder as OpusDecoder, SampleRate};
+mod ogg;
+
+use deadlib_audio_decode_opus::{Error as OpusError, OpusDecoder, packet as opus_packet};
+use ogg::{Packet, PacketReader, SeekStart};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 const OPUS_HEAD_MAGIC: &[u8; 8] = b"OpusHead";
@@ -9,6 +10,9 @@ const OPUS_TAGS_MAGIC: &[u8; 8] = b"OpusTags";
 // Opus decode/sample time is always expressed on a 48 kHz timeline.
 const OPUS_DECODE_RATE_HZ: u32 = 48_000;
 const OPUS_MAX_PACKET_FRAMES: usize = 5760;
+// RFC 7845 section 4.6 recommends at least 80 ms for decoder convergence.
+// This does not guarantee PCM identical to uninterrupted decoding. Starting at
+// an earlier Ogg page can require more work than the nominal preroll duration.
 const OPUS_SEEK_PREROLL_FRAMES: u64 = (OPUS_DECODE_RATE_HZ as u64 * 80) / 1000;
 const OPUS_LINEAR_SEEK_FRAMES: u64 = OPUS_MAX_PACKET_FRAMES as u64;
 
@@ -20,15 +24,18 @@ pub(crate) struct OpenFile {
 }
 
 pub struct Reader {
-    reader: PacketReader<BufReader<File>>,
-    decoder: OpusDecoder,
+    reader: PacketReader,
+    decoder: Box<OpusDecoder>,
     stream_serial: u32,
     channels: usize,
     pre_skip_frames: usize,
+    encoded_packet: Vec<u8>,
+    seek_packets: std::vec::IntoIter<Packet>,
     pending: Option<Vec<i16>>,
     skip_frames: usize,
     cursor_frames: u64,
     decoded_frames: u64,
+    granule_origin: u64,
     ended: bool,
 }
 
@@ -49,28 +56,45 @@ pub(crate) fn path_is_opus(path: &Path) -> bool {
 
 pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
     let file = File::open(path)?;
-    let mut packet_reader = PacketReader::new(BufReader::new(file));
+    open_file_from(path, file)
+}
+
+pub(crate) fn open_file_from(
+    path: &Path,
+    file: File,
+) -> Result<OpenFile, Box<dyn std::error::Error + Send + Sync>> {
+    let mut packet_reader = PacketReader::new(file);
     let header = read_headers(&mut packet_reader)?;
-    let decoder = build_decoder(header)?;
+    let decoder = Box::new(build_decoder(header)?);
+    let no_audio = || {
+        format!(
+            "Opus '{}' contained no decodable audio frames",
+            path.display()
+        )
+    };
+    let first_encoded = packet_reader.read_packet()?.ok_or_else(no_audio)?;
+    let granule_origin = packet_reader
+        .initial_granule_origin(&first_encoded, ogg::packet_duration(&first_encoded.data));
     let mut reader = Reader {
         reader: packet_reader,
         decoder,
         stream_serial: header.stream_serial,
         channels: header.channels,
         pre_skip_frames: header.pre_skip_frames,
+        encoded_packet: Vec::new(),
+        seek_packets: Vec::new().into_iter(),
         pending: None,
         skip_frames: header.pre_skip_frames,
         cursor_frames: 0,
-        decoded_frames: 0,
+        decoded_frames: granule_origin,
+        granule_origin,
         ended: false,
     };
     let mut first_packet = Vec::new();
-    if !reader.decode_next_packet_into(&mut first_packet)? {
-        return Err(format!(
-            "Opus '{}' contained no decodable audio frames",
-            path.display()
-        )
-        .into());
+    let decoded = reader.decode_packet_into(&first_encoded, &mut first_packet);
+    reader.encoded_packet = first_encoded.data;
+    if !decoded? && !reader.decode_next_packet_into(&mut first_packet)? {
+        return Err(no_audio().into());
     }
     reader.pending = Some(first_packet);
     Ok(OpenFile {
@@ -83,23 +107,42 @@ pub(crate) fn open_file(path: &Path) -> Result<OpenFile, Box<dyn std::error::Err
 
 pub(crate) fn file_length_seconds(path: &Path) -> Result<f32, String> {
     let file = File::open(path).map_err(|e| format!("Cannot open Opus file: {e}"))?;
-    let mut reader = PacketReader::new(BufReader::new(file));
-    let header = read_headers(&mut reader)?;
-    let mut last_granule = None;
-    while let Some(packet) = reader
-        .read_packet()
+    file_length_seconds_from(file)
+}
+
+pub(crate) fn file_length_seconds_from(file: File) -> Result<f32, String> {
+    read_duration(&mut PacketReader::new(file))
+}
+
+pub(crate) fn probe_file_length_seconds(file: File) -> Result<f32, File> {
+    let mut reader = PacketReader::new(file);
+    read_duration(&mut reader).map_err(|_| reader.into_file())
+}
+
+fn read_duration(reader: &mut PacketReader) -> Result<f32, String> {
+    let header = read_headers(reader)?;
+    let first = reader
+        .read_packet_duration()
         .map_err(|e| format!("Opus packet read failed: {e}"))?
-    {
-        if packet.stream_serial() != header.stream_serial {
+        .ok_or_else(|| "Opus contained no audio packets".to_string())?;
+    let origin = reader.initial_granule_origin(&first, first.data);
+    let mut last_granule = first.granule;
+    let mut ended = first.last_in_stream;
+    while !ended {
+        let Some(packet) = reader
+            .read_packet_info()
+            .map_err(|e| format!("Opus packet read failed: {e}"))?
+        else {
+            break;
+        };
+        if packet.serial != header.stream_serial {
             break;
         }
-        last_granule = Some(packet.absgp_page());
-        if packet.last_in_stream() {
-            break;
-        }
+        last_granule = packet.granule;
+        ended = packet.last_in_stream;
     }
     let total_frames = last_granule
-        .ok_or_else(|| "Opus contained no audio packets".to_string())?
+        .saturating_sub(origin)
         .saturating_sub(header.pre_skip_frames as u64);
     Ok((total_frames as f64 / f64::from(OPUS_DECODE_RATE_HZ)) as f32)
 }
@@ -132,48 +175,84 @@ impl Reader {
         if target_frame == self.cursor_frames {
             return Ok(());
         }
-        if target_frame > self.cursor_frames
-            && target_frame - self.cursor_frames <= OPUS_LINEAR_SEEK_FRAMES
-        {
-            return self.seek_frame_linear(target_frame);
+        if target_frame > self.cursor_frames {
+            let forward = target_frame - self.cursor_frames;
+            if forward <= OPUS_LINEAR_SEEK_FRAMES
+                || self
+                    .buffered_forward_frames()
+                    .is_some_and(|frames| forward <= frames)
+            {
+                return self.seek_frame_linear(target_frame);
+            }
         }
         let seek_frame = target_frame.saturating_sub(OPUS_SEEK_PREROLL_FRAMES);
-        let seek_granule = seek_frame.saturating_add(self.pre_skip_frames as u64);
-        if !self
-            .reader
-            .seek_absgp(Some(self.stream_serial), seek_granule)?
-        {
-            self.pending = None;
-            self.ended = true;
-            return Ok(());
-        }
-        self.decoder.reset().map_err(opus_error)?;
+        // A clipped preroll needs the complete beginning history, including
+        // pre-skip spread across several pages. Granule zero forces Beginning.
+        let seek_granule = if seek_frame == 0 {
+            0
+        } else {
+            seek_frame
+                .saturating_add(self.pre_skip_frames as u64)
+                .saturating_add(self.granule_origin)
+        };
+        let start = self.reader.seek_granule(self.stream_serial, seek_granule)?;
+        self.decoder.reset_state().map_err(opus_error)?;
         self.pending = None;
+        self.seek_packets = Vec::new().into_iter();
         self.skip_frames = 0;
         self.ended = false;
 
-        let Some((packets, first_packet_granule)) = self.collect_seek_page()? else {
-            self.ended = true;
-            return Ok(());
-        };
-
-        self.decoded_frames = first_packet_granule;
-        self.skip_frames = self
-            .pre_skip_frames
-            .saturating_sub(first_packet_granule as usize);
-        self.cursor_frames = first_packet_granule.saturating_sub(self.pre_skip_frames as u64);
-
-        let mut decoded = Vec::new();
-        for packet in packets {
-            if !self.decode_packet_into(packet, &mut decoded)? {
-                continue;
+        match start {
+            SeekStart::Beginning => {
+                let header = read_headers(&mut self.reader)?;
+                if header.stream_serial != self.stream_serial {
+                    return Err("Opus seek switched logical streams".into());
+                }
+                self.decoded_frames = self.granule_origin;
+                self.cursor_frames = 0;
+                self.skip_frames = self.pre_skip_frames;
             }
-            if self.finish_seek_packet(&mut decoded, target_frame) {
-                return Ok(());
+            SeekStart::Page => {
+                let Some((packets, first_packet_granule)) = self.collect_seek_page()? else {
+                    self.ended = true;
+                    return Ok(());
+                };
+                self.decoded_frames = first_packet_granule;
+                let first_frame = first_packet_granule.saturating_sub(self.granule_origin);
+                self.skip_frames =
+                    (self.pre_skip_frames as u64).saturating_sub(first_frame) as usize;
+                self.cursor_frames = first_frame.saturating_sub(self.pre_skip_frames as u64);
+                // Keep packets after the requested one for subsequent reads.
+                // Collecting a page establishes its clock, not its consumption.
+                self.seek_packets = packets.into_iter();
             }
         }
-
         self.seek_frame_linear(target_frame)
+    }
+
+    /// Preserve live decoder history when the target needs only already
+    /// buffered audio. Count complete packet durations rather than trusting a
+    /// page granule, and exclude EOS packets whose duration may be trimmed.
+    fn buffered_forward_frames(&self) -> Option<u64> {
+        let pending_frames = self
+            .pending
+            .as_ref()
+            .map_or(0, |pcm| (pcm.len() / self.channels) as u64);
+        let queued_frames =
+            self.seek_packets
+                .as_slice()
+                .iter()
+                .try_fold(0_u64, |frames, packet| {
+                    if packet.serial != self.stream_serial || packet.page_is_eos {
+                        return None;
+                    }
+                    frames.checked_add(ogg::packet_duration(&packet.data)?)
+                })?;
+        let encoded_frames =
+            queued_frames.checked_add(self.reader.buffered_page_frames(self.stream_serial)?)?;
+        // Pending PCM has already had pre-skip removed; only encoded packets
+        // still need it. A rewind to zero can leave the entire pre-skip pending.
+        pending_frames.checked_add(encoded_frames.saturating_sub(self.skip_frames as u64))
     }
 
     #[inline(always)]
@@ -190,12 +269,22 @@ impl Reader {
             return Ok(false);
         }
         loop {
-            let Some(packet) = self.reader.read_packet()? else {
-                self.ended = true;
-                out.clear();
-                return Ok(false);
+            let packet = if let Some(packet) = self.seek_packets.next() {
+                packet
+            } else {
+                let Some(packet) = self
+                    .reader
+                    .read_packet_reusing(std::mem::take(&mut self.encoded_packet))?
+                else {
+                    self.ended = true;
+                    out.clear();
+                    return Ok(false);
+                };
+                packet
             };
-            if self.decode_packet_into(packet, out)? {
+            let decoded = self.decode_packet_into(&packet, out);
+            self.encoded_packet = packet.data;
+            if decoded? {
                 return Ok(true);
             }
             if self.ended {
@@ -227,12 +316,12 @@ impl Reader {
 
     fn finish_seek_packet(&mut self, packet: &mut Vec<i16>, target_frame: u64) -> bool {
         let packet_frames = packet.len() / self.channels;
-        let remaining = target_frame.saturating_sub(self.cursor_frames) as usize;
-        if remaining >= packet_frames {
+        let remaining = target_frame.saturating_sub(self.cursor_frames);
+        if remaining >= packet_frames as u64 {
             self.cursor_frames = self.cursor_frames.saturating_add(packet_frames as u64);
             return false;
         }
-        let drop_samples = remaining * self.channels;
+        let drop_samples = remaining as usize * self.channels;
         crate::resample::drop_front_samples(packet, drop_samples);
         self.pending = Some(std::mem::take(packet));
         self.cursor_frames = target_frame;
@@ -248,23 +337,22 @@ impl Reader {
             let Some(packet) = self.reader.read_packet()? else {
                 return Ok(None);
             };
-            if packet.stream_serial() != self.stream_serial {
+            if packet.serial != self.stream_serial {
                 return Err("chained Ogg Opus streams are unsupported".into());
             }
             if packet.data.is_empty() {
-                if packet.last_in_stream() {
+                if packet.last_in_stream {
                     self.ended = true;
                     return Ok(None);
                 }
                 continue;
             }
             total_frames = total_frames.saturating_add(
-                self.decoder
-                    .get_nb_samples(&packet.data)
+                opus_packet::samples(&packet.data, OPUS_DECODE_RATE_HZ as i32)
                     .map_err(opus_error)? as u64,
             );
-            let last_in_page = packet.last_in_page();
-            let page_granule = packet.absgp_page();
+            let last_in_page = packet.last_in_page;
+            let page_granule = packet.granule;
             packets.push(packet);
             if last_in_page {
                 return Ok(Some((packets, page_granule.saturating_sub(total_frames))));
@@ -274,35 +362,37 @@ impl Reader {
 
     fn decode_packet_into(
         &mut self,
-        packet: Packet,
+        packet: &Packet,
         out: &mut Vec<i16>,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if packet.stream_serial() != self.stream_serial {
+        if packet.serial != self.stream_serial {
             return Err("chained Ogg Opus streams are unsupported".into());
         }
         if packet.data.is_empty() {
-            if packet.last_in_stream() {
+            if packet.last_in_stream {
                 self.ended = true;
             }
             out.clear();
             return Ok(false);
         }
-        let wanted_frames = self
-            .decoder
-            .get_nb_samples(&packet.data)
-            .map_err(opus_error)?;
+        let wanted_frames =
+            opus_packet::samples(&packet.data, OPUS_DECODE_RATE_HZ as i32).map_err(opus_error)?;
         let needed_samples = wanted_frames.saturating_mul(self.channels);
         resize_output(out, needed_samples);
         let decoded_before = self.decoded_frames;
         let decoded_frames = self
             .decoder
-            .decode_to_slice(&packet.data, signed_as_u16(out), false)
+            .decode_s16(&packet.data, wanted_frames, out)
             .map_err(opus_error)?;
         self.decoded_frames = self.decoded_frames.saturating_add(decoded_frames as u64);
         let mut valid_frames = decoded_frames;
-        if packet.last_in_stream() {
-            let allowed_frames = packet.absgp_page().saturating_sub(decoded_before) as usize;
-            valid_frames = valid_frames.min(allowed_frames);
+        if packet.page_is_eos {
+            // The final granule can discard more than the last packet. Apply
+            // it to all packets on that page, while still consuming the page.
+            let allowed_frames = packet.granule.saturating_sub(decoded_before);
+            valid_frames = (valid_frames as u64).min(allowed_frames) as usize;
+        }
+        if packet.last_in_stream {
             self.ended = true;
         }
         if valid_frames == 0 {
@@ -332,16 +422,7 @@ fn resize_output(out: &mut Vec<i16>, samples: usize) {
     }
 }
 
-#[inline(always)]
-const fn signed_as_u16(samples: &mut [i16]) -> &mut [u16] {
-    // SAFETY: `i16` and `u16` have identical size and alignment, every bit
-    // pattern is valid for both, and the returned slice keeps the input's
-    // length and exclusive lifetime. opusic-c immediately reinterprets its
-    // `u16` slice as signed PCM before passing it to libopus.
-    unsafe { std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast(), samples.len()) }
-}
-
-fn read_headers(reader: &mut PacketReader<BufReader<File>>) -> Result<Header, String> {
+fn read_headers(reader: &mut PacketReader) -> Result<Header, String> {
     let head = reader
         .read_packet()
         .map_err(|e| format!("Opus header read failed: {e}"))?
@@ -357,32 +438,28 @@ fn read_headers(reader: &mut PacketReader<BufReader<File>>) -> Result<Header, St
 
 fn parse_head_packet(packet: &Packet) -> Result<Header, String> {
     Ok(Header {
-        stream_serial: packet.stream_serial(),
+        stream_serial: packet.serial,
         ..parse_head_data(&packet.data)?
     })
 }
 
 fn validate_tags_packet(packet: &Packet, stream_serial: u32) -> Result<(), String> {
-    if packet.stream_serial() != stream_serial {
+    if packet.serial != stream_serial {
         return Err("Opus tags packet switched logical streams".to_string());
     }
     validate_tags_data(&packet.data)
 }
 
 fn build_decoder(header: Header) -> Result<OpusDecoder, String> {
-    let channels = match header.channels {
-        1 => Channels::Mono,
-        2 => Channels::Stereo,
-        _ => unreachable!(),
-    };
-    let mut decoder = OpusDecoder::new(channels, SampleRate::Hz48000).map_err(opus_error)?;
-    decoder.set_gain(header.gain_q8_db).map_err(opus_error)?;
+    let mut decoder =
+        OpusDecoder::new(OPUS_DECODE_RATE_HZ as i32, header.channels).map_err(opus_error)?;
+    decoder.gain_q8 = header.gain_q8_db;
     Ok(decoder)
 }
 
 #[inline(always)]
-fn opus_error(err: opusic_c::ErrorCode) -> String {
-    format!("Opus decode failed: {}", err.message())
+fn opus_error(err: OpusError) -> String {
+    format!("Opus decode failed: {err}")
 }
 
 fn parse_head_data(data: &[u8]) -> Result<Header, String> {
@@ -420,19 +497,6 @@ fn validate_tags_data(data: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::signed_as_u16;
-
-    #[test]
-    fn signed_output_view_preserves_every_sample_bit() {
-        let mut signed = [i16::MIN, -1, 0, 1, i16::MAX];
-        let expected = signed.map(|sample| sample as u16);
-
-        assert_eq!(signed_as_u16(&mut signed), expected);
-
-        signed_as_u16(&mut signed).copy_from_slice(&[0, 1, 32_767, 32_768, 65_535]);
-        assert_eq!(signed, [0, 1, i16::MAX, i16::MIN, -1]);
-    }
-
     #[test]
     fn in_place_seek_tail_matches_allocated_tail() {
         let original = (0..257).map(|sample| sample as i16).collect::<Vec<_>>();

@@ -1,12 +1,13 @@
 //! Direct Rust function pointers over the native register call boundary.
 use super::*;
 use crate::memory::Shared;
+use crate::table::NumberRows;
 use std::any::Any;
 mod api;
 pub(in crate::vm) mod stack;
-mod thread;
 #[cfg(test)]
 mod tests;
+mod thread;
 pub(super) use api::ApiCall;
 pub(in crate::vm) use stack::Body;
 pub use stack::{
@@ -66,6 +67,27 @@ pub type HostFunction = fn(&mut HostCall<'_>) -> Result<(), Error>;
 /// error, run Lua or change any table.
 pub type IndexResolver = fn(&IndexView<'_>, TableId, Value) -> Option<Value>;
 
+/// Resolve a pure host call on a fresh numeric triplet into a raw array write.
+/// This applies to bound callbacks that ignore their first argument. The
+/// resolver receives the second argument and the coordinates from the third.
+/// Return a table, one-based index and replacement coordinates only if the
+/// ordinary binding would perform exactly that write with no other effects.
+/// Returning `None` runs the ordinary binding with its Lua table argument.
+/// The fast call is only used when the caller discards all results.
+pub type TripletResolver = fn(&IndexView<'_>, Value, [f64; 3]) -> Option<(TableId, u32, [f64; 3])>;
+
+/// Resolve a triplet write through a raw field on an owning table.
+/// Visits the same binding as [TripletResolver], but leaves the VM to
+/// resolve the destination and check whether it is still private.
+pub type TripletFieldResolver =
+    fn(&IndexView<'_>, Value, [f64; 3]) -> Option<(TableId, StringId, u32, [f64; 3])>;
+
+#[derive(Clone, Copy)]
+enum TripletResolution {
+    Table(TripletResolver),
+    Field(TripletFieldResolver),
+}
+
 /// Read-only access to VM tables for an [`IndexResolver`].
 pub struct IndexView<'a> {
     tables: &'a Arena<Table>,
@@ -106,6 +128,13 @@ impl<'a> IndexView<'a> {
         self.strings.get(id.0).map(AsRef::as_ref)
     }
 
+    /// Whether a live table has no metatable. A collected table returns false.
+    pub fn has_no_metatable(&self, table: TableId) -> bool {
+        self.tables
+            .get(table.0)
+            .is_some_and(|table| table.metatable().is_none())
+    }
+
     /// Read a table without consulting metatables. A collected table reads as empty.
     pub fn raw_get(&self, table: TableId, key: Value) -> Value {
         self.tables
@@ -120,9 +149,15 @@ impl<'a> IndexView<'a> {
     pub fn get(&self, table: TableId, key: Value) -> Option<Value> {
         let entries = self.tables.get(table.0)?;
         match (entries.get(key), entries.metatable()) {
-            (Value::Nil, Some(metatable)) => {
-                simple::inherited(self.tables, self.index_name, None, table, metatable, key)
-            }
+            (Value::Nil, Some(metatable)) => simple::inherited(
+                self.tables,
+                self.index_name,
+                None,
+                table,
+                metatable,
+                key,
+                None,
+            ),
             (value, _) => Some(value),
         }
     }
@@ -133,6 +168,7 @@ pub(super) struct Function {
     callback: HostFunction,
     data: Option<Shared<dyn Any + Send + Sync>>,
     resolver: Option<IndexResolver>,
+    triplet_resolver: Option<TripletResolution>,
 }
 impl std::fmt::Debug for Function {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -150,6 +186,28 @@ impl Function {
     }
     pub(super) fn data(&self) -> Option<&(dyn Any + Send + Sync)> {
         self.data.as_deref()
+    }
+}
+
+/// A fixed sequence of raw number field names and their VM-specific hints.
+pub struct NumberFields<const N: usize> {
+    names: &'static [&'static [u8]; N],
+    binding: Option<NumberFieldBinding<N>>,
+}
+
+struct NumberFieldBinding<const N: usize> {
+    owner: u64,
+    keys: [StringId; N],
+    hints: [u32; N],
+}
+
+impl<const N: usize> NumberFields<N> {
+    /// The names follow their raw insertion order.
+    pub const fn new(names: &'static [&'static [u8]; N]) -> Self {
+        Self {
+            names,
+            binding: None,
+        }
     }
 }
 
@@ -172,6 +230,8 @@ pub struct HostCall<'vm> {
     results: usize,
     abort: Option<Error>,
     stack_opened: bool,
+    // Expanded scalar slices are visible only for this callback.
+    array_views: std::sync::Mutex<Buffer<Buffer<Value>>>,
 }
 
 impl Vm {
@@ -310,11 +370,9 @@ impl Vm {
             callback,
             data,
             resolver: None,
+            triplet_resolver: None,
         };
-        let bytes = function.heap_bytes();
-        let value = self.new_native(threads::NativeKind::Host(function), captures)?;
-        self.native_closures.note_alloc(bytes);
-        Ok(value)
+        self.new_native(threads::NativeKind::Host(function), captures)
     }
 
     /// Attach a pure fast path to a host function used as an `__index` handler.
@@ -366,6 +424,107 @@ impl Vm {
             }
             _ => Err(Error::new(ErrorKind::Runtime, 0, "host function expected")),
         }
+    }
+
+    /// Install a raw-write fast path for a host callback whose third argument
+    /// is a fresh numeric triplet. See [`TripletResolver`] for the contract.
+    ///
+    /// # Errors
+    /// Returns an error if `function` is not a live host function.
+    pub fn set_triplet_resolver(
+        &mut self,
+        function: Value,
+        resolver: TripletResolver,
+    ) -> Result<(), Error> {
+        self.register_triplet_resolver(function, TripletResolution::Table(resolver))
+    }
+
+    /// Register a triplet resolver that locates its array through a raw field.
+    pub fn set_triplet_field_resolver(
+        &mut self,
+        function: Value,
+        resolver: TripletFieldResolver,
+    ) -> Result<(), Error> {
+        self.register_triplet_resolver(function, TripletResolution::Field(resolver))
+    }
+
+    fn register_triplet_resolver(
+        &mut self,
+        function: Value,
+        resolver: TripletResolution,
+    ) -> Result<(), Error> {
+        self.validate_value(function)?;
+        if let Value::Native(id) = function
+            && let Some(closure) = self.native_closures.get_mut(id)
+            && let threads::NativeKind::Host(function) = &mut closure.kind
+        {
+            function.triplet_resolver = Some(resolver);
+            return Ok(());
+        }
+        Err(Error::new(ErrorKind::Runtime, 0, "host function expected"))
+    }
+
+    pub(super) fn has_triplet_resolver(&self, value: Value) -> bool {
+        let Value::Native(id) = value else {
+            return false;
+        };
+        self.host_binding(id)
+            .is_some_and(|binding| binding.triplet_resolver.is_some())
+    }
+
+    pub(super) fn resolve_triplet_write(
+        &self,
+        callee: Value,
+        index: Value,
+        numbers: [f64; 3],
+    ) -> Option<(TableId, u32, [f64; 3], bool)> {
+        let Value::Native(id) = callee else {
+            return None;
+        };
+        let closure = self.native_closures.get(id)?;
+        let threads::NativeKind::Host(binding) = &closure.kind else {
+            return None;
+        };
+        let view = IndexView::new(
+            &self.tables,
+            &self.strings.bytes,
+            self.meta_names[Meta::Index as usize],
+            &closure.captures,
+            binding.data(),
+        );
+        match binding.triplet_resolver? {
+            TripletResolution::Table(resolve) => {
+                let (table, index, numbers) = resolve(&view, index, numbers)?;
+                Some((table, index, numbers, false))
+            }
+            TripletResolution::Field(resolve) => {
+                let (owner, key, index, numbers) = resolve(&view, index, numbers)?;
+                let owner = self.tables.get(owner.0)?;
+                if let Some(target) = owner.unpublished_rows(key, NumberRows::Triplets) {
+                    return Some((target, index, numbers, true));
+                }
+                let Value::Table(target) = owner.get_string(key) else {
+                    return None;
+                };
+                Some((target, index, numbers, false))
+            }
+        }
+    }
+
+    pub(super) fn watch_unpublished_rows(
+        &mut self,
+        owner: TableId,
+        key: StringId,
+        root: TableId,
+        kind: NumberRows,
+    ) {
+        let table = &mut self.tables[slot_index(owner.0)];
+        let before = table.heap_bytes();
+        // The assignment already succeeded. If reserving metadata fails,
+        // the field remains valid and uses the ordinary access path.
+        let _ = table.register_unpublished_rows(key, root, kind);
+        let after = table.heap_bytes();
+        self.note_table_resize(before, after);
     }
 
     // Host-initiated reads may use resolvers under the interpreter's condition:
@@ -429,6 +588,7 @@ impl Vm {
             results: 0,
             abort: None,
             stack_opened: false,
+            array_views: Default::default(),
         };
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(&mut context)));
@@ -437,7 +597,7 @@ impl Vm {
             Err(payload) => {
                 // A Rust panic bypasses the Lua driver. Reuse the shutdown
                 // state to prevent Drop from executing interrupted Lua frames.
-                context.vm.gc.closing = true;
+                context.vm.gc.begin_close();
                 std::panic::resume_unwind(payload);
             }
         };
@@ -525,7 +685,7 @@ impl Vm {
             return;
         }
         for frame in &mut self.frames {
-            if matches!(frame.function, FrameKind::Native(CONT_HOST_PCALL))
+            if matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL))
                 && frame.argc() != 0
                 && source.contains(&frame.vararg_start)
             {
@@ -539,7 +699,7 @@ impl Vm {
             return;
         }
         for frame in &self.frames {
-            if matches!(frame.function, FrameKind::Native(CONT_HOST_PCALL))
+            if matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL))
                 && frame.argc() != 0
                 && source.contains(&frame.vararg_start)
             {
@@ -768,6 +928,7 @@ impl HostCall<'_> {
                     id,
                     metatable,
                     key,
+                    None,
                 ),
                 (value, _) => Some(value),
             };
@@ -821,9 +982,9 @@ impl HostCall<'_> {
                 action,
                 Action::Get(..) | Action::Set(..) | Action::Compare(..)
             ) && self.vm.frames.last().is_some_and(|frame| {
-                matches!(frame.function, FrameKind::Native(CONT_NATIVE_WINDOW))
+                matches!(frame.function(), FrameKind::Native(CONT_NATIVE_WINDOW))
             });
-        self.vm.push_record(Frame {
+        self.vm.push_record(frame! {
             function: FrameKind::Native(match action {
                 Action::Concat { .. } => CONT_HOST_CONCAT,
                 _ if c_protected => CONT_HOST_PCALL,
@@ -1133,6 +1294,259 @@ impl HostCall<'_> {
         self.vm.try_new_table()
     }
 
+    /// Fallibly create a dense array of numbers. Store, capture or return it before reentering Lua.
+    pub fn try_new_number_array(&mut self, values: &[f64]) -> Result<TableId, Error> {
+        self.vm.try_allocate_number_array(values)
+    }
+
+    /// Store a fresh dense number array at a raw integer index.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid table or a failed allocation.
+    pub fn raw_table_set_number_array(
+        &mut self,
+        table: TableId,
+        index: u32,
+        numbers: &[f64],
+    ) -> Result<(), Error> {
+        let value = Value::Table(self.try_new_number_array(numbers)?);
+        self.vm.validate_value(Value::Table(table))?;
+        let owner = &mut self.vm.tables[slot_index(table.0)];
+        // The key is scalar and the new array is already protected in either
+        // collector phase. Overwriting an existing array slot adds no work.
+        if index != 0 && owner.replace_array_value((index - 1) as usize, value) {
+            return Ok(());
+        }
+        self.vm
+            .raw_set(table, Value::Number(f64::from(index)), value)
+    }
+
+    fn unpublished_number_rows(
+        &self,
+        owner: TableId,
+        key: Value,
+        kind: NumberRows,
+    ) -> Option<TableId> {
+        let Value::String(key) = key else {
+            return None;
+        };
+        self.vm.tables.get(owner.0)?.unpublished_rows(key, kind)
+    }
+
+    fn writable_number_rows(
+        &self,
+        owner: TableId,
+        key: Value,
+        kind: NumberRows,
+    ) -> Option<TableId> {
+        if self.vm.sort_fast_context() && self.vm.tables.memory().allocator().is_none() {
+            self.unpublished_number_rows(owner, key, kind)
+        } else {
+            None
+        }
+    }
+
+    /// Whether an unread field installed by [NativeStack::set_number_rows]
+    /// can be reused under the current call, hook, and allocator settings.
+    pub fn has_unpublished_number_rows(&self, owner: TableId, key: Value) -> bool {
+        self.writable_number_rows(owner, key, NumberRows::Nested)
+            .is_some()
+    }
+
+    /// Install a fresh empty array whose rows can only be written through
+    /// the triplet API until the field is read.
+    pub fn set_empty_triplet_array(
+        &mut self,
+        owner: TableId,
+        name: &'static [u8],
+    ) -> Result<(), Error> {
+        let key = self.intern_static(name)?;
+        let root = self.vm.try_new_table()?;
+        self.vm.raw_table_set(owner, key, Value::Table(root))?;
+        if let Value::String(key) = key
+            && self.vm.tables.memory().allocator().is_none()
+        {
+            self.vm
+                .watch_unpublished_rows(owner, key, root, NumberRows::Triplets);
+        }
+        Ok(())
+    }
+
+    /// Whether the field still owns an unread triplet array.
+    pub fn has_unpublished_triplets(&self, owner: TableId, key: Value) -> bool {
+        self.writable_number_rows(owner, key, NumberRows::Triplets)
+            .is_some()
+    }
+
+    /// Set a row on an unread triplet array. Returns false once Lua can
+    /// access the array, so the caller can use its ordinary assignment.
+    pub fn set_unpublished_triplet(
+        &mut self,
+        owner: TableId,
+        key: Value,
+        index: u32,
+        numbers: [f64; 3],
+    ) -> Result<bool, Error> {
+        let Some(root) = self.unpublished_number_rows(owner, key, NumberRows::Triplets) else {
+            return Ok(false);
+        };
+        if self.vm.sort_fast_context()
+            && self.vm.tables.memory().allocator().is_none()
+            && let Some(index) = index.checked_sub(1)
+            && self
+                .vm
+                .overwrite_private_triplet_at(root, index as usize, numbers)
+        {
+            return Ok(true);
+        }
+        self.raw_table_set_number_array(root, index, &numbers)?;
+        Ok(true)
+    }
+
+    /// Clear a range of rows without publishing the unread array.
+    pub fn clear_unpublished_triplets(
+        &mut self,
+        owner: TableId,
+        key: Value,
+        indices: std::ops::RangeInclusive<u32>,
+    ) -> Result<bool, Error> {
+        let Some(root) = self.writable_number_rows(owner, key, NumberRows::Triplets) else {
+            return Ok(false);
+        };
+        for index in indices {
+            self.vm
+                .raw_set(root, Value::Number(f64::from(index)), Value::Nil)?;
+        }
+        Ok(true)
+    }
+
+    /// Borrow indexed reads of an unread array. Indices are one-based and
+    /// absent rows read as zeros. The reader exposes coordinates only.
+    pub fn unpublished_triplets(
+        &self,
+        owner: TableId,
+        key: Value,
+    ) -> Option<impl Fn(usize) -> [f64; 3] + '_> {
+        let root = self.unpublished_number_rows(owner, key, NumberRows::Triplets)?;
+        let table = &self.vm.tables[slot_index(root.0)];
+        let array = table.array_values();
+        Some(move |index: usize| {
+            let value = array
+                .and_then(|values| values.get(index.wrapping_sub(1)))
+                .copied()
+                .unwrap_or_else(|| table.get_integer(index as i64));
+            match value {
+                Value::Nil => [0.; 3],
+                Value::Table(row) => {
+                    let Some([Value::Number(x), Value::Number(y), Value::Number(z)]) =
+                        self.vm.tables[slot_index(row.0)].array_values()
+                    else {
+                        unreachable!("private numeric triplet");
+                    };
+                    [*x, *y, *z]
+                }
+                _ => unreachable!("private numeric row"),
+            }
+        })
+    }
+
+    /// Copy the numeric coordinates without publishing the table handles.
+    pub fn copy_unpublished_triplets(
+        &self,
+        owner: TableId,
+        key: Value,
+        count: usize,
+        mut row: impl FnMut([f64; 3]),
+    ) -> bool {
+        let Some(read) = self.unpublished_triplets(owner, key) else {
+            return false;
+        };
+        for index in 1..=count {
+            row(read(index));
+        }
+        true
+    }
+
+    // set_number_rows is the only constructor. No other Lua reference to an
+    // inner table can exist before the sole reference to the root is read.
+    fn number_row_axes(&self, root: TableId, row: usize) -> [TableId; 3] {
+        let Some(&Value::Table(row)) = self.vm.tables[slot_index(root.0)]
+            .array_values()
+            .and_then(|values| values.get(row))
+        else {
+            unreachable!("fresh number row");
+        };
+        let Some([Value::Table(x), Value::Table(y), Value::Table(z)]) =
+            self.vm.tables[slot_index(row.0)].array_values()
+        else {
+            unreachable!("three fresh axis tables");
+        };
+        [*x, *y, *z]
+    }
+
+    /// Update the numerical contents of an unread field installed by
+    /// [NativeStack::set_number_rows] when it already holds this many rows.
+    /// Returns false if the caller needs to create new tables.
+    pub fn overwrite_unpublished_number_rows<T>(
+        &mut self,
+        owner: TableId,
+        key: Value,
+        rows: &[T],
+        encode: impl Fn(&T) -> [[f64; 3]; 3],
+    ) -> bool {
+        let Some(root) = self.writable_number_rows(owner, key, NumberRows::Nested) else {
+            return false;
+        };
+        if self.vm.tables[slot_index(root.0)]
+            .array_values()
+            .is_none_or(|values| values.len() != rows.len())
+        {
+            return false;
+        }
+        for (index, row) in rows.iter().enumerate() {
+            for (axis, numbers) in self
+                .number_row_axes(root, index)
+                .into_iter()
+                .zip(encode(row))
+            {
+                self.vm.tables[slot_index(axis.0)].initialize_number_array(&numbers);
+            }
+        }
+        true
+    }
+
+    /// Read the coordinates of a verified private graph without publishing
+    /// any Lua table handles.
+    pub fn copy_unpublished_number_rows(
+        &self,
+        owner: TableId,
+        key: Value,
+        count: usize,
+        mut row: impl FnMut(usize, [[f64; 3]; 3]),
+    ) -> bool {
+        let Some(root) = self.unpublished_number_rows(owner, key, NumberRows::Nested) else {
+            return false;
+        };
+        let length = self.vm.tables[slot_index(root.0)]
+            .array_values()
+            .map_or(0, <[Value]>::len);
+        if length == 0 || length < count {
+            return false;
+        }
+        for index in 0..count {
+            let numbers = self.number_row_axes(root, index).map(|axis| {
+                let Some([Value::Number(x), Value::Number(y), Value::Number(z)]) =
+                    self.vm.tables[slot_index(axis.0)].array_values()
+                else {
+                    unreachable!("fresh numeric triplet");
+                };
+                [*x, *y, *z]
+            });
+            row(index, numbers);
+        }
+        true
+    }
+
     /// Create a Rust callback with traced Lua captures in this VM.
     /// Store, capture or return the result before reentering Lua.
     pub fn new_host_function(
@@ -1168,6 +1582,27 @@ impl HostCall<'_> {
         resolver: IndexResolver,
     ) -> Result<(), Error> {
         self.vm.set_index_resolver(function, resolver)
+    }
+
+    /// Install the pure triplet fast path for a host function in this VM.
+    ///
+    /// # Errors
+    /// Returns an error if `function` is not a live host function.
+    pub fn set_triplet_resolver(
+        &mut self,
+        function: Value,
+        resolver: TripletResolver,
+    ) -> Result<(), Error> {
+        self.vm.set_triplet_resolver(function, resolver)
+    }
+
+    /// Register a triplet field resolver on a host function.
+    pub fn set_triplet_field_resolver(
+        &mut self,
+        function: Value,
+        resolver: TripletFieldResolver,
+    ) -> Result<(), Error> {
+        self.vm.set_triplet_field_resolver(function, resolver)
     }
 
     /// Keep temporary values alive across nested calls for the duration of `run`.
@@ -1257,6 +1692,7 @@ impl HostCall<'_> {
                 id,
                 metatable,
                 key,
+                None,
             ),
             None => Some(Value::Nil),
         })
@@ -1284,6 +1720,56 @@ impl HostCall<'_> {
         Ok(self.vm.tables[slot_index(table.0)].get(key))
     }
 
+    /// Borrow the table's array values. Integer keys past the returned
+    /// slice may still be present in the keyed part of the table.
+    ///
+    /// # Errors
+    /// Returns an error when the table handle is invalid or collected, or
+    /// when a compact array cannot be expanded for this call.
+    pub fn raw_table_array_values(&self, table: TableId) -> Result<&[Value], Error> {
+        self.vm.validate_value(Value::Table(table))?;
+        let table = &self.vm.tables[slot_index(table.0)];
+        if let Some(values) = table.array_values() {
+            return Ok(values);
+        }
+        let values = table
+            .copy_array_values()
+            .map_err(|_| self.vm.memory_failure())?;
+        self.keep_array_view(values)
+    }
+
+    #[allow(unsafe_code)]
+    fn keep_array_view(&self, values: Buffer<Value>) -> Result<&[Value], Error> {
+        let slice = std::ptr::slice_from_raw_parts(values.as_ptr(), values.len());
+        self.array_views
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_push(values)
+            .map_err(|_| self.vm.memory_failure())?;
+        // SAFETY: this call owns the immutable buffer until it is dropped.
+        // Appending more views can move owners but leaves their data in place.
+        Ok(unsafe { &*slice })
+    }
+
+    /// Read the first N one-based integer keys without invoking metamethods.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid or collected table handle.
+    #[inline]
+    pub fn raw_table_read_array<const N: usize>(
+        &self,
+        table: TableId,
+    ) -> Result<[Value; N], Error> {
+        self.vm.validate_value(Value::Table(table))?;
+        let table = &self.vm.tables[slot_index(table.0)];
+        if let Some(values) = table.array_values().and_then(<[Value]>::first_chunk::<N>) {
+            return Ok(*values);
+        }
+        Ok(std::array::from_fn(|index| {
+            table.get_integer(index as i64 + 1)
+        }))
+    }
+
     /// A counter that changes whenever a string-keyed entry of the table is
     /// added, replaced or removed, and possibly at other times. While it is
     /// unchanged, raw reads of string keys return what they returned before,
@@ -1296,6 +1782,19 @@ impl HostCall<'_> {
     pub fn raw_fields_version(&self, table: TableId) -> Result<u32, Error> {
         self.vm.validate_value(Value::Table(table))?;
         Ok(self.vm.tables[slot_index(table.0)].fields_version())
+    }
+
+    /// Track previously absent raw string fields for the same table handle.
+    /// A change can mark a string key becoming present or a table layout
+    /// being restored. An unchanged counter below `u32::MAX` means previously
+    /// absent raw string keys are still absent.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid or collected table handle.
+    #[inline]
+    pub fn raw_string_keys_added(&self, table: TableId) -> Result<u32, Error> {
+        self.vm.validate_value(Value::Table(table))?;
+        Ok(self.vm.tables[slot_index(table.0)].string_keys_added())
     }
 
     /// Read a field named by a literal without invoking metamethods. The
@@ -1323,6 +1822,92 @@ impl HostCall<'_> {
     /// Returns an error for invalid handles, nil keys or NaN keys.
     pub fn raw_table_set(&mut self, table: TableId, key: Value, value: Value) -> Result<(), Error> {
         self.vm.raw_table_set(table, key, value)
+    }
+
+    /// Write a fixed sequence of raw numeric fields, preserving insertion order.
+    ///
+    /// Hints cache entry positions. They may be reused with other tables or
+    /// stale shapes because each cached position is checked against its key.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid table or when an insertion fails.
+    pub fn raw_table_set_cached_numbers<const N: usize>(
+        &mut self,
+        table: TableId,
+        fields: &[(&'static [u8], f64); N],
+        hints: &mut [u32; N],
+    ) -> Result<(), Error> {
+        self.vm.validate_value(Value::Table(table))?;
+        let slot = slot_index(table.0);
+        for ((name, number), hint) in fields.iter().zip(hints) {
+            let Value::String(key) = self.vm.intern_static(name)? else {
+                unreachable!("interned literal");
+            };
+            let value = Value::Number(*number);
+            if !self.vm.tables[slot].set_string_scalar_cached(key, value, hint) {
+                self.vm.raw_set(table, Value::String(key), value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Write a fixed group of raw numeric fields. Strings are interned once
+    /// per VM, and the cached entry positions are checked before every write.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid table or when a raw insertion fails.
+    pub fn raw_table_write_number_fields<const N: usize>(
+        &mut self,
+        table: TableId,
+        fields: &mut NumberFields<N>,
+        numbers: &[f64; N],
+    ) -> Result<(), Error> {
+        self.vm.validate_value(Value::Table(table))?;
+        let slot = slot_index(table.0);
+        if let Some(binding) = fields
+            .binding
+            .as_mut()
+            .filter(|binding| binding.owner == self.vm.identity)
+        {
+            let written = self.vm.tables[slot].overwrite_cached_number_prefix(
+                &binding.keys,
+                numbers,
+                &binding.hints,
+            );
+            for (index, &number) in numbers.iter().enumerate().skip(written) {
+                let key = binding.keys[index];
+                let value = Value::Number(number);
+                if !self.vm.tables[slot].set_string_scalar_cached(
+                    key,
+                    value,
+                    &mut binding.hints[index],
+                ) {
+                    self.vm.raw_set(table, Value::String(key), value)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut binding = NumberFieldBinding {
+            owner: self.vm.identity,
+            keys: [StringId(0); N],
+            hints: [0; N],
+        };
+        for (index, &name) in fields.names.iter().enumerate() {
+            // Keep initialization and writes interleaved on an allocation
+            // failure. Every cached key is pinned by the static string index.
+            let Value::String(key) = self.vm.intern_static(name)? else {
+                unreachable!("interned field name");
+            };
+            binding.keys[index] = key;
+            let value = Value::Number(numbers[index]);
+            if !self.vm.tables[slot].set_string_scalar_cached(key, value, &mut binding.hints[index])
+            {
+                self.vm.raw_set(table, Value::String(key), value)?;
+            }
+        }
+        fields.binding = Some(binding);
+        Ok(())
     }
 
     /// Return a table's actual metatable, ignoring any `__metatable` field.

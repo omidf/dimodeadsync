@@ -55,7 +55,7 @@ where
                 let previous_music_time = song_time_ns_to_seconds(previous_music_time_ns);
                 let music_time_sec = song_time_ns_to_seconds(music_time_ns);
                 let jump_s = song_time_ns_delta_seconds(music_time_ns, previous_music_time_ns);
-                log::warn!(
+                deadlib_log::warn!(
                     "Discarding anomalous first-frame music time jump ({jump_s:.3}s): prev={previous_music_time:.3}, now={music_time_sec:.3}, lead_in={lead_in:.3}"
                 );
                 music_time_ns = previous_music_time_ns;
@@ -63,6 +63,22 @@ where
         }
         let music_time_sec = song_time_ns_to_seconds(music_time_ns);
         self.clock.song_position.current_music_time_ns = music_time_ns;
+        self.control.input_state.drain_timing = match self.control.input_state.drain {
+            GameplayInputDrain::Drained(host)
+                if song_clock.valid_at_host_nanos != 0
+                    && !song_time_ns_invalid(song_clock.song_time_ns) =>
+            {
+                let lag = song_clock.valid_at_host_nanos.saturating_sub(host);
+                Some(GameplayInputDrainTiming {
+                    lag_music_ns: clamp_song_time_ns(scaled_song_delta_ns(
+                        i128::from(lag),
+                        song_clock.seconds_per_second,
+                    )),
+                    seconds_per_second: song_clock.seconds_per_second,
+                })
+            }
+            _ => None,
+        };
 
         let frame_host_nanos = if song_clock.valid_at_host_nanos != 0 {
             song_clock.valid_at_host_nanos
@@ -123,7 +139,10 @@ where
         if start_time.elapsed().as_secs_f32() < hold_to_exit_seconds(key) {
             return false;
         }
-        if key == HoldToExitKey::Start && music_time_ns >= self.notes_end_time_ns() {
+        if key == HoldToExitKey::Start
+            && self.settled_music_time_ns(music_time_ns)
+                .is_some_and(|settled| settled >= self.notes_end_time_ns())
+        {
             self.progress.stage.song_completed_naturally = true;
             self.finalize_completed_mines();
         }
@@ -160,11 +179,13 @@ where
         let all_failed = player_count > 0 && self.players_runtime.players[..player_count].iter()
             .all(|player| player.stage_failed || player.fail_time.is_some());
         let end = self.music_end_time_ns().saturating_add(if all_failed { 1_000_000_000 } else { 0 });
-        if self.clock.song_position.current_music_time_ns >= end {
+        if self.settled_music_time_ns(self.clock.song_position.current_music_time_ns)
+            .is_some_and(|settled| settled >= end)
+        {
             if !self.settle_completion_rows() && trace_enabled {
-                log::trace!("Music end time reached with pending score rows; completing gameplay.");
+                deadlib_log::trace!("Music end time reached with pending score rows; completing gameplay.");
             }
-            log::debug!("Music end time reached. Transitioning to evaluation.");
+            deadlib_log::debug!("Music end time reached. Transitioning to evaluation.");
             self.progress.stage.song_completed_naturally = true;
             let now = self.current_music_time_seconds();
             for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
@@ -184,7 +205,7 @@ where
             .all(|player| player.fail_type == GameplayFailType::Immediate
                 && player_runtime_is_dead(player))
         {
-            log::debug!("All joined players failed. Transitioning to evaluation.");
+            deadlib_log::debug!("All joined players failed. Transitioning to evaluation.");
             self.progress.stage.song_completed_naturally = false;
             self.push_audio_command(GameplayAudioCommand::StopMusic);
             self.begin_outro_attack_clear();
@@ -216,7 +237,7 @@ where
 
         self.latch_column_judgment_health();
 
-        let trace_enabled = log::log_enabled!(log::Level::Trace);
+        let trace_enabled = deadlib_log::log_enabled!(deadlib_log::Level::Trace);
         let frame_trace_started = if trace_enabled {
             Some(Instant::now())
         } else {
@@ -252,6 +273,7 @@ where
             None
         };
         self.run_pre_notes_phase(
+            previous_music_time_ns,
             music_time_ns,
             display_music_time_ns,
             visual_scroll_music_time_ns,
@@ -272,13 +294,42 @@ where
             return GameplayAction::None;
         }
 
+        // Player::UpdateHoldNotes runs before CrossedRows, and GameLoop
+        // dispatches physical input after updating the screen. A newly judged
+        // head becomes visually active on the next unpaused update, even though
+        // its score and hold life are already live in this update.
+        self.hold_runtime.snapshot_active_holds_for_render();
+
+        let previous_roll_notes = self.autoplay_roll_frame_notes();
+        self.run_autoplay_rolls(music_time_ns);
+        // Native autoplay refills rolls, updates existing holds, then crosses
+        // rows. A head crossed this frame cannot resolve its tail until the
+        // next update. Physical/replay input retains its event-time integration
+        // below, and Pump retains its checkpoint-driven hold phase.
+        let holds_before_autoplay = self.live_autoplay_enabled()
+            && !self.setup.session.play_style.is_pump();
+        if holds_before_autoplay {
+            let started = trace_enabled.then(Instant::now);
+            self.advance_autoplay_roll_frame(&previous_roll_notes, music_time_ns, delta_time);
+            let inputs = lane_inputs_from_mask(
+                self.control.input_state.pressed_lane_mask(), self.setup.num_cols,
+            );
+            self.update_active_holds(&inputs, music_time_ns);
+            if let Some(started) = started {
+                phase_timings.active_holds_us = elapsed_us_since(started);
+            }
+        }
+
         let autoplay_started = if trace_enabled {
             Some(Instant::now())
         } else {
             None
         };
-        let previous_roll_notes = self.autoplay_roll_frame_notes();
-        self.run_autoplay_or_replay_frame(music_time_ns);
+        // Pump checkpoints integrate before its crossed-row autoplay steps in
+        // the shared post-input pass. Replay edges retain their input phase.
+        if !self.live_autoplay_enabled() || !self.setup.session.play_style.is_pump() {
+            self.run_autoplay_or_replay_frame(music_time_ns);
+        }
         if let Some(started) = autoplay_started {
             phase_timings.autoplay_us = elapsed_us_since(started);
         }
@@ -298,7 +349,7 @@ where
 
         self.run_post_input_gameplay_phases(
             previous_music_time_ns,
-            &previous_roll_notes,
+            holds_before_autoplay,
             music_time_ns,
             music_time_sec,
             delta_time,
@@ -342,6 +393,38 @@ where
             phase_timings,
         );
         GameplayAction::None
+    }
+
+    /// Adopt the owning screen's timer, constructed before theme/song loading.
+    pub fn set_stage_clock_origin(&mut self, origin: Instant) {
+        self.boundary.stage_clock_last_read = origin;
+    }
+
+    /// Called once in ScreenGameplay's dancing branch, after actors and failure
+    /// resolution. A supplied delta is an independent timer read for replay;
+    /// normal gameplay samples its own monotonic timer at this same boundary.
+    /// Skipped intro/paused/outro frames do not reset the timer.
+    pub fn advance_stage_clock(
+        &mut self,
+        raw_delta_seconds: Option<f32>,
+        music_rate: f32,
+        steps_time_active: bool,
+    ) -> f32 {
+        let now = Instant::now();
+        let delta = raw_delta_seconds.unwrap_or_else(||
+            now.duration_since(self.boundary.stage_clock_last_read).as_secs_f64() as f32);
+        self.boundary.stage_clock_last_read = now;
+        assert!(delta.is_finite() && delta >= 0.0, "stage timer delta must be finite and nonnegative");
+        assert!(music_rate.is_finite(), "stage music rate must be finite");
+        self.boundary.gameplay_seconds += delta;
+        if steps_time_active { self.boundary.steps_seconds += delta; }
+        for player in self.players_runtime.players.iter_mut().take(self.setup.num_players) {
+            if !player.stage_failed {
+                player.alive_seconds += delta * music_rate;
+            }
+            player.stage_life_record.steps_seconds = self.boundary.steps_seconds;
+        }
+        delta
     }
 
     pub fn set_gameplay_paused(&mut self, paused: bool) {
@@ -449,6 +532,68 @@ where
         }
     }
 
+    pub fn schedule_beat_tick_row(&mut self, beat_row: usize) {
+        let Some(music_seconds) =
+            beat_tick_music_seconds_for_row(
+                &self.timing_runtime.timing,
+                beat_row,
+            )
+        else {
+            return;
+        };
+
+        self.push_audio_command(
+            GameplayAudioCommand::PlayAssistTickAtMusicTime {
+                path: beat_tick_sfx_for_row(&self.timing_runtime.timing, beat_row),
+                music_seconds,
+            },
+        );
+    }
+
+    pub fn run_beat_tick(
+        &mut self,
+        music_time_ns: SongTimeNs,
+        slope: f32,
+        assist_sfx_generation: u64,
+    ) {
+        let global_offset =
+            self.clock.offsets.global_offset_seconds() * self.music_rate();
+
+        let song_row =
+            self.timing_runtime.time_to_beat_caches.beat_tick_row_no_offset(
+                &self.timing_runtime.timing,
+                global_offset,
+                music_time_ns,
+            );
+
+        let future_row =
+            self.timing_runtime.time_to_beat_caches.beat_tick_future_row(
+                &self.timing_runtime.timing,
+                global_offset,
+                self.clock.audio_clock.output_delay_seconds(),
+                music_time_ns,
+                slope,
+                song_row,
+            );
+
+        let timeline_reset = self
+            .control
+            .beat_tick
+            .begin_enabled_update(assist_sfx_generation);
+
+        let update = self.control.beat_tick.schedule_update(
+            song_row,
+            future_row,
+            true,
+            timeline_reset,
+        );
+
+        for ix in update.schedule_start..update.schedule_end {
+            let beat_row = self.control.beat_tick.rows[ix];
+            self.schedule_beat_tick_row(beat_row);
+        }
+    }
+
     #[inline(always)]
     pub const fn set_last_judgment(&mut self, player_idx: usize, judgment: Judgment) {
         self.mark_autoplay_judged(player_idx);
@@ -500,7 +645,7 @@ where
             .mine_scan
             .pending_mine_hit_indices
             .push(ChartNoteIndex::from_validated(note_index));
-        log::debug!(
+        deadlib_log::debug!(
             "JUDGE MINE HIT MARKED: row={}, col={}, beat={:.3}, note_time={:.4}s, hit_time={:.4}s, offset_ms={:.2}, rate={:.3}",
             mark.row_index,
             mark.column,
@@ -511,48 +656,6 @@ where
             rate
         );
         true
-    }
-
-    #[inline(always)]
-    pub fn try_hit_crossed_mines_while_held(
-        &mut self,
-        column: usize,
-        prev_time_ns: SongTimeNs,
-        current_time_ns: SongTimeNs,
-    ) -> bool {
-        let player = self.player_for_col(column);
-        let rate = normalized_song_rate(self.music_rate());
-        let mine_window_music_ns = self.timing_runtime.player_judgment_timing[player]
-            .profile_music_ns
-            .mine_window_ns;
-        let notes = &mut self.chart_runtime.notes;
-        let mine_note_ix = &self.chart_runtime.mine_scan.mine_note_ix[player];
-        let mine_note_time_ns = &self.chart_runtime.mine_scan.mine_note_time_ns[player];
-        let pending_mine_hit_indices = &mut self.chart_runtime.mine_scan.pending_mine_hit_indices;
-
-        mark_crossed_held_mine_candidates(
-            notes,
-            mine_note_ix,
-            mine_note_time_ns,
-            column,
-            prev_time_ns,
-            current_time_ns,
-            mine_window_music_ns,
-            rate,
-            |note_index, mark| {
-                pending_mine_hit_indices.push(ChartNoteIndex::from_validated(note_index));
-                log::debug!(
-                    "JUDGE MINE HIT MARKED: row={}, col={}, beat={:.3}, note_time={:.4}s, hit_time={:.4}s, offset_ms={:.2}, rate={:.3}",
-                    mark.row_index,
-                    mark.column,
-                    mark.beat,
-                    song_time_ns_to_seconds(mark.note_time_ns),
-                    song_time_ns_to_seconds(mark.hit_time_ns),
-                    mark.time_error_ms,
-                    rate
-                );
-            },
-        )
     }
 
     #[inline(always)]
@@ -598,6 +701,54 @@ where
         )
     }
 
+    /// Prepare the optional display graph during stage setup before sampling begins.
+    pub fn configure_density_graph(&mut self, layout: DensityGraphLayout) {
+        let mut life_update_rate = 0.25_f32;
+        if layout.width > 0.0 && layout.height > 0.0 && !self.timing().has_bpm_changes() {
+            let bpm = self.timing().first_bpm();
+            if bpm.is_finite() && bpm >= 60.0 {
+                let interval_8th = (60.0_f32 / bpm) * 0.5;
+                if interval_8th.is_finite() && interval_8th > 0.0 {
+                    life_update_rate = interval_8th * (life_update_rate / interval_8th).ceil();
+                }
+            }
+        }
+        if !life_update_rate.is_finite() || life_update_rate <= 0.0 {
+            life_update_rate = 0.25;
+        }
+
+        let graph = &mut self.display.density_graph;
+        let active = layout.width > 0.0 && layout.height > 0.0;
+        let scrolls = active && layout.visible_seconds > 0.0 && graph.duration > layout.visible_seconds;
+        graph.graph_w = layout.width;
+        graph.graph_h = layout.height;
+        graph.scaled_width = if scrolls {
+            (layout.width * (graph.duration / layout.visible_seconds))
+                .round()
+                .max(layout.width)
+        } else {
+            layout.width
+        };
+        graph.u_window = if scrolls {
+            (layout.visible_seconds / graph.duration).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        graph.cursor_fraction = layout.cursor_fraction.clamp(0.0, 1.0);
+        graph.top_h = layout.top_height;
+        graph.top_w = layout.top_width;
+        graph.top_scale_y = layout.top_scale_y;
+        graph.life_update_rate = life_update_rate;
+        if active {
+            let capacity = density_graph_life_capacity(graph.duration, life_update_rate);
+            for points in &mut graph.life_points[..self.setup.num_players] {
+                points.reserve_exact(capacity.saturating_sub(points.len()));
+            }
+            self.control.update_trace.density_life_capacity =
+                graph.life_points.each_ref().map(Vec::capacity);
+        }
+    }
+
     pub fn update_density_graph(
         &mut self,
         current_music_time: f32,
@@ -616,6 +767,7 @@ where
                 graph_h,
                 scaled_width,
                 u_window: self.display.density_graph.u_window,
+                cursor_fraction: self.display.density_graph.cursor_fraction,
             },
             current_music_time,
         );
@@ -753,6 +905,27 @@ where
         Arc::clone(&self.source.song)
     }
 
+    #[must_use]
+    pub const fn song_backgrounds(&self) -> &crate::song_backgrounds::SongBackgroundTimeline {
+        &self.source.song_backgrounds
+    }
+
+    pub fn replace_song_background_changes(
+        &mut self,
+        changes: Vec<deadsync_chart::SongBackgroundChange>,
+    ) {
+        let beat = self.current_beat();
+        self.source
+            .song_backgrounds
+            .replace_primary(changes, &self.timing_runtime.timing, beat);
+    }
+
+    #[must_use]
+    pub fn advance_song_background(&mut self) -> bool {
+        let beat = self.current_beat();
+        self.source.song_backgrounds.advance_to_beat(beat)
+    }
+
     #[inline(always)]
     pub fn notes(&self) -> &[Note] {
         &self.chart_runtime.notes
@@ -857,8 +1030,9 @@ where
     #[inline(always)]
     pub fn update_profile(&mut self, player_idx: usize, update: impl FnOnce(&mut Profile)) {
         if let Some(profile) = self.profiles_runtime.profiles.get_mut(player_idx) {
-            update(profile);
+            self.mods.settled_notefield_options[player_idx] = None;
             self.display.notefield_motion.mark_refresh_dirty();
+            update(profile);
         }
     }
 
@@ -912,6 +1086,18 @@ where
             self.clock.end_timing.audio_end_time_ns(),
             self.clock.end_timing.song_last_second_ns(),
         );
+        // ScreenGameplay::GetMusicEndTiming starts from Song::GetLastSecond,
+        // not the selected Steps. A later Edit must not extend normal play:
+        // Song::ReCalculateStepStatsAndLastSecond excludes it when other
+        // charts exist. Keep the selected bounds for judging and practice.
+        let music_end_time_ns = if self.clock.end_timing.uses_song_last_second_for_music_end()
+            && self.source.song.precise_note_last_second_seconds.is_some()
+        {
+            let last = song_time_ns_to_seconds(self.clock.end_timing.song_last_second_ns());
+            let window = song_time_ns_to_seconds(max_step_distance_ns(
+                &TimingProfile::default_itg_with_fa_plus(), self.music_rate()));
+            song_time_ns_from_seconds(last + window)
+        } else { music_end_time_ns };
         let music_end_time_ns = self.clock.end_timing.apply_music_fade_timing(
             music_end_time_ns, self.source.song.music_length_seconds);
         self.clock.end_timing.set_note_and_music_end_times(notes_end_time_ns, music_end_time_ns);
@@ -973,6 +1159,10 @@ where
             &self.chart_runtime.mine_scan.mine_note_ix,
             &mut self.chart_runtime.mine_scan.mine_note_time_ns,
         );
+        self.chart_runtime
+            .row_indices
+            .refresh_judged_row_time_order(&self.chart_runtime.row_entries);
+        self.hold_runtime.held_miss_tracking = HeldMissTracking::default();
         self.reset_time_to_beat_caches();
         let music_time_ns = self.clock.song_position.current_music_time_ns;
         for player in 0..self.setup.num_players {
@@ -1106,37 +1296,97 @@ where
     }
 
     #[inline(always)]
+    pub const fn attacks(&self) -> &GameplayAttackRuntimeState {
+        &self.mods.attacks
+    }
+
+    /// Editing attack state invalidates the resolved options and field motion.
+    pub fn attacks_mut(&mut self) -> &mut GameplayAttackRuntimeState {
+        self.mods.settled_notefield_options.fill(None);
+        self.display.notefield_motion.mark_refresh_dirty();
+        &mut self.mods.attacks
+    }
+
+    #[inline(always)]
     pub fn begin_outro_attack_clear(&mut self) {
+        if self.mods.attacks.cleared_for_outro {
+            return;
+        }
+        let num_players = self.setup.num_players;
+        let attacks = self.attacks_mut();
         begin_outro_attack_visual_clear(
-            &mut self.mods.attacks.cleared_for_outro,
-            self.setup.num_players,
-            &self.mods.attacks.visual,
-            &mut self.mods.attacks.outro_visual,
+            &mut attacks.cleared_for_outro,
+            num_players,
+            &attacks.visual,
+            &mut attacks.outro_visual,
         );
     }
 
+    /// Publish the current options from the retained song Lua runtime.
+    /// Returns whether the caller needs to refresh field motion.
+    pub fn publish_song_lua_player_options(
+        &mut self,
+        player: usize,
+        options: &SongLuaPlayerOptions,
+    ) -> bool {
+        let Some(published) = self.mods.song_lua_player_options.get_mut(player) else {
+            return false;
+        };
+        if published.as_ref() == Some(options) {
+            return false;
+        }
+        self.mods.settled_notefield_options[player] = None;
+        *published = Some(*options);
+        true
+    }
+
+    /// Override only the next option-approach refresh with captured native input.
+    /// ITGmania ModsGroup samples an independent RageTimer for each player.
+    /// Screen, audio, actor, and judgment clocks retain their normal deltas.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_player_option_clock_deltas(&mut self, deltas: [f32; MAX_PLAYERS]) {
+        assert!(
+            deltas.iter().all(|delta| delta.is_finite() && *delta >= 0.0),
+            "native player option clock deltas must be finite and nonnegative",
+        );
+        self.mods.replay_player_option_clock_deltas = Some(deltas);
+    }
+
     pub fn refresh_player_attacks(&mut self, player: usize, now: f32, delta_time: f32) {
+        self.refresh_player_attacks_at_times(player, now, now, delta_time);
+    }
+
+    pub fn refresh_player_attacks_at_times(
+        &mut self, player: usize, now: f32, native_attack_second: f32, delta_time: f32,
+    ) {
         if player >= self.setup.num_players || player >= MAX_PLAYERS {
             return;
         }
 
-        let profile = &self.profiles_runtime.profiles[player];
-        let player_transform = self.mods.song_lua_player_transforms[player];
-        if let Some(transform) = self.mods.attacks.refresh_player(
-            player,
-            now,
-            delta_time,
-            base_appearance_effects(profile),
-            || AttackBaseEffects {
-                accel: AccelEffects::from_mask_bits(profile.accel_mask_bits()),
-                attack_flags: AttackFlags::from_mode(profile.attack_mode()),
-                visual: base_visual_effects(profile),
-                scroll: profile.scroll_effects(),
-                mini_percent: profile.mini_percent(),
-            },
-            player_transform,
-        ) {
-            self.mods.song_lua_player_transforms[player] = transform;
+        if self.mods.settled_notefield_options[player].is_none() {
+            let profile = &self.profiles_runtime.profiles[player];
+            let player_transform = self.mods.song_lua_player_transforms[player];
+            if let Some(transform) = self.mods.attacks.refresh_player_at_times(
+                player,
+                now,
+                native_attack_second,
+                delta_time,
+                base_appearance_effects(profile),
+                || AttackBaseEffects {
+                    accel: AccelEffects::from_mask_bits(profile.accel_mask_bits()),
+                    attack_flags: AttackFlags::from_mode(profile.attack_mode()),
+                    visual: base_visual_effects(profile),
+                    scroll: profile.scroll_effects(),
+                    perspective: profile.perspective_effects(),
+                    mini_percent: profile.mini_percent(),
+                },
+                player_transform,
+            ) {
+                self.mods.song_lua_player_transforms[player] = transform;
+            } else if self.mods.song_lua_player_options[player].is_none() {
+                self.mods.settled_notefield_options[player] =
+                    Some(self.resolve_notefield_player_options(player));
+            }
         }
         // Routine participants share the master player's life meter.
         let life_source = if self.setup.session.play_style.is_routine() { 0 } else { player };
@@ -1148,6 +1398,43 @@ where
         if update_player_failure(runtime, now, false) {
             self.capture_failed_ex_score_inputs(player, self.player_blue_window_ms(player));
             self.display.density_graph.life_dirty[player] = true;
+        }
+    }
+
+    #[inline]
+    pub fn notefield_player_options(&self, player: usize) -> NotefieldPlayerOptions {
+        if player >= self.setup.num_players || player >= MAX_PLAYERS {
+            return NotefieldPlayerOptions::default();
+        }
+        self.mods.settled_notefield_options[player]
+            .unwrap_or_else(|| self.resolve_notefield_player_options(player))
+    }
+
+    fn resolve_notefield_player_options(&self, player: usize) -> NotefieldPlayerOptions {
+        let profile = &self.profiles_runtime.profiles[player];
+        NotefieldPlayerOptions {
+            accel: self.effective_accel_effects_for_player_with_mask(
+                player,
+                profile.accel_mask_bits(),
+            ),
+            scroll: self.effective_scroll_effects_for_player_with_base(
+                player,
+                profile.scroll_effects(),
+            ),
+            perspective: self.effective_perspective_effects_for_player_with_base(
+                player,
+                profile.perspective_effects(),
+            ),
+            visual: self.effective_visual_effects_for_player_with_mask(
+                player,
+                profile.visual_mask_bits(),
+            ),
+            appearance: self.effective_appearance_effects_for_player(player),
+            visibility: self.effective_visibility_effects_for_player(player),
+            mini_percent: self.effective_mini_percent_for_player_with_base(
+                player,
+                profile.mini_percent(),
+            ),
         }
     }
 
@@ -1361,6 +1648,17 @@ where
             .active_holds
             .get(col)
             .and_then(Option::as_ref)
+    }
+
+    /// The live hold whose head had been judged before this frame's input.
+    #[inline(always)]
+    pub fn active_hold_for_render(&self, col: usize) -> Option<&ActiveHold> {
+        self.active_hold(col).filter(|hold| {
+            // Native Pump does not require stepping on the hold head, so its
+            // hold render flags can become active within the same update.
+            self.setup.session.play_style.is_pump()
+                || self.hold_runtime.render_hold_notes[col] == Some(hold.note_index)
+        })
     }
 
     #[inline(always)]
@@ -1738,6 +2036,32 @@ where
             .unwrap_or(0)
     }
 
+    /// Jumps completed and available on this player's transformed chart.
+    pub fn stage_jumps_for_player(&self, player: usize) -> [u32; 2] {
+        let Some(&(start, end)) = self.chart_runtime.row_indices.row_entry_ranges.get(player)
+        else {
+            return [0, 0];
+        };
+        let mut jumps = [0u32; 2];
+        for row in &self.chart_runtime.row_entries[start..end] {
+            let heads = row.note_indices().iter().filter(|index| {
+                matches!(
+                    self.chart_runtime.notes[index.get()].note_type,
+                    NoteType::Tap | NoteType::Hold | NoteType::Roll
+                )
+            });
+            if heads.take(2).count() == 2 {
+                jumps[1] = jumps[1].saturating_add(1);
+                if row.final_outcome.is_some_and(|outcome| {
+                    !matches!(outcome.final_grade, JudgeGrade::Miss | JudgeGrade::WayOff)
+                }) {
+                    jumps[0] = jumps[0].saturating_add(1);
+                }
+            }
+        }
+        jumps
+    }
+
     pub fn display_judgment_count(&self, player_idx: usize, grade: JudgeGrade) -> u32 {
         if player_idx >= self.setup.num_players {
             return 0;
@@ -2089,12 +2413,19 @@ where
     }
 
     #[inline(always)]
-    pub const fn disable_score_for_practice(&mut self) {
+    pub fn disable_score_for_practice(&mut self) {
         self.progress.stage.disable_score();
         self.progress.replay.disable_replay_mode();
+        if self.clock.end_timing.use_selected_chart_music_end() {
+            self.recompute_end_times();
+        }
     }
 
     fn reset_practice_attacks(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.mods.replay_player_option_clock_deltas = None;
+        }
         let base_appearance = std::array::from_fn(|player| {
             if player < self.setup.num_players {
                 base_appearance_effects(&self.profiles_runtime.profiles[player])
@@ -2102,7 +2433,7 @@ where
                 AppearanceEffects::default()
             }
         });
-        self.mods.attacks.reset_for_practice(base_appearance);
+        self.attacks_mut().reset_for_practice(base_appearance);
         self.mods.song_lua_player_transforms = song_lua_player_transforms_default();
     }
 
@@ -2123,6 +2454,7 @@ where
         self.display.receptor_feedback.reset_for_practice();
         self.hold_runtime.reset_live_state();
         self.hold_runtime.reanchor_pump_events(judge_start_ns);
+        self.reset_crossed_rows(judge_start_ns);
         self.reset_live_input_state();
         self.clear_pending_input_edges();
         self.progress.replay.reset_for_restart();
@@ -2163,6 +2495,7 @@ where
                 .autoplay_runtime
                 .set_cursor(player, cursors.note_cursor[player]);
             self.chart_runtime.row_indices.judged_row_cursor[player] = cursors.row_cursor[player];
+            self.chart_runtime.row_indices.ready_judged_rows[player].clear();
             self.chart_runtime.mine_scan.next_mine_ix_cursor[player] =
                 cursors.mine_ix_cursor[player];
             self.chart_runtime.mine_scan.next_mine_avoid_cursor[player] =
@@ -2171,6 +2504,8 @@ where
 
         let song_row = self.assist_row_no_offset(judge_start_music_time);
         self.control.assist_clap.reset_for_row(song_row);
+        let beat_row = self.beat_tick_row_no_offset_ns(judge_start_ns);
+        self.control.beat_tick.reset_for_row(beat_row);
         self.boundary.total_elapsed_in_screen = 0.0;
     }
 
@@ -2230,6 +2565,20 @@ where
     #[inline(always)]
     pub fn assist_row_no_offset(&mut self, music_time: f32) -> i32 {
         self.assist_row_no_offset_ns(song_time_ns_from_seconds(music_time))
+    }
+
+    pub fn beat_tick_row_no_offset_ns(
+        &mut self,
+        music_time_ns: SongTimeNs,
+    ) -> i32 {
+        self.timing_runtime
+            .time_to_beat_caches
+            .beat_tick_row_no_offset(
+                &self.timing_runtime.timing,
+                self.clock.offsets.global_offset_seconds()
+                    * self.music_rate(),
+                music_time_ns,
+            )
     }
 
     #[inline(always)]
@@ -2677,10 +3026,10 @@ where
                 ..edge
             });
         }
-        if log::log_enabled!(log::Level::Debug) {
+        if deadlib_log::log_enabled!(deadlib_log::Level::Debug) {
             let pending_len = self.pending_input_len();
             if pending_len >= GAMEPLAY_INPUT_BACKLOG_WARN {
-                log::debug!(
+                deadlib_log::debug!(
                     "Gameplay input queue pressure: pending_edges={}, num_cols={}, music_time={:.3}",
                     pending_len,
                     self.num_cols(),
@@ -2895,8 +3244,11 @@ where
 
         let song_row = self.assist_row_no_offset(now_music_time);
         self.reset_assist_clap_for_row(song_row);
-
-        log::debug!(
+        let beat_row = self.beat_tick_row_no_offset_ns(
+            song_time_ns_from_seconds(now_music_time),
+        );
+        self.control.beat_tick.reset_for_row(beat_row);
+        deadlib_log::debug!(
             "Timing ticks set to {} (F7).",
             timing_tick_mode_debug_label(mode)
         );
@@ -2918,11 +3270,11 @@ where
                     self.note_range_for_player(player),
                 );
             }
-            log::debug!("Autoplay enabled (F8). Scores for this stage will not be saved.");
+            deadlib_log::debug!("Autoplay enabled (F8). Scores for this stage will not be saved.");
             return;
         }
 
-        log::debug!("Autoplay disabled (F8).");
+        deadlib_log::debug!("Autoplay disabled (F8).");
     }
 
     #[inline(always)]
@@ -3049,7 +3401,7 @@ where
             .input_state
             .update_prepared_slot(prepared, pressed);
         if update.slot_table_full {
-            log::debug!(
+            deadlib_log::debug!(
                 "Gameplay active input slot table full; dropping held-state edge for {source:?} slot {input_slot}"
             );
         }
@@ -3073,41 +3425,6 @@ where
             self.control.input_state.pressed_lane_mask(),
             self.setup.num_cols,
         )
-    }
-
-    pub fn held_mine_crossing_start_time(
-        &self,
-        current_inputs: &[bool; MAX_COLS],
-        col: usize,
-        previous_music_time_ns: SongTimeNs,
-        current_music_time_ns: SongTimeNs,
-    ) -> Option<SongTimeNs> {
-        if col >= self.setup.num_cols.min(MAX_COLS) {
-            return None;
-        }
-        crossed_mine_held_start_time(
-            current_inputs[col],
-            self.control.input_state.prev_inputs[col],
-            self.control.input_state.lane_pressed_since_ns[col],
-            previous_music_time_ns,
-            current_music_time_ns,
-        )
-    }
-
-    pub fn held_mine_crossing_start_times(
-        &self,
-        current_inputs: &[bool; MAX_COLS],
-        previous_music_time_ns: SongTimeNs,
-        current_music_time_ns: SongTimeNs,
-    ) -> [Option<SongTimeNs>; MAX_COLS] {
-        std::array::from_fn(|col| {
-            self.held_mine_crossing_start_time(
-                current_inputs,
-                col,
-                previous_music_time_ns,
-                current_music_time_ns,
-            )
-        })
     }
 
     #[inline(always)]
@@ -3349,7 +3666,7 @@ where
             .clock
             .audio_clock
             .stream_lead_in_seconds(self.music_rate());
-        log::debug!(
+        deadlib_log::debug!(
             "Starting music with {stream_lead_in:.2}s of real preroll ({lead_in:.2}s song time)"
         );
         let start_time = -self.clock.audio_clock.positive_lead_in_seconds();

@@ -8,7 +8,7 @@ use crate::{
     SongLuaTrackedActorTarget,
 };
 use deadlib_lua::NativeStack;
-use rustc_hash::FxHashMap;
+use deadlib_hash::FxHashMap;
 mod tables;
 pub(super) mod update;
 pub use update::CompiledActorInteractions;
@@ -43,7 +43,7 @@ impl CompiledActorInputs {
         input: &SongLuaInputEvent<'_>,
         mut observe: impl FnMut(SongLuaActorInputAction),
     ) -> bool {
-        let frame = super::super::input::Frame::new(input);
+        let mut frame = super::super::input::Frame::new();
         let values = frame.values(input);
         for index in 0..self.input_count {
             if self.run(index, &values, &mut observe) {
@@ -312,7 +312,7 @@ fn setter_targets(
             let Value::Table(mut class) = raw_global(stack, public.as_bytes())? else {
                 return Ok(None);
             };
-            let mut seen = smallvec::SmallVec::<[TableId; 8]>::new();
+            let mut seen = deadlib_collection::SmallVec::<[TableId; 8]>::new();
             let mut found = [None; 3];
             let mut pending = inherit;
             loop {
@@ -753,7 +753,7 @@ impl Actors {
                 return None;
             }
         }
-        if log::log_enabled!(target: "deadsync_song_lua::trace", log::Level::Trace) {
+        if deadlib_log::log_enabled!(target: "deadsync_song_lua::trace", deadlib_log::Level::Trace) {
             return None;
         }
         let Value::Table(root) = root else {
@@ -810,7 +810,7 @@ impl Actors {
                 return None;
             }
         }
-        if log::log_enabled!(target: "deadsync_song_lua::trace", log::Level::Trace) {
+        if deadlib_log::log_enabled!(target: "deadsync_song_lua::trace", deadlib_log::Level::Trace) {
             return None;
         }
         let actor_table = |value| {

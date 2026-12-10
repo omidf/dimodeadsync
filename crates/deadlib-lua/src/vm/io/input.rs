@@ -13,7 +13,7 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn temporary_name() -> Result<String, Error> {
     let nonce = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     fallible::format(format_args!(
-        "deadsync-lua-{}-{nonce}-{}.tmp",
+        "deadlib-lua-{}-{nonce}-{}.tmp",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -24,6 +24,32 @@ fn temporary_name() -> Result<String, Error> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn open(path: &[u8], mode: u8, update: bool) -> Result<Result<File, i32>, Error> {
+    let mut inline = [0; 256];
+    let mut allocated;
+    let terminated = if path.len() < inline.len() {
+        inline[..path.len()].copy_from_slice(path);
+        &inline[..=path.len()]
+    } else {
+        let capacity = path.len().checked_add(1).ok_or_else(Error::memory)?;
+        allocated = fallible::with_capacity(capacity)?;
+        allocated.extend_from_slice(path);
+        allocated.push(0);
+        &allocated
+    };
+    Ok(open_terminated(terminated, mode, update))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn open_string(
+    path: &super::super::ByteString,
+    mode: u8,
+    update: bool,
+) -> Result<File, i32> {
+    open_terminated(path.c_bytes(), mode, update)
+}
+
+#[cfg(target_os = "linux")]
+fn open_terminated(path: &[u8], mode: u8, update: bool) -> Result<File, i32> {
     use std::{
         ffi::{c_char, c_int},
         os::fd::FromRawFd,
@@ -32,12 +58,7 @@ pub(super) fn open(path: &[u8], mode: u8, update: bool) -> Result<Result<File, i
         #[link_name = "open64"]
         fn open_file(path: *const c_char, flags: c_int, ...) -> c_int;
     }
-    let mut terminated = Vec::new();
-    terminated.try_extend_from_slice(path)?;
-    terminated.try_push(0)?;
-    // SAFETY: terminated owns a NUL-terminated byte path for this call. Linux
-    // open64 supports large files on i686. The caller validated r/w/a; the
-    // creation mode matches OpenOptions' 0666, subject to the process umask.
+    assert_eq!(path.last(), Some(&0));
     let access = if update { 2 } else { i32::from(mode != b'r') };
     let flags = access
         | 0x80000
@@ -46,13 +67,15 @@ pub(super) fn open(path: &[u8], mode: u8, update: bool) -> Result<Result<File, i
             b'a' => 0x40 | 0x400, // O_CREAT | O_APPEND
             _ => 0,
         };
-    let descriptor = unsafe { open_file(terminated.as_ptr().cast(), flags, 0o666u32) };
+    // SAFETY: the path ends in NUL, and open64 supports large files on i686.
+    // Creation uses the same mode as OpenOptions, subject to the process umask.
+    let descriptor = unsafe { open_file(path.as_ptr().cast(), flags, 0o666u32) };
     if descriptor < 0 {
-        return Ok(Err(super::errno(std::io::Error::last_os_error())));
+        return Err(super::errno(std::io::Error::last_os_error()));
     }
     // SAFETY: open64 returned a fresh owned descriptor. File becomes its only
     // owner, closes it on Drop, and requires no allocation to take ownership.
-    Ok(Ok(unsafe { File::from_raw_fd(descriptor) }))
+    Ok(unsafe { File::from_raw_fd(descriptor) })
 }
 
 #[cfg(target_os = "linux")]
@@ -118,7 +141,50 @@ pub(in crate::vm) use windows::{path as windows_path, wide as windows_wide};
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::{ffi::c_void, os::windows::io::FromRawHandle, ptr};
+    use std::{ffi::c_void, ops::Deref, os::windows::io::FromRawHandle, ptr};
+
+    const INLINE_WIDE_UNITS: usize = 256;
+
+    #[allow(clippy::large_enum_variant)] // Short paths own their UTF-16 storage inline.
+    pub(in crate::vm) enum WidePath {
+        Inline {
+            units: [u16; INLINE_WIDE_UNITS],
+            len: usize,
+        },
+        Heap(Vec<u16>),
+    }
+
+    impl WidePath {
+        fn terminated(units: impl Iterator<Item = u16>) -> Result<Self, Error> {
+            let mut inline = [0; INLINE_WIDE_UNITS];
+            let mut units = units.chain([0]);
+            let mut len = 0;
+            for (slot, unit) in inline.iter_mut().zip(&mut units) {
+                *slot = unit;
+                len += 1;
+            }
+            if let Some(unit) = units.next() {
+                let mut heap = fallible::with_capacity(INLINE_WIDE_UNITS * 2)?;
+                heap.extend_from_slice(&inline);
+                heap.push(unit);
+                heap.try_extend(units)?;
+                Ok(Self::Heap(heap))
+            } else {
+                Ok(Self::Inline { units: inline, len })
+            }
+        }
+    }
+
+    impl Deref for WidePath {
+        type Target = [u16];
+
+        fn deref(&self) -> &[u16] {
+            match self {
+                Self::Inline { units, len } => &units[..*len],
+                Self::Heap(units) => units,
+            }
+        }
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -224,21 +290,20 @@ mod windows {
 
     // Match the existing Rust Path conversion of Lua bytes, including replacement
     // of invalid UTF-8, without allocating a temporary lossy String.
-    pub(in crate::vm) fn wide(path: &[u8]) -> Result<Vec<u16>, Error> {
-        let mut result = Vec::new();
-        for chunk in path.utf8_chunks() {
-            for unit in chunk.valid().encode_utf16() {
-                result.try_push(unit)?;
-            }
-            if !chunk.invalid().is_empty() {
-                result.try_push(0xfffd)?;
-            }
-        }
-        result.try_push(0)?;
-        Ok(result)
+    pub(in crate::vm) fn wide(path: &[u8]) -> Result<WidePath, Error> {
+        WidePath::terminated(path.utf8_chunks().flat_map(|chunk| {
+            chunk
+                .valid()
+                .encode_utf16()
+                .chain((!chunk.invalid().is_empty()).then_some(0xfffd))
+        }))
     }
 
-    pub(in crate::vm) fn absolute(mut path: Vec<u16>) -> Result<Result<Vec<u16>, i32>, Error> {
+    pub(in crate::vm) fn absolute(path: Vec<u16>) -> Result<Result<WidePath, i32>, Error> {
+        normalize(WidePath::Heap(path))
+    }
+
+    fn normalize(path: WidePath) -> Result<Result<WidePath, i32>, Error> {
         const SLASH: u16 = b'\\' as u16;
         const FORWARD: u16 = b'/' as u16;
         const COLON: u16 = b':' as u16;
@@ -250,7 +315,7 @@ mod windows {
         // Preserve std's short absolute/UNC path behavior; relative and long
         // paths are normalized once and then passed to CreateFileW verbatim.
         if path.len() < 248 {
-            match path.as_slice() {
+            match &*path {
                 [drive, COLON, 0] | [drive, COLON, SLASH | FORWARD, ..]
                     if !matches!(*drive, SLASH | FORWARD) =>
                 {
@@ -260,9 +325,10 @@ mod windows {
                 _ => {}
             }
         }
-        let mut output = Vec::new();
-        output.try_resize(256, 0)?;
-        loop {
+        let mut inline = [0; INLINE_WIDE_UNITS];
+        let mut heap = Vec::new();
+        let mut output = inline.as_mut_slice();
+        let output = loop {
             let capacity = u32::try_from(output.len()).map_err(|_| Error::memory())?;
             // SAFETY: input is terminated and remains live; output is initialized
             // for capacity UTF-16 units. A larger required count is retried.
@@ -278,28 +344,26 @@ mod windows {
                 return Ok(Err(last_error()));
             }
             if used >= output.len() {
-                output.try_resize(used.checked_add(1).ok_or_else(Error::memory)?, 0)?;
+                heap.try_resize(used.checked_add(1).ok_or_else(Error::memory)?, 0)?;
+                output = &mut heap;
                 continue;
             }
-            output.truncate(used);
-            break;
-        }
-        let (prefix, skip): (&[u16], usize) = match output.as_slice() {
+            break &output[..used];
+        };
+        let (prefix, skip): (&[u16], usize) = match output {
             [_, COLON, SLASH, ..] => (VERBATIM, 0),
             [92, 92, 46, 92, ..] => (VERBATIM, 4),
             [92, 92, 63, 92, ..] | [92, 63, 63, 92, ..] => (&[], 0),
             [92, 92, ..] => (&[92, 92, 63, 92, 85, 78, 67, 92], 2),
             _ => (&[], 0),
         };
-        path.clear();
-        path.try_extend_from_slice(prefix)?;
-        path.try_extend_from_slice(&output[skip..])?;
-        path.try_push(0)?;
-        Ok(Ok(path))
+        Ok(Ok(WidePath::terminated(
+            prefix.iter().chain(&output[skip..]).copied(),
+        )?))
     }
 
-    pub(in crate::vm) fn path(bytes: &[u8]) -> Result<Result<Vec<u16>, i32>, Error> {
-        absolute(wide(bytes)?)
+    pub(in crate::vm) fn path(bytes: &[u8]) -> Result<Result<WidePath, i32>, Error> {
+        normalize(wide(bytes)?)
     }
 
     pub(in crate::vm::io) fn open(

@@ -1,9 +1,13 @@
+use crate::compose::NotefieldChartView;
 use crate::holds::song_time_ns_delta_seconds;
 use crate::measure_lines::{beat_scroll_travel, edit_beat_scroll_travel};
 use crate::transforms::{
     AccelYCache, AccelYParams, accel_y_cache, accel_y_is_identity, apply_accel_y_cached,
     apply_accel_y_with_peak_cached, move_col_extra, tipsy_y_extra,
 };
+use crate::note_animation::NoteFrameClock;
+use crate::note_layers::{CachedLayerSlice, model_layer_group_end};
+use crate::noteskin_model::SlotCacheIndex;
 use crate::{
     ModelMeshCache, itg_actor_glow_alpha, model_tint, noteskin_model_flat_draw_cached,
     song_lua_note_model_draw,
@@ -11,12 +15,10 @@ use crate::{
 use deadlib_present::actors::{FlatDraw, FlatSprite, SpriteSource};
 use deadlib_render_core::BlendMode;
 use deadsync_core::input::MAX_COLS;
-use deadsync_core::song_time::SongTimeNs;
-use deadsync_core::timing::beat_to_note_row;
+use deadsync_core::song_time::{SongTimeNs, song_time_ns_invalid};
+use deadsync_core::timing::{beat_to_note_row, note_row_to_beat};
 use deadsync_gameplay::ChartNoteIndex;
-use deadsync_noteskin::{
-    ModelDrawState, NoteColorType, NotePartAnimation, NotePartTextureTranslate, NoteskinSlot,
-};
+use deadsync_noteskin::{ModelDrawState, NoteskinSlot};
 use deadsync_rules::note::{MineResult, Note, NoteCountStat};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::timing::TimingData;
@@ -24,10 +26,14 @@ use deadsync_rules::timing::TimingData;
 /// white ITG Actor glow passes.
 pub(crate) struct NoteLayerRequest<'a, S> {
     pub slot: &'a S,
+    pub slot_index: Option<SlotCacheIndex>,
+    /// The sampled slot pose is intact, apart from the material clock.
+    pub slot_pose_is_unmodified: bool,
     pub draw: ModelDrawState,
     pub model_center: [f32; 2],
     pub sprite_center: [f32; 2],
     pub size: [f32; 2],
+    pub spline_zoom: [f32; 3],
     pub uv: [f32; 4],
     pub rotation_y_deg: f32,
     pub model_rotation_z_deg: f32,
@@ -44,6 +50,8 @@ pub(crate) struct NoteLayerRequest<'a, S> {
 /// Slot lookup and size calculation remain owned by the concrete theme adapter.
 pub(crate) struct MineLayerRequest<'a, S> {
     pub layers: &'a [S],
+    pub bindings: Option<CachedLayerSlice<'a>>,
+    pub bindings_after_gradient: Option<CachedLayerSlice<'a>>,
     pub gradient_slot: Option<&'a S>,
     pub gradient_size_ratio: f32,
     pub center: [f32; 2],
@@ -60,264 +68,8 @@ pub(crate) struct MineLayerRequest<'a, S> {
     pub glow_alpha: f32,
     pub note_z: i16,
     pub world_z: f32,
+    pub spline_zoom: [f32; 3],
     pub prefer_sprite: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct NotePartPhaseCache {
-    base_phase: f32,
-    vivid_interval: f32,
-    single_bucket_vivid: bool,
-    vivid: bool,
-}
-
-#[inline(always)]
-pub(crate) fn note_part_phase_cache(
-    song_seconds: f32,
-    song_beat: f32,
-    animation: NotePartAnimation,
-    beat_based: bool,
-) -> NotePartPhaseCache {
-    let length = animation.length.max(1e-6);
-    let clock = if beat_based { song_beat } else { song_seconds };
-    let vivid_interval = if animation.vivid { 1.0 / length } else { 0.0 };
-    NotePartPhaseCache {
-        base_phase: clock.rem_euclid(length) / length,
-        vivid_interval,
-        single_bucket_vivid: animation.vivid && length <= 1.0,
-        vivid: animation.vivid,
-    }
-}
-
-#[inline(always)]
-fn note_beat_fraction(note_beat: f32) -> f32 {
-    note_beat - note_beat.floor()
-}
-
-#[inline(always)]
-fn vivid_bucket_offset(note_fraction: f32, interval: f32) -> f32 {
-    (note_fraction / interval).floor() * interval
-}
-
-#[inline(always)]
-fn wrap_vivid_phase(phase: f32) -> f32 {
-    if phase < 1.0 {
-        phase
-    } else if phase < 2.0 {
-        phase - 1.0
-    } else {
-        phase.rem_euclid(1.0)
-    }
-}
-
-#[inline(always)]
-pub(crate) fn note_part_phase_cached(note_beat: f32, cache: NotePartPhaseCache) -> f32 {
-    if !cache.vivid {
-        return cache.base_phase;
-    }
-    if cache.single_bucket_vivid && note_beat.is_finite() {
-        return cache.base_phase;
-    }
-    let note_fraction = note_beat_fraction(note_beat);
-    let vivid_offset = vivid_bucket_offset(note_fraction, cache.vivid_interval);
-    wrap_vivid_phase(cache.base_phase + vivid_offset)
-}
-
-#[inline(always)]
-pub(crate) fn note_part_uv_translation_for_quantization(
-    note_beat: f32,
-    quantization_idx: u8,
-    metrics: NotePartTextureTranslate,
-    is_addition: bool,
-) -> [f32; 2] {
-    let count = metrics.note_color_count.max(1);
-    let countf = count as f32;
-    let color = match metrics.note_color_type {
-        NoteColorType::Denominator => i32::from(quantization_idx).min(count - 1) as f32,
-        NoteColorType::Progress => integral_color_remainder((note_beat * countf).ceil(), count),
-        NoteColorType::ProgressAlternate => {
-            let mut scaled = note_beat * countf;
-            let in_fast_integer_range =
-                scaled.is_finite() && scaled.abs() < 9_223_372_036_854_775_808.0;
-            let is_integer = if in_fast_integer_range {
-                scaled == scaled.trunc()
-            } else {
-                scaled - (scaled as i64 as f32) == 0.0
-            };
-            if is_integer {
-                scaled += countf - 1.0;
-            }
-            integral_color_remainder(scaled.ceil(), count)
-        }
-    };
-    let add = if is_addition {
-        metrics.addition_offset
-    } else {
-        [0.0, 0.0]
-    };
-    [
-        metrics.note_color_spacing[0].mul_add(color, add[0]),
-        metrics.note_color_spacing[1].mul_add(color, add[1]),
-    ]
-}
-
-#[inline(always)]
-fn integral_color_remainder(value: f32, count: i32) -> f32 {
-    if value == 0.0 {
-        return value;
-    }
-    // Every integer through 2^24 is exact in f32; above that, `% count as f32`
-    // can intentionally use a rounded divisor and must remain on the float path.
-    if count <= 16_777_216 && value >= i32::MIN as f32 && value < 2_147_483_648.0 {
-        let remainder = (value as i32) % count;
-        if remainder == 0 && value.is_sign_negative() {
-            -0.0
-        } else {
-            remainder as f32
-        }
-    } else {
-        value % count as f32
-    }
-}
-
-#[cfg(test)]
-mod note_metadata_cache_tests {
-    use super::*;
-
-    #[test]
-    fn part_phase_cache_handles_clocks_and_vivid_buckets() {
-        let plain = note_part_phase_cache(
-            5.5,
-            3.25,
-            NotePartAnimation {
-                length: 2.0,
-                vivid: false,
-            },
-            false,
-        );
-        assert_eq!(note_part_phase_cached(0.25, plain), 0.75);
-        assert_eq!(note_part_phase_cached(f32::NAN, plain), 0.75);
-
-        let vivid = note_part_phase_cache(
-            5.5,
-            3.25,
-            NotePartAnimation {
-                length: 2.0,
-                vivid: true,
-            },
-            true,
-        );
-        assert_eq!(note_part_phase_cached(0.25, vivid), 0.625);
-        assert_eq!(note_part_phase_cached(0.75, vivid), 0.125);
-
-        let single_bucket = note_part_phase_cache(
-            5.5,
-            3.25,
-            NotePartAnimation {
-                length: 0.5,
-                vivid: true,
-            },
-            true,
-        );
-        assert_eq!(note_part_phase_cached(0.75, single_bucket), 0.5);
-        assert!(note_part_phase_cached(f32::NAN, single_bucket).is_nan());
-    }
-
-    #[test]
-    fn preclassified_uv_translation_obeys_color_modes() {
-        let metrics = |note_color_type| NotePartTextureTranslate {
-            addition_offset: [0.125, -0.25],
-            note_color_spacing: [0.25, 0.5],
-            note_color_count: 4,
-            note_color_type,
-        };
-
-        let denominator = metrics(NoteColorType::Denominator);
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.0, 2, denominator, false),
-            [0.5, 1.0]
-        );
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.0, 2, denominator, true),
-            [0.625, 0.75]
-        );
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.0, u8::MAX, denominator, false),
-            [0.75, 1.5]
-        );
-
-        let progress = metrics(NoteColorType::Progress);
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.3, 0, progress, false),
-            [0.5, 1.0]
-        );
-        assert_eq!(
-            note_part_uv_translation_for_quantization(-0.25, 0, progress, false),
-            [-0.25, -0.5]
-        );
-
-        let alternate = metrics(NoteColorType::ProgressAlternate);
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.5, 0, alternate, false),
-            [0.25, 0.5]
-        );
-        assert_eq!(
-            note_part_uv_translation_for_quantization(0.25, 0, alternate, false),
-            [0.0, 0.0]
-        );
-    }
-
-    #[test]
-    fn floor_fraction_matches_euclidean_note_fraction() {
-        for note_beat in [
-            -4096.9375,
-            -1024.5,
-            -4.0,
-            -0.75,
-            -0.0,
-            0.0,
-            0.125,
-            12.75,
-            1_024.937_5,
-            f32::MAX,
-            f32::NEG_INFINITY,
-            f32::INFINITY,
-            f32::NAN,
-        ] {
-            let expected = note_beat.rem_euclid(1.0);
-            let actual = note_beat_fraction(note_beat);
-            if expected.is_nan() {
-                assert!(actual.is_nan(), "note_beat={note_beat}");
-            } else {
-                assert_eq!(actual, expected, "note_beat={note_beat}");
-            }
-        }
-    }
-
-    #[test]
-    fn bounded_vivid_phase_wrap_matches_euclidean_wrap() {
-        for phase in [
-            -0.0_f32,
-            0.0,
-            0.125,
-            0.999_999,
-            1.0,
-            1.125,
-            1.999_999,
-            2.0,
-            2.75,
-            f32::INFINITY,
-            f32::NAN,
-        ] {
-            let expected = phase.rem_euclid(1.0);
-            let actual = wrap_vivid_phase(phase);
-            if expected.is_nan() {
-                assert!(actual.is_nan(), "phase={phase}");
-            } else {
-                assert_eq!(actual.to_bits(), expected.to_bits(), "phase={phase}");
-            }
-        }
-    }
 }
 
 #[inline(always)]
@@ -326,16 +78,19 @@ where
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
+    let [scale_x, scale_y, _] = request.spline_zoom;
+    let size = [request.size[0] * scale_x, request.size[1] * scale_y];
     FlatDraw::Sprite(FlatSprite {
+        vertex_color_encoding: Default::default(),
         center: request.sprite_center,
         world_z: request.world_z,
-        size: request.size,
+        size: size.map(f32::abs),
         source: sprite_source(slot),
         tint: request.tint,
         glow: [1.0, 1.0, 1.0, 0.0],
         uv_rect: request.uv,
-        flip_x: slot.sprite_def().mirror_h,
-        flip_y: slot.sprite_def().mirror_v,
+        flip_x: slot.sprite_def().mirror_h ^ (size[0] < 0.0),
+        flip_y: slot.sprite_def().mirror_v ^ (size[1] < 0.0),
         fade: request.draw.fade,
         blend: request.blend,
         rot_x_deg: request.draw.rot[0],
@@ -356,10 +111,14 @@ pub(crate) fn compose_flat_note_layer<S, F>(
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
+    let mut draw = request.draw;
+    for (zoom, spline) in draw.zoom.iter_mut().zip(request.spline_zoom) {
+        *zoom *= spline;
+    }
     if !request.prefer_sprite
         && let Some(mut mesh) = noteskin_model_flat_draw_cached(
             request.slot,
-            request.draw,
+            draw,
             request.model_center,
             request.size,
             request.uv,
@@ -368,6 +127,8 @@ pub(crate) fn compose_flat_note_layer<S, F>(
             request.blend,
             request.z,
             model_cache,
+            request.slot_index,
+            request.slot_pose_is_unmodified && request.spline_zoom == [1.0; 3],
         )
     {
         mesh.world_z = request.world_z;
@@ -400,6 +161,63 @@ pub(crate) fn compose_flat_note_layer<S, F>(
     } else {
         unreachable!("note layer always emits a mesh or sprite above");
     }
+}
+
+/// Appends authored actors in order, collecting each Model's diffuse passes
+/// before its glow passes while keeping adjacent actor boundaries intact.
+pub(crate) fn compose_flat_note_layers<S: NoteskinSlot>(
+    draws: &mut Vec<FlatDraw>,
+    slots: &[S],
+    group_ends: Option<&[usize]>,
+    mut compose: impl FnMut(usize, &S, &mut Vec<FlatDraw>),
+) {
+    if group_ends == Some(&[]) {
+        for (index, slot) in slots.iter().enumerate() {
+            compose(index, slot, draws);
+        }
+        return;
+    }
+    let mut emit_group = |start, end, draws: &mut Vec<FlatDraw>| {
+        let draw_start = draws.len();
+        for (index, slot) in slots[start..end].iter().enumerate() {
+            compose(start + index, slot, draws);
+        }
+        if end - start > 1 {
+            partition_model_diffuse_before_glow(&mut draws[draw_start..]);
+        }
+    };
+    let mut start = 0;
+    if let Some(ends) = group_ends {
+        for &end in ends {
+            emit_group(start, end, draws);
+            start = end;
+        }
+        return;
+    }
+    while start < slots.len() {
+        let end = model_layer_group_end(slots, start);
+        emit_group(start, end, draws);
+        start = end;
+    }
+}
+
+/// Model::DrawPrimitives draws every material's diffuse pass, then every glow
+/// pass. Stable in-place partitioning keeps mesh order without allocating a
+/// per-note draw buffer, and never moves a pass across another actor boundary.
+fn partition_model_diffuse_before_glow(draws: &mut [FlatDraw]) -> usize {
+    if draws.len() < 2 {
+        return usize::from(draws.first().is_some_and(|draw| match draw {
+            FlatDraw::TexturedMesh(mesh) => !(mesh.tint[3] <= 0.0 && mesh.glow[3] > 0.0),
+            FlatDraw::Sprite(sprite) => !(sprite.tint[3] <= 0.0 && sprite.glow[3] > 0.0),
+            _ => true,
+        }));
+    }
+    let middle = draws.len() / 2;
+    let (left, right) = draws.split_at_mut(middle);
+    let left_diffuse = partition_model_diffuse_before_glow(left);
+    let right_diffuse = partition_model_diffuse_before_glow(right);
+    draws[left_diffuse..middle + right_diffuse].rotate_left(middle - left_diffuse);
+    left_diffuse + right_diffuse
 }
 
 /// Appends every authored mine layer in order, substituting a gradient only
@@ -437,16 +255,22 @@ pub(crate) fn compose_flat_mine_layers<S, F, Z>(
     } else {
         false
     };
-    for (index, slot) in request
-        .layers
-        .iter()
-        .enumerate()
-        .skip(usize::from(use_gradient))
-    {
+    let layer_start = usize::from(use_gradient);
+    let slots = &request.layers[layer_start..];
+    let bindings = if use_gradient {
+        request.bindings_after_gradient
+    } else {
+        request.bindings
+    };
+    let groups = bindings.map(|binding| binding.groups);
+    compose_flat_note_layers(draws, slots, groups, |index, slot, draws| {
+        let slot_index = bindings.and_then(|binding| binding.slot(index));
+        let index = index + layer_start;
         compose_flat_mine_slot(
             draws,
             model_cache,
             slot,
+            slot_index,
             &request,
             &|slot| match (index, frame_size) {
                 (1, Some(size)) => size,
@@ -454,31 +278,26 @@ pub(crate) fn compose_flat_mine_layers<S, F, Z>(
             },
             sprite_source,
         );
-    }
-    if let Some(mesh) = draws[mine_start..].iter_mut().find_map(|draw| match draw {
+    });
+    isolate_note_depth(&mut draws[mine_start..]);
+}
+
+/// Keep the depth of all materials and glow passes within a single note,
+/// without intersecting other notes or leaking depth into later draws.
+pub(crate) fn isolate_note_depth(draws: &mut [FlatDraw]) {
+    let mut meshes = draws.iter_mut().filter_map(|draw| match draw {
         FlatDraw::TexturedMesh(mesh)
             if mesh.depth_test && (mesh.tint[3] > 0.0 || mesh.glow[3] > 0.0001) =>
         {
             Some(mesh)
         }
         _ => None,
-    }) {
-        mesh.clear_depth = true;
-    }
-    if let Some(mesh) = draws[mine_start..]
-        .iter_mut()
-        .rev()
-        .find_map(|draw| match draw {
-            FlatDraw::TexturedMesh(mesh)
-                if mesh.depth_test && (mesh.tint[3] > 0.0 || mesh.glow[3] > 0.0001) =>
-            {
-                Some(mesh)
-            }
-            _ => None,
-        })
-    {
-        mesh.clear_depth_after = true;
-    }
+    });
+    let Some(first) = meshes.next() else {
+        return;
+    };
+    first.clear_depth = true;
+    meshes.next_back().unwrap_or(first).clear_depth_after = true;
 }
 
 fn compose_flat_mine_gradient<S, F>(
@@ -500,13 +319,19 @@ fn compose_flat_mine_gradient<S, F>(
     {
         return;
     }
-    let frame = slot.frame_index_from_phase(request.mine_fill_phase);
-    let uv = slot.uv_for_frame_at(frame, request.elapsed_s);
+    let uv = model_cache.note_animation.uv(
+        slot,
+        NoteFrameClock::Phase(request.mine_fill_phase),
+        request.elapsed_s,
+        None,
+    );
     compose_flat_note_layer(
         draws,
         model_cache,
         NoteLayerRequest {
             slot,
+            slot_index: None,
+            slot_pose_is_unmodified: false,
             draw: ModelDrawState {
                 rot: [request.rotation_x_deg, 0.0, 0.0],
                 ..ModelDrawState::default()
@@ -523,6 +348,7 @@ fn compose_flat_mine_gradient<S, F>(
             blend: BlendMode::Alpha,
             z: request.note_z.saturating_sub(2),
             world_z: request.world_z,
+            spline_zoom: request.spline_zoom,
             prefer_sprite: true,
         },
         sprite_source,
@@ -533,6 +359,7 @@ fn compose_flat_mine_slot<S, F, Z>(
     draws: &mut Vec<FlatDraw>,
     model_cache: &mut ModelMeshCache,
     slot: &S,
+    slot_index: Option<SlotCacheIndex>,
     request: &MineLayerRequest<'_, S>,
     size_for_slot: &Z,
     sprite_source: &F,
@@ -541,17 +368,19 @@ fn compose_flat_mine_slot<S, F, Z>(
     F: Fn(&S) -> SpriteSource,
     Z: Fn(&S) -> [f32; 2],
 {
-    let draw = song_lua_note_model_draw(
-        model_cache.draw_at(slot, request.display_time_s, request.current_beat),
-        [request.rotation_x_deg, request.rotation_y_deg],
-    );
+    let (draw, slot_index) =
+        model_cache.sample_slot(slot, slot_index, request.display_time_s, request.current_beat);
+    let draw = song_lua_note_model_draw(draw, [request.rotation_x_deg, request.rotation_y_deg]);
     if !draw.visible {
         return;
     }
-    let frame = if slot.actor_frame_child() {
-        slot.frame_index(request.elapsed_s, request.current_beat)
+    let frame_clock = if slot.actor_frame_child() {
+        NoteFrameClock::Actor {
+            seconds: request.elapsed_s,
+            beat: request.current_beat,
+        }
     } else {
-        slot.frame_index_from_phase(request.mine_uv_phase)
+        NoteFrameClock::Phase(request.mine_uv_phase)
     };
     let is_model = slot.model().is_some();
     let uv_elapsed = if slot.uv_uses_phase() {
@@ -559,7 +388,12 @@ fn compose_flat_mine_slot<S, F, Z>(
     } else {
         request.elapsed_s
     };
-    let uv = slot.uv_for_note_at(frame, uv_elapsed, request.uv_translation);
+    let uv = model_cache.note_animation.uv(
+        slot,
+        frame_clock,
+        uv_elapsed,
+        Some(request.uv_translation),
+    );
     let base_rotation = -slot.sprite_def().rotation_deg as f32;
     let mut size = size_for_slot(slot);
     let mut tint = [1.0, 1.0, 1.0, request.alpha];
@@ -574,6 +408,8 @@ fn compose_flat_mine_slot<S, F, Z>(
         model_cache,
         NoteLayerRequest {
             slot,
+            slot_index,
+            slot_pose_is_unmodified: [request.rotation_x_deg, request.rotation_y_deg] == [0.0; 2],
             draw: deadsync_noteskin::ModelDrawState {
                 texture_seconds: if slot.actor_frame_child() {
                     draw.texture_seconds
@@ -595,6 +431,7 @@ fn compose_flat_mine_slot<S, F, Z>(
             blend: BlendMode::Alpha,
             z: request.note_z,
             world_z: request.world_z,
+            spline_zoom: request.spline_zoom,
             prefer_sprite: request.prefer_sprite,
         },
         sprite_source,
@@ -605,6 +442,7 @@ fn compose_flat_mine_slot<S, F, Z>(
         for draw in &mut draws[layer_start..] {
             if let FlatDraw::TexturedMesh(mesh) = draw {
                 crate::noteskin_model::noteskin_model_depth(model, &mut mesh.local_transform);
+                mesh.direct_affine_placement = false;
                 mesh.depth_test = true;
                 mesh.depth_write = true;
             }
@@ -633,6 +471,7 @@ pub(crate) struct ScrollTravelRequest<'a> {
     pub screen_height: f32,
     pub note_count_stats: &'a [NoteCountStat],
     pub arrow_effect_time_s: f32,
+    pub tipsy_time_s: Option<f32>,
     pub lane_tipsy: f32,
     pub lane_tipsy_offset: f32,
     pub lane_tipsy_speed: f32,
@@ -762,9 +601,7 @@ impl ScrollTravel<'_> {
                 beats_per_second,
             } => {
                 let note_time_ns = self.request.timing.get_time_for_beat_ns(beat);
-                song_time_ns_delta_seconds(note_time_ns, current_time_ns)
-                    * beats_per_second
-                    * ScrollSpeedSetting::ARROW_SPACING
+                constant_travel(note_time_ns, current_time_ns, beats_per_second)
             }
             RawTravel::Constant {
                 current_time_ns,
@@ -772,8 +609,7 @@ impl ScrollTravel<'_> {
                 beats_per_second,
             } => {
                 let note_time_ns = self.request.timing.get_time_for_beat_ns(beat);
-                let real_seconds = song_time_ns_delta_seconds(note_time_ns, current_time_ns) / rate;
-                real_seconds * beats_per_second * ScrollSpeedSetting::ARROW_SPACING
+                rated_constant_travel(note_time_ns, current_time_ns, beats_per_second, rate)
             }
             RawTravel::Beat {
                 current_displayed_beat,
@@ -786,57 +622,108 @@ impl ScrollTravel<'_> {
         }
     }
 
-    pub(crate) fn raw_note(
+    pub(crate) fn raw_note_endpoint(
         &self,
-        note: &Note,
+        chart: &NotefieldChartView<'_>,
+        note_index: usize,
+        beat: f32,
         use_hold_end: bool,
-        cached_time_ns: Option<SongTimeNs>,
-        cached_displayed_beat: Option<f32>,
     ) -> f32 {
-        if let (
+        match self.raw {
+            RawTravel::Edit { current_beat } => edit_beat_scroll_travel(beat, current_beat),
             RawTravel::ConstantOneRate {
                 current_time_ns,
                 beats_per_second,
-            },
-            Some(note_time_ns),
-        ) = (self.raw, cached_time_ns)
-        {
-            return song_time_ns_delta_seconds(note_time_ns, current_time_ns)
-                * beats_per_second
-                * ScrollSpeedSetting::ARROW_SPACING;
-        }
-        if let (
+            } => constant_travel(
+                chart
+                    .cached_note_time_ns(note_index, use_hold_end)
+                    .unwrap_or_else(|| self.request.timing.get_time_for_beat_ns(beat)),
+                current_time_ns,
+                beats_per_second,
+            ),
             RawTravel::Constant {
                 current_time_ns,
                 rate,
                 beats_per_second,
-            },
-            Some(note_time_ns),
-        ) = (self.raw, cached_time_ns)
-        {
-            let real_seconds = song_time_ns_delta_seconds(note_time_ns, current_time_ns) / rate;
-            return real_seconds * beats_per_second * ScrollSpeedSetting::ARROW_SPACING;
-        }
-        if let (
+            } => rated_constant_travel(
+                chart
+                    .cached_note_time_ns(note_index, use_hold_end)
+                    .unwrap_or_else(|| self.request.timing.get_time_for_beat_ns(beat)),
+                current_time_ns,
+                beats_per_second,
+                rate,
+            ),
             RawTravel::Beat {
                 current_displayed_beat,
                 displayed_speed_percent,
-            },
-            Some(displayed_beat),
-        ) = (self.raw, cached_displayed_beat)
-        {
-            return beat_scroll_travel(
-                displayed_beat,
+            } => beat_scroll_travel(
+                chart
+                    .cached_displayed_beat(note_index, use_hold_end)
+                    .unwrap_or_else(|| self.request.timing.get_displayed_beat(beat)),
                 current_displayed_beat,
                 displayed_speed_percent,
-            );
+            ),
         }
-        let beat = if use_hold_end {
-            note.hold.as_ref().map_or(note.beat, |hold| hold.end_beat)
-        } else {
-            note.beat
+    }
+
+    /// Dispatch before walking the lane so its notes read only the timing
+    /// data used by the field's current scroll mode.
+    pub(crate) fn visit_note_heads<'chart>(
+        &self,
+        chart: &NotefieldChartView<'chart>,
+        column: usize,
+        local_col: usize,
+        bounds: (usize, usize),
+        visible: impl FnMut(usize, &'chart Note) -> bool,
+        compose: impl FnMut(usize, &'chart Note, f32),
+    ) {
+        let lane = NoteTravelLane {
+            travel: self,
+            chart,
+            column,
+            local_col,
+            bounds,
         };
-        self.raw_beat(beat)
+        let timing = self.request.timing;
+        match self.raw {
+            RawTravel::Edit { current_beat } => lane.visit(visible, compose, |_, note| {
+                edit_beat_scroll_travel(note.beat, current_beat)
+            }),
+            RawTravel::ConstantOneRate {
+                current_time_ns,
+                beats_per_second,
+            } => {
+                lane.visit(visible, compose, |index, note| {
+                    let note_time = chart
+                        .note_time_cache_ns
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(|| timing.get_time_for_beat_ns(note.beat));
+                    constant_travel(note_time, current_time_ns, beats_per_second)
+                });
+            }
+            RawTravel::Constant {
+                current_time_ns,
+                rate,
+                beats_per_second,
+            } => lane.visit(visible, compose, |index, note| {
+                let note_time = chart
+                    .note_time_cache_ns
+                    .get(index)
+                    .copied()
+                    .unwrap_or_else(|| timing.get_time_for_beat_ns(note.beat));
+                rated_constant_travel(note_time, current_time_ns, beats_per_second, rate)
+            }),
+            RawTravel::Beat {
+                current_displayed_beat,
+                displayed_speed_percent,
+            } => lane.visit(visible, compose, |index, note| {
+                let displayed = chart
+                    .cached_displayed_beat(index, false)
+                    .unwrap_or_else(|| timing.get_displayed_beat(note.beat));
+                beat_scroll_travel(displayed, current_displayed_beat, displayed_speed_percent)
+            }),
+        }
     }
 
     #[inline(always)]
@@ -871,18 +758,37 @@ impl ScrollTravel<'_> {
     }
 
     #[inline(always)]
-    pub(crate) fn adjusted_note(&self, raw_travel: f32, beat: f32, local_col: usize) -> f32 {
-        self.adjusted_note_for_row(raw_travel, beat_to_note_row(beat), local_col)
+    pub(crate) fn adjusted_note_with_peak_for_row(
+        &self,
+        raw_travel: f32,
+        note_row: impl FnOnce() -> i32,
+        local_col: usize,
+    ) -> (f32, bool) {
+        let (adjusted, before_peak) = self.adjusted_with_peak(raw_travel);
+        (
+            self.apply_note_random_speed(raw_travel, adjusted, note_row, local_col),
+            before_peak,
+        )
     }
 
     #[inline(always)]
     pub(crate) fn adjusted_note_for_row(
         &self,
         raw_travel: f32,
-        note_row: i32,
+        note_row: impl FnOnce() -> i32,
         local_col: usize,
     ) -> f32 {
-        let adjusted = self.adjusted(raw_travel);
+        self.apply_note_random_speed(raw_travel, self.adjusted(raw_travel), note_row, local_col)
+    }
+
+    #[inline(always)]
+    fn apply_note_random_speed(
+        &self,
+        raw_travel: f32,
+        adjusted: f32,
+        note_row: impl FnOnce() -> i32,
+        local_col: usize,
+    ) -> f32 {
         if raw_travel < 0.0 || self.request.random_speed <= 0.0 {
             return adjusted;
         }
@@ -890,7 +796,7 @@ impl ScrollTravel<'_> {
         adjusted
             * random_speed_mult_from_lane_seed(
                 self.random_speed_lane_seeds[local_col],
-                note_row,
+                note_row(),
                 self.request.random_speed,
             )
     }
@@ -917,11 +823,13 @@ impl ScrollTravel<'_> {
     pub fn lane_offset(&self, local_col: usize) -> f32 {
         tipsy_y_extra(
             local_col,
-            self.request.arrow_effect_time_s,
+            self.request
+                .tipsy_time_s
+                .unwrap_or(self.request.arrow_effect_time_s),
             self.request.lane_tipsy,
             self.request.lane_tipsy_offset,
             self.request.lane_tipsy_speed,
-        ) + move_col_extra(self.request.lane_move_y, local_col)
+        ) + move_col_extra(self.request.lane_move_y, local_col) * self.request.field_zoom
     }
 
     #[must_use]
@@ -1006,31 +914,241 @@ impl ScrollTravel<'_> {
             self.raw,
             RawTravel::ConstantOneRate { .. } | RawTravel::Constant { .. }
         );
-        let first_row = find_first_displayed_beat_inner(
-            self.request.search_beat,
-            draw_distance_after_targets,
-            self.request.note_count_stats,
-            |beat| self.adjusted(self.raw_beat(beat)),
-            stop_at_row_precision,
-        )
-        .map(beat_to_note_row);
-        let last_row = find_last_displayed_beat_inner(
-            self.request.search_beat,
-            draw_distance_before_targets,
-            self.displayed_speed_percent,
-            self.request.accel.boomerang != 0.0,
-            |beat| self.adjusted_with_peak(self.raw_beat(beat)),
-            stop_at_row_precision,
-        )
-        .map(beat_to_note_row);
+        let ([first, last], [first_cutoff, last_cutoff]) = if stop_at_row_precision {
+            (
+                [None; 2],
+                self.constant_visible_row_cutoffs(
+                    draw_distance_after_targets,
+                    draw_distance_before_targets,
+                ),
+            )
+        } else {
+            (
+                self.linear_visible_rows(draw_distance_after_targets, draw_distance_before_targets),
+                [None; 2],
+            )
+        };
+        let first_row = first.or_else(|| {
+            find_first_displayed_beat_inner(
+                self.request.search_beat,
+                draw_distance_after_targets,
+                self.request.note_count_stats,
+                |beat| match first_cutoff {
+                    Some(row) => beat_to_note_row(beat) < row,
+                    None => self.adjusted(self.raw_beat(beat)) < -draw_distance_after_targets,
+                },
+                stop_at_row_precision,
+            )
+            .map(beat_to_note_row)
+        });
+        let boomerang = self.request.accel.boomerang != 0.0;
+        let last_row = last.or_else(|| {
+            find_last_displayed_beat_inner(
+                self.request.search_beat,
+                draw_distance_before_targets,
+                self.displayed_speed_percent,
+                |beat| match last_cutoff {
+                    Some(row) => beat_to_note_row(beat) >= row,
+                    None => {
+                        let (travel, before_peak) = self.adjusted_with_peak(self.raw_beat(beat));
+                        (!boomerang || before_peak) && travel > draw_distance_before_targets
+                    }
+                },
+                stop_at_row_precision,
+            )
+            .map(beat_to_note_row)
+        });
         first_row
             .zip(last_row)
             .map(|(first, last)| (first, last.max(first)))
     }
 
+    fn constant_visible_row_cutoffs(&self, after: f32, before: f32) -> [Option<i32>; 2] {
+        let (time_ns, beats_per_second, rate) = match self.raw {
+            RawTravel::ConstantOneRate {
+                current_time_ns,
+                beats_per_second,
+            } => (current_time_ns, beats_per_second, 1.0),
+            RawTravel::Constant {
+                current_time_ns,
+                beats_per_second,
+                rate,
+            } => (current_time_ns, beats_per_second, rate),
+            _ => return [None; 2],
+        };
+        if !self.accel_is_identity
+            || !self.request.timing.row_times_are_monotonic()
+            || !(self.request.search_beat.abs() <= 65_536.0)
+            || song_time_ns_invalid(time_ns)
+            || !(beats_per_second.is_finite() && beats_per_second > 0.0)
+            || !(self.post_accel_scale.is_finite() && self.post_accel_scale > 0.0)
+        {
+            return [None; 2];
+        }
+
+        let ns_per_pixel = 1_000_000_000.0 * f64::from(rate)
+            / (f64::from(beats_per_second)
+                * f64::from(ScrollSpeedSetting::ARROW_SPACING)
+                * f64::from(self.post_accel_scale));
+        // Travel is constant within each rounded row. Verify the two rows on
+        // either side of the crossing, then the native searches can compare
+        // row numbers while keeping their step sizes, rounding and clamps.
+        let cutoff = |distance: f32, qualifies: fn(f32, f32) -> bool| {
+            let delta_ns = f64::from(distance) * ns_per_pixel;
+            if !(delta_ns.abs() < SongTimeNs::MAX as f64) {
+                return None;
+            }
+            let estimated_time_ns = time_ns.checked_add(delta_ns.round() as SongTimeNs)?;
+            let beat = self.request.timing.get_beat_for_time_ns(estimated_time_ns);
+            if !(beat.abs() <= 65_536.0) {
+                return None;
+            }
+            let row = beat_to_note_row(beat);
+            let is_past = |row| {
+                let beat = note_row_to_beat(row);
+                if beat_to_note_row(beat) != row {
+                    return None;
+                }
+                let travel = self.raw_beat(beat) * self.post_accel_scale;
+                travel.is_finite().then(|| qualifies(travel, distance))
+            };
+            if is_past(row)? {
+                if !is_past(row - 1)? {
+                    Some(row)
+                } else {
+                    (!is_past(row - 2)?).then_some(row - 1)
+                }
+            } else if is_past(row + 1)? {
+                Some(row + 1)
+            } else {
+                is_past(row + 2)?.then_some(row + 2)
+            }
+        };
+        [
+            cutoff(-after, |travel, distance| travel >= distance),
+            cutoff(before, |travel, distance| travel > distance),
+        ]
+    }
+
+    fn linear_visible_rows(&self, after: f32, before: f32) -> [Option<i32>; 2] {
+        let RawTravel::Beat {
+            current_displayed_beat,
+            displayed_speed_percent,
+        } = self.raw else {
+            return [None; 2];
+        };
+        let search_beat = self.request.search_beat;
+        // Keep the original search for unusual timing or speeds. The finite
+        // beat bound also keeps the sum of step rounding errors below a beat.
+        if !self.accel_is_identity
+            || !self.request.timing.displayed_beat_is_identity()
+            || !(search_beat.abs() <= 65_536.0 && current_displayed_beat.is_finite())
+            || !(displayed_speed_percent.is_finite() && displayed_speed_percent > 0.0)
+            || !(self.post_accel_scale.is_finite() && self.post_accel_scale > 0.0)
+            || !(after.is_finite() && before.is_finite())
+        {
+            return [None; 2];
+        }
+
+        let beats_per_pixel = (f64::from(ScrollSpeedSetting::ARROW_SPACING)
+            * f64::from(displayed_speed_percent)
+            * f64::from(self.post_accel_scale)).recip();
+        let estimate = |distance| {
+            f64::from(current_displayed_beat) + f64::from(distance) * beats_per_pixel
+        };
+        let y = |beat| {
+            beat_scroll_travel(beat, current_displayed_beat, displayed_speed_percent)
+                * self.post_accel_scale
+        };
+        let (low, high, cutoff) =
+            first_displayed_beat_bounds(search_beat, self.request.note_count_stats);
+        let [low, high] = [f64::from(low), f64::from(high)];
+        // Bisection returns the low edge of its final bracket. Each midpoint
+        // rounds by at most half an ULP, and each later step halves its effect.
+        let first_uncertainty = (high - low) / f64::from(1u32 << FIRST_DISPLAY_SEARCH_STEPS)
+            + f64::from(f32::EPSILON) * low.abs().max(high.abs()).max(1.0);
+        let first = verify_linear_row(
+            estimate(-after).max(f64::from(cutoff)),
+            [low, high],
+            [-first_uncertainty, 0.0],
+            f32::INFINITY,
+            |beat| beat < cutoff || y(beat) < -after,
+        );
+
+        let center = f64::from(search_beat + LAST_DISPLAY_SEARCH_STEP);
+        let span = f64::from(LAST_DISPLAY_SEARCH_STEP) * 2.0;
+        let cap = last_displayed_beat_cap(search_beat, displayed_speed_percent);
+        // After crossing the cutoff, the unrounded steps leave at most the
+        // geometric tail. Every addition can move the result by half an ULP.
+        // The beat bound above keeps all accumulated rounding within the extra beat.
+        let last_uncertainty = span / f64::from(1u32 << LAST_DISPLAY_SEARCH_STEPS)
+            + 0.5 * f64::from(f32::EPSILON) * (center.abs() + span + 1.0)
+                * f64::from(LAST_DISPLAY_SEARCH_STEPS);
+        let last = verify_linear_row(
+            estimate(before),
+            [center - span, center + span],
+            [-last_uncertainty, last_uncertainty],
+            cap,
+            |beat| y(beat) <= before,
+        );
+        [first, last]
+    }
+
     #[must_use]
     pub const fn arrow_effect_time_s(&self) -> f32 {
         self.request.arrow_effect_time_s
+    }
+}
+
+#[inline(always)]
+fn constant_travel(note_time_ns: SongTimeNs, now_ns: SongTimeNs, beats_per_second: f32) -> f32 {
+    song_time_ns_delta_seconds(note_time_ns, now_ns)
+        * beats_per_second
+        * ScrollSpeedSetting::ARROW_SPACING
+}
+
+#[inline(always)]
+fn rated_constant_travel(
+    note_time_ns: SongTimeNs,
+    now_ns: SongTimeNs,
+    beats_per_second: f32,
+    rate: f32,
+) -> f32 {
+    let real_seconds = song_time_ns_delta_seconds(note_time_ns, now_ns) / rate;
+    real_seconds * beats_per_second * ScrollSpeedSetting::ARROW_SPACING
+}
+
+struct NoteTravelLane<'a, 'chart> {
+    travel: &'a ScrollTravel<'a>,
+    chart: &'a NotefieldChartView<'chart>,
+    column: usize,
+    local_col: usize,
+    bounds: (usize, usize),
+}
+
+impl<'chart> NoteTravelLane<'_, 'chart> {
+    fn visit(
+        self,
+        mut visible: impl FnMut(usize, &'chart Note) -> bool,
+        mut compose: impl FnMut(usize, &'chart Note, f32),
+        raw_travel: impl Fn(usize, &Note) -> f32,
+    ) {
+        for_each_lane_index(
+            self.chart.lane_note_rows(self.column),
+            self.bounds,
+            |index| {
+                let note = &self.chart.notes[index];
+                if visible(index, note) {
+                    let raw = raw_travel(index, note);
+                    let adjusted = self.travel.adjusted_note_for_row(
+                        raw,
+                        || self.chart.itg_note_row(index, note.beat),
+                        self.local_col,
+                    );
+                    compose(index, note, adjusted);
+                }
+            },
+        );
     }
 }
 
@@ -1187,37 +1305,80 @@ fn note_count_cutoff_beat(stats: &[NoteCountStat], high: NoteCountStat) -> Optio
     }
 }
 
+const FIRST_DISPLAY_SEARCH_STEPS: u32 = 24;
+const LAST_DISPLAY_SEARCH_STEPS: u32 = 20;
+const LAST_DISPLAY_SEARCH_STEP: f32 = 10.0;
+
+fn first_displayed_beat_bounds(current_beat: f32, stats: &[NoteCountStat]) -> (f32, f32, f32) {
+    let high = current_beat.max(0.0);
+    let low = if stats.is_empty() { high - 4.0 } else { 0.0 };
+    let cutoff = (!stats.is_empty())
+        .then(|| note_count_at(stats, current_beat))
+        .and_then(|count| note_count_cutoff_beat(stats, count))
+        .unwrap_or(f32::NEG_INFINITY);
+    (low, high, cutoff)
+}
+
+fn last_displayed_beat_cap(current_beat: f32, speed: f32) -> f32 {
+    if speed < 0.75 {
+        current_beat + 16.0
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Test the estimated cutoff against the same f32 travel comparisons as the
+/// native search. Accept it only when every possible native result rounds to
+/// one row. At an ambiguous row boundary, let the full search decide.
+fn verify_linear_row(
+    estimate: f64,
+    domain: [f64; 2],
+    search_error: [f64; 2],
+    cap: f32,
+    mut below_cutoff: impl FnMut(f32) -> bool,
+) -> Option<i32> {
+    let estimate = estimate.clamp(domain[0], domain[1]);
+    let low = (estimate - search_error[0].abs()) as f32;
+    let high = (estimate + search_error[0].abs()) as f32;
+    let min = (f64::from(low).max(domain[0]) + search_error[0]) as f32;
+    let max = (f64::from(high).min(domain[1]) + search_error[1]) as f32;
+    let row = beat_to_note_row(min.next_down().min(cap));
+    (row == beat_to_note_row(max.next_up().min(cap))
+        && (f64::from(low) <= domain[0] || below_cutoff(low))
+        && (f64::from(high) >= domain[1] || !below_cutoff(high)))
+        .then_some(row)
+}
+
 #[cfg(test)]
 pub(crate) fn find_first_displayed_beat<F: FnMut(f32) -> f32>(
     current_beat: f32,
     draw_distance: f32,
     stats: &[NoteCountStat],
-    y_for_beat: F,
+    mut y_for_beat: F,
 ) -> Option<f32> {
-    find_first_displayed_beat_inner(current_beat, draw_distance, stats, y_for_beat, false)
+    find_first_displayed_beat_inner(
+        current_beat,
+        draw_distance,
+        stats,
+        |beat| y_for_beat(beat) < -draw_distance,
+        false,
+    )
 }
 
-fn find_first_displayed_beat_inner<F: FnMut(f32) -> f32>(
+fn find_first_displayed_beat_inner(
     current_beat: f32,
     draw_distance: f32,
     stats: &[NoteCountStat],
-    mut y_for_beat: F,
+    mut before_draw_range: impl FnMut(f32) -> bool,
     stop_at_row_precision: bool,
 ) -> Option<f32> {
     if !current_beat.is_finite() || !draw_distance.is_finite() {
         return None;
     }
-    let mut high = current_beat.max(0.0);
-    let note_count_cutoff = (!stats.is_empty())
-        .then(|| note_count_at(stats, current_beat))
-        .and_then(|count| note_count_cutoff_beat(stats, count));
-    let mut low = if stats.is_empty() { high - 4.0 } else { 0.0 };
-    let mut first = low;
-    for _ in 0..24 {
+    let (mut low, mut high, note_count_cutoff) = first_displayed_beat_bounds(current_beat, stats);
+    for _ in 0..FIRST_DISPLAY_SEARCH_STEPS {
         let mid = f32::midpoint(low, high);
-        if note_count_cutoff.is_some_and(|cutoff| mid < cutoff) || y_for_beat(mid) < -draw_distance
-        {
-            first = mid;
+        if mid < note_count_cutoff || before_draw_range(mid) {
             low = mid;
         } else {
             high = mid;
@@ -1226,7 +1387,7 @@ fn find_first_displayed_beat_inner<F: FnMut(f32) -> f32>(
             break;
         }
     }
-    Some(first)
+    Some(low)
 }
 
 #[cfg(test)]
@@ -1235,36 +1396,35 @@ pub(crate) fn find_last_displayed_beat<F: FnMut(f32) -> (f32, bool)>(
     draw_distance: f32,
     displayed_speed_percent: f32,
     boomerang: bool,
-    y_for_beat: F,
+    mut y_for_beat: F,
 ) -> Option<f32> {
     find_last_displayed_beat_inner(
         current_beat,
         draw_distance,
         displayed_speed_percent,
-        boomerang,
-        y_for_beat,
+        |beat| {
+            let (travel, before_peak) = y_for_beat(beat);
+            (!boomerang || before_peak) && travel > draw_distance
+        },
         false,
     )
 }
 
-fn find_last_displayed_beat_inner<F: FnMut(f32) -> (f32, bool)>(
+fn find_last_displayed_beat_inner(
     current_beat: f32,
     draw_distance: f32,
     displayed_speed_percent: f32,
-    boomerang: bool,
-    mut y_for_beat: F,
+    mut after_draw_range: impl FnMut(f32) -> bool,
     stop_at_row_precision: bool,
 ) -> Option<f32> {
     if !current_beat.is_finite() || !draw_distance.is_finite() {
         return None;
     }
-    let mut search_distance = 10.0;
+    let mut search_distance = LAST_DISPLAY_SEARCH_STEP;
     let mut last = current_beat + search_distance;
-    for _ in 0..20 {
-        let (y_offset, before_peak) = y_for_beat(last);
-        if boomerang && !before_peak {
-            last += search_distance;
-        } else if y_offset > draw_distance {
+    let cap = last_displayed_beat_cap(current_beat, displayed_speed_percent);
+    for _ in 0..LAST_DISPLAY_SEARCH_STEPS {
+        if after_draw_range(last) {
             last -= search_distance;
         } else {
             last += search_distance;
@@ -1273,11 +1433,6 @@ fn find_last_displayed_beat_inner<F: FnMut(f32) -> (f32, bool)>(
         if stop_at_row_precision {
             let rounding_guard = f32::EPSILON * last.abs() * 32.0;
             let remaining = search_distance.mul_add(2.0, rounding_guard);
-            let cap = if displayed_speed_percent < 0.75 {
-                current_beat + 16.0
-            } else {
-                f32::INFINITY
-            };
             let low_row = beat_to_note_row((last - remaining).min(cap));
             let high_row = beat_to_note_row((last + remaining).min(cap));
             if low_row == high_row {
@@ -1285,10 +1440,7 @@ fn find_last_displayed_beat_inner<F: FnMut(f32) -> (f32, bool)>(
             }
         }
     }
-    if displayed_speed_percent < 0.75 {
-        last = last.min(current_beat + 16.0);
-    }
-    Some(last)
+    Some(last.min(cap))
 }
 
 pub(crate) const fn mine_hides_after_resolution(mine_result: Option<MineResult>) -> bool {
@@ -1300,8 +1452,9 @@ use crate::style::MAX_NOTES_AFTER;
 #[cfg(test)]
 mod tests {
     use super::{
-        LaneWindowCursor, MineLayerRequest, NoteLayerRequest, ScrollTravelRequest,
-        compose_flat_mine_layers, compose_flat_note_layer, hold_overlaps_visible_window,
+        LaneWindowCursor, MineLayerRequest, NoteLayerRequest, RawTravel, ScrollTravel, ScrollTravelRequest,
+        compose_flat_mine_layers, compose_flat_note_layer, compose_flat_note_layers,
+        find_first_displayed_beat_inner, find_last_displayed_beat_inner, hold_overlaps_visible_window,
         lane_hold_window_bounds_by_note_row_from_cursor,
         lane_window_bounds_by_note_row_from_cursor, random_speed_lane_seed, random_speed_seed,
         random_speed_seed_from_lane_seed, scroll_travel, song_time_ns_delta_seconds,
@@ -1315,10 +1468,11 @@ mod tests {
     use deadsync_noteskin::{
         ModelDrawState, ModelMesh, ModelVertex, NoteskinSlot, SpriteDefinition,
     };
-    use deadsync_rules::note::{HoldData, Note};
+    use deadsync_rules::note::{HoldData, Note, NoteCountStat};
     use deadsync_rules::scroll::ScrollSpeedSetting;
     use deadsync_rules::timing::{
-        ScrollSegment, SpeedSegment, SpeedUnit, TimingData, TimingSegments,
+        DelaySegment, ScrollSegment, SpeedSegment, SpeedUnit, StopSegment, TimingData,
+        TimingSegments, WarpSegment,
     };
     use std::cell::Cell;
     use std::sync::Arc;
@@ -1326,6 +1480,9 @@ mod tests {
     struct GlowSlot {
         def: SpriteDefinition,
         model: Option<ModelMesh>,
+        model_actor: Option<Arc<()>>,
+        sprite_mesh: bool,
+        cull_back: bool,
         texture: Arc<str>,
         draw: ModelDrawState,
         frame_count: usize,
@@ -1340,6 +1497,9 @@ mod tests {
                     ..SpriteDefinition::default()
                 },
                 model: None,
+                model_actor: None,
+                sprite_mesh: false,
+                cull_back: true,
                 texture: Arc::from("glow-slot"),
                 draw: ModelDrawState::default(),
                 frame_count: 1,
@@ -1379,6 +1539,18 @@ mod tests {
 
         fn model(&self) -> Option<&ModelMesh> {
             self.model.as_ref()
+        }
+
+        fn model_actor_id(&self) -> Option<usize> {
+            self.model_actor.as_ref().map(|actor| Arc::as_ptr(actor) as usize)
+        }
+
+        fn model_is_sprite_mesh(&self) -> bool {
+            self.sprite_mesh
+        }
+
+        fn model_cull_back(&self) -> bool {
+            self.cull_back
         }
 
         fn base_rot_sin_cos(&self) -> [f32; 2] {
@@ -1431,6 +1603,8 @@ mod tests {
 
     fn layer_request(slot: &GlowSlot) -> NoteLayerRequest<'_, GlowSlot> {
         NoteLayerRequest {
+            slot_index: None,
+            slot_pose_is_unmodified: false,
             slot,
             draw: ModelDrawState::default(),
             model_center: [10.0, 20.0],
@@ -1445,6 +1619,7 @@ mod tests {
             blend: BlendMode::Alpha,
             z: 140,
             world_z: 9.0,
+            spline_zoom: [1.0; 3],
             prefer_sprite: false,
         }
     }
@@ -1486,6 +1661,7 @@ mod tests {
             screen_height: 720.0,
             note_count_stats: &[],
             arrow_effect_time_s: 0.0,
+            tipsy_time_s: None,
             lane_tipsy: 0.0,
             lane_tipsy_offset: 0.0,
             lane_tipsy_speed: 0.0,
@@ -1548,6 +1724,33 @@ mod tests {
         assert_eq!(glow.rot_y_deg, diffuse.rot_y_deg);
         assert_eq!(glow.rot_z_deg, diffuse.rot_z_deg);
         assert_eq!(glow.z, diffuse.z);
+    }
+
+    #[test]
+    fn flat_note_sprite_preserves_small_signed_mini_scale() {
+        let mut slot = GlowSlot::sprite();
+        slot.def.mirror_h = true;
+        for zoom in [0.0, 0.005, -0.005] {
+            let mut request = layer_request(&slot);
+            request.size = [64.0 * zoom; 2];
+            let mut draws = Vec::new();
+            compose_flat_note_layer(
+                &mut draws,
+                &mut ModelMeshCache::default(),
+                request,
+                &|_| SpriteSource::static_texture("flat-layer"),
+            );
+            assert_eq!(draws.len(), 2, "diffuse and glow share the signed scale");
+            for draw in draws {
+                let FlatDraw::Sprite(sprite) = draw else {
+                    panic!("sprite notes retain their presentation path")
+                };
+                assert_eq!(sprite.size, [64.0 * zoom.abs(); 2]);
+                assert_eq!(sprite.flip_x, !(zoom < 0.0));
+                assert_eq!(sprite.flip_y, zoom < 0.0);
+                assert_eq!(sprite.center, [30.0, 40.0]);
+            }
+        }
     }
 
     #[test]
@@ -1614,6 +1817,149 @@ mod tests {
         assert_eq!(glow.z, mesh.z);
     }
 
+    #[test]
+    fn note_model_meshes_emit_all_diffuse_before_all_glow() {
+        let actor = Arc::new(());
+        let layers = ["cells", "scroller"].map(|texture| {
+            let mut slot = named_slot(GlowSlot::model(), texture);
+            slot.model_actor = Some(Arc::clone(&actor));
+            slot
+        });
+        let mut draws = Vec::new();
+        let mut cache = ModelMeshCache::default();
+        compose_flat_note_layers(&mut draws, &layers, None, |_, slot, draws| {
+            compose_flat_note_layer(draws, &mut cache, layer_request(slot), &|_| {
+                panic!("model-backed note layers must retain their geometry")
+            });
+        });
+
+        let passes: Vec<_> = draws
+            .iter()
+            .map(|draw| {
+                let FlatDraw::TexturedMesh(mesh) = draw else {
+                    panic!("Model material must emit a mesh")
+                };
+                let glow = mesh.glow[3] > 0.0;
+                assert_eq!(mesh.tint[3], if glow { 0.0 } else { 0.5 });
+                assert_eq!(mesh.glow[3], if glow { 0.75 } else { 0.0 });
+                assert!(mesh.depth_test && mesh.depth_write);
+                (mesh.texture.texture_key().unwrap(), glow)
+            })
+            .collect();
+        // Model::DrawPrimitives visits every mesh in each material pass.
+        assert_eq!(
+            passes,
+            [
+                ("cells", false),
+                ("scroller", false),
+                ("cells", true),
+                ("scroller", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn note_model_passes_preserve_adjacent_actors_sharing_assets() {
+        let actors = [Arc::new(()), Arc::new(())];
+        let shared_model = GlowSlot::model().model.unwrap();
+        let shared_texture: Arc<str> = Arc::from("shared-model-texture");
+        let mut layers = [
+            GlowSlot::sprite(),
+            GlowSlot::model(),
+            GlowSlot::model(),
+            GlowSlot::model(),
+            GlowSlot::model(),
+            GlowSlot::sprite(),
+        ];
+        for (index, slot) in layers.iter_mut().enumerate() {
+            slot.texture = Arc::clone(&shared_texture);
+            slot.actor_frame_child = true;
+            if slot.model.is_some() {
+                // Both adjacent Models use the same retained asset; only their
+                // per-actor identities distinguish their draw boundaries.
+                slot.model = Some(shared_model.clone());
+                slot.model_actor = Some(Arc::clone(&actors[(index - 1) / 2]));
+            }
+        }
+        let mut draws = Vec::new();
+        let mut cache = ModelMeshCache::default();
+        compose_flat_note_layers(&mut draws, &layers, Some(&[1, 3, 5, 6]), |index, slot, draws| {
+            let mut request = layer_request(slot);
+            request.model_center[0] = index as f32;
+            request.sprite_center[0] = index as f32;
+            compose_flat_note_layer(draws, &mut cache, request, &|slot| {
+                SpriteSource::Texture(Arc::clone(&slot.texture))
+            });
+        });
+        let passes: Vec<_> = draws
+            .iter()
+            .map(|draw| match draw {
+                FlatDraw::TexturedMesh(mesh) => (mesh.offset[0] as usize, mesh.glow[3] > 0.0),
+                FlatDraw::Sprite(sprite) => (sprite.center[0] as usize, sprite.glow[3] > 0.0),
+                draw => panic!("unexpected note layer {draw:?}"),
+            })
+            .collect();
+        assert_eq!(
+            passes,
+            [
+                (0, false),
+                (0, true),
+                (1, false),
+                (2, false),
+                (1, true),
+                (2, true),
+                (3, false),
+                (4, false),
+                (3, true),
+                (4, true),
+                (5, false),
+                (5, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn tap_models_preserve_depth_and_xyz_while_sprite_masks_stay_flat() {
+        for sprite_mesh in [false, true] {
+            let mut slot = GlowSlot::model();
+            slot.sprite_mesh = sprite_mesh;
+            // A two-sided native Model still uses depth; culling is independent.
+            slot.cull_back = false;
+            let mut draws = Vec::new();
+            let mut cache = ModelMeshCache::with_capacity(1);
+            for _ in 0..2 {
+                let mut request = layer_request(&slot);
+                request.size = [64.0; 2];
+                request.model_rotation_z_deg = 0.0;
+                request.draw.pos = [3.0, -5.0, 7.0];
+                request.draw.zoom = [2.0, 3.0, 4.0];
+                compose_flat_note_layer(&mut draws, &mut cache, request, &|_| {
+                    panic!("retained mesh must not resolve a sprite source")
+                });
+            }
+            assert_eq!(draws.len(), 4, "two taps with diffuse and glow passes");
+            for draw in draws {
+                let FlatDraw::TexturedMesh(mesh) = draw else {
+                    panic!("retained note geometry must remain a mesh")
+                };
+                assert_eq!(mesh.depth_test, !sprite_mesh);
+                assert_eq!(mesh.depth_write, !sprite_mesh);
+                assert!(
+                    !mesh.clear_depth && !mesh.clear_depth_after,
+                    "individual material passes leave depth isolation to the whole-note composer"
+                );
+                assert_eq!(mesh.cull_mode, deadlib_render_core::CullMode::None);
+                assert_eq!(mesh.offset, [10.0, 20.0]);
+                assert_eq!(mesh.world_z, 9.0);
+                assert_eq!(
+                    mesh.local_transform * deadlib_math::Vec4::new(1.0, 2.0, 3.0, 1.0),
+                    deadlib_math::Vec4::new(5.0, -11.0, 19.0, 1.0),
+                    "native Model Y flip precedes actor translation and shared camera projection",
+                );
+            }
+        }
+    }
+
     fn named_slot(mut slot: GlowSlot, key: &'static str) -> GlowSlot {
         slot.texture = Arc::from(key);
         slot
@@ -1625,6 +1971,8 @@ mod tests {
     ) -> MineLayerRequest<'a, GlowSlot> {
         MineLayerRequest {
             layers,
+            bindings: None,
+            bindings_after_gradient: None,
             gradient_slot,
             gradient_size_ratio: 0.25,
             center: [30.0, 40.0],
@@ -1641,6 +1989,7 @@ mod tests {
             glow_alpha: 0.6,
             note_z: 140,
             world_z: 9.0,
+            spline_zoom: [1.0; 3],
             prefer_sprite: false,
         }
     }
@@ -1917,7 +2266,16 @@ mod tests {
                             "frame" => (frame_size, 140, 0.8),
                             _ => unreachable!(),
                         };
-                        assert_eq!(sprite.size.map(f32::to_bits), size.map(f32::to_bits));
+                        let signed_size = [
+                            if sprite.flip_x { -sprite.size[0] } else { sprite.size[0] },
+                            if sprite.flip_y { -sprite.size[1] } else { sprite.size[1] },
+                        ];
+                        // Zero-area draws may normalize -0.0 to +0.0. Keep
+                        // finite, nonzero and invalid-size propagation exact.
+                        let geometry_bits = |value: f32| {
+                            if value == 0.0 { 0 } else { value.to_bits() }
+                        };
+                        assert_eq!(signed_size.map(geometry_bits), size.map(geometry_bits));
                         assert_eq!(sprite.z, z);
                         assert_eq!(sprite.center, [30.0, 40.0]);
                         assert_eq!(sprite.world_z, 9.0);
@@ -1985,10 +2343,10 @@ mod tests {
                 // The depth projection must retain front/back separation.
                 let front = mesh
                     .local_transform
-                    .project_point3(glam::Vec3::new(0.0, 0.0, 1.0));
+                    .project_point3(deadlib_math::Vec3::new(0.0, 0.0, 1.0));
                 let back = mesh
                     .local_transform
-                    .project_point3(glam::Vec3::new(0.0, 0.0, -1.0));
+                    .project_point3(deadlib_math::Vec3::new(0.0, 0.0, -1.0));
                 assert!(front.z > back.z);
             }
             let next_start = draws.len();
@@ -2179,22 +2537,32 @@ mod tests {
         let travel = scroll_travel(travel_request);
         let raw = travel.raw_beat(5.0);
         let base = travel.adjusted(raw);
-        let first = travel.adjusted_note(raw, 5.0, 0);
-        let second = travel.adjusted_note(raw, 5.0, 1);
+        let first = travel.adjusted_note_for_row(raw, || beat_to_note_row(5.0), 0);
+        let second = travel.adjusted_note_for_row(raw, || beat_to_note_row(5.0), 1);
 
         assert_eq!(
             travel
-                .adjusted_note_for_row(raw, beat_to_note_row(5.0), 0)
-                .to_bits(),
-            first.to_bits(),
+                .adjusted_note_with_peak_for_row(raw, || beat_to_note_row(5.0), 0),
+            (first, true),
         );
 
         assert!((base..=base * 1.5).contains(&first));
         assert!((base..=base * 1.5).contains(&second));
         assert_ne!(first.to_bits(), second.to_bits());
         assert_eq!(
-            travel.adjusted_note(-raw, 3.0, 0).to_bits(),
+            travel
+                .adjusted_note_for_row(-raw, || panic!("a passed note needs no row"), 0)
+                .to_bits(),
             travel.adjusted(-raw).to_bits()
+        );
+
+        travel_request.random_speed = 0.0;
+        let travel = scroll_travel(travel_request);
+        assert_eq!(
+            travel
+                .adjusted_note_for_row(raw, || panic!("random speed is disabled"), 0)
+                .to_bits(),
+            travel.adjusted(raw).to_bits(),
         );
     }
 
@@ -2254,6 +2622,37 @@ mod tests {
         let expected = 1.5f32.mul_add(raw, -raw * raw / boomerang_request.screen_height);
         assert!(!before_peak);
         assert_near(adjusted, expected * 2.0);
+    }
+
+    #[test]
+    fn hold_endpoint_peak_is_sampled_before_random_scroll_scaling() {
+        let timing = timing();
+        let mut travel_request = request(&timing, ScrollSpeedSetting::XMod(2.0), 4.0);
+        travel_request.accel.boomerang = 1.0;
+        travel_request.accel.wave = 0.6;
+        travel_request.accel.expand = 0.4;
+        travel_request.random_speed = 0.5;
+        let travel = scroll_travel(travel_request);
+        let peak = travel_request.screen_height * 0.75;
+        for raw in [-32.0, -0.0, 0.0, peak / 2.0, peak * 1.5] {
+            let row = || beat_to_note_row(5.0);
+            let (adjusted, before_peak) = travel.adjusted_note_with_peak_for_row(raw, row, 0);
+            assert_eq!(
+                adjusted.to_bits(),
+                travel.adjusted_note_for_row(raw, row, 0).to_bits()
+            );
+            assert_eq!(before_peak, travel.adjusted_with_peak(raw).1);
+        }
+        assert!(
+            travel
+                .adjusted_note_with_peak_for_row(peak / 2.0, || 240, 0)
+                .1
+        );
+        assert!(
+            !travel
+                .adjusted_note_with_peak_for_row(peak * 1.5, || 240, 0)
+                .1
+        );
     }
 
     #[test]
@@ -2337,6 +2736,227 @@ mod tests {
     }
 
     #[test]
+    fn linear_visible_rows_match_the_native_search() {
+        let slow = TimingData::from_segments(
+            0.0,
+            0.0,
+            &TimingSegments {
+                bpms: vec![(0.0, 120.0), (64.0, 196.0)],
+                scrolls: vec![ScrollSegment {
+                    beat: 0.0,
+                    ratio: 1.0,
+                }],
+                speeds: vec![SpeedSegment {
+                    beat: 24.0,
+                    ratio: 0.6,
+                    delay: 4.0,
+                    unit: SpeedUnit::Beats,
+                }],
+                ..TimingSegments::default()
+            },
+            &[],
+        );
+        let stats: Vec<_> = (0..8192)
+            .map(|index| NoteCountStat {
+                beat: index as f32 / 16.0,
+                notes_lower: index * 3,
+                notes_upper: index * 3 + 3,
+            })
+            .collect();
+        let mut fast_ranges = 0;
+        let mut ranges = 0;
+        for timing in [&timing(), &slow] {
+            for speed in [ScrollSpeedSetting::XMod(2.5), ScrollSpeedSetting::MMod(440.0)] {
+                for frame in 0..4096 {
+                    let beat = -12.0 + frame as f32 * 0.097_623;
+                    let mut request = request(timing, speed, beat);
+                    request.search_beat += (frame % 5) as f32 * 0.025;
+                    request.music_rate = if frame % 2 == 0 { 1.0 } else { 1.25 };
+                    request.field_zoom = if frame % 3 == 0 { 0.65 } else { 1.0 };
+                    request.note_count_stats = if frame % 7 == 0 { &[] } else { &stats };
+                    request.draw_distance_after_targets = (frame % 185) as f32 - 12.0;
+                    request.draw_distance_before_targets = (frame % 620) as f32 + 40.0;
+                    let travel = scroll_travel(request);
+                    for extra in [0.0, crate::style::MEASURE_LINE_OVERSCAN_Y] {
+                        let after = request.draw_distance_after_targets + extra;
+                        let before = request.draw_distance_before_targets + extra;
+                        let candidates = travel.linear_visible_rows(after, before);
+                        fast_ranges += usize::from(candidates.iter().all(Option::is_some));
+                        ranges += 1;
+                        assert_eq!(
+                            travel.visible_row_range_with_extra(extra),
+                            native_visible_rows(&travel, after, before),
+                            "beat={beat}, speed={speed:?}, extra={extra}, candidates={candidates:?}",
+                        );
+                    }
+                }
+            }
+        }
+        assert!(fast_ranges > ranges * 9 / 10, "fast ranges {fast_ranges}/{ranges}");
+    }
+
+    #[test]
+    fn cmod_visible_rows_match_direct_timing_probes() {
+        let changes = TimingData::from_segments(
+            0.125,
+            -0.041,
+            &TimingSegments {
+                bpms: vec![(0.0, 120.0), (4.0, 196.0), (28.0, 87.7)],
+                stops: vec![StopSegment {
+                    beat: 3.0,
+                    duration: 0.5,
+                }],
+                delays: vec![DelaySegment {
+                    beat: 11.0,
+                    duration: 0.25,
+                }],
+                speeds: vec![SpeedSegment {
+                    beat: 21.0,
+                    ratio: 0.6,
+                    delay: 0.0,
+                    unit: SpeedUnit::Beats,
+                }],
+                ..TimingSegments::default()
+            },
+            &[],
+        );
+        let stats: Vec<_> = (0..4096)
+            .map(|index| NoteCountStat {
+                beat: index as f32 / 16.0,
+                notes_lower: index * 3,
+                notes_upper: index * 3 + 3,
+            })
+            .collect();
+        for timing in [&timing(), &changes] {
+            let mut fast_ranges = 0;
+            for frame in 0..4096 {
+                let song_time = -2_501_034_862 + i64::from(frame) * 7_312_641;
+                let beat = timing.get_beat_for_time_ns(song_time);
+                let mut request = request(
+                    timing,
+                    ScrollSpeedSetting::CMod(350.0 + (frame % 490) as f32),
+                    beat,
+                );
+                request.current_time_ns = song_time;
+                request.search_beat += (frame % 5) as f32 * 0.025;
+                request.music_rate = [1.0, 1.35, 0.75][frame as usize % 3];
+                request.field_zoom = if frame % 7 == 0 { 0.65 } else { 1.0 };
+                request.note_count_stats = if frame % 11 == 0 { &[] } else { &stats };
+                let travel = scroll_travel(request);
+                let after = (frame % 210) as f32 - 15.0;
+                let before = (frame % 625) as f32 + 160.0;
+                let cutoffs = travel.constant_visible_row_cutoffs(after, before);
+                fast_ranges += usize::from(cutoffs.iter().all(Option::is_some));
+                assert_eq!(
+                    travel.visible_row_range_for_distances(after, before),
+                    native_visible_rows(&travel, after, before),
+                    "frame={frame}, beat={beat}, cutoffs={cutoffs:?}",
+                );
+            }
+            assert!(
+                fast_ranges > 4050,
+                "verified both cutoffs on {fast_ranges}/4096 frames"
+            );
+        }
+    }
+
+    #[test]
+    fn cmod_visible_rows_preserve_ties_and_fallbacks() {
+        let timing = timing();
+        let warped = TimingData::from_segments(
+            0.0,
+            0.0,
+            &TimingSegments {
+                bpms: vec![(0.0, 120.0)],
+                warps: vec![WarpSegment {
+                    beat: 4.0,
+                    length: 2.0,
+                }],
+                ..TimingSegments::default()
+            },
+            &[],
+        );
+        let speed = ScrollSpeedSetting::CMod(420.0);
+        for timing in [&timing, &warped] {
+            for wave in [0.0, 0.25] {
+                for center in [-4.0, 0.0, 4.0, 5.0, 6.0, 1024.0, 65_536.0] {
+                    let mut request = request(timing, speed, center);
+                    request.accel.wave = wave;
+                    let travel = scroll_travel(request);
+                    let tail = travel.adjusted(travel.raw_beat(center + 4.5));
+                    let head = -travel.adjusted(travel.raw_beat(center - 1.5));
+                    for (after, before) in [
+                        (head.next_down(), tail.next_down()),
+                        (head, tail),
+                        (head.next_up(), tail.next_up()),
+                    ] {
+                        if wave != 0.0 || std::ptr::eq(timing, &warped) {
+                            assert_eq!(
+                                travel.constant_visible_row_cutoffs(after, before),
+                                [None; 2]
+                            );
+                        }
+                        assert_eq!(
+                            travel.visible_row_range_for_distances(after, before),
+                            native_visible_rows(&travel, after, before),
+                            "wave={wave}, center={center}, after={after}, before={before}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn native_visible_rows(
+        travel: &ScrollTravel<'_>,
+        after: f32,
+        before: f32,
+    ) -> Option<(i32, i32)> {
+        let stop_at_row_precision = matches!(
+            travel.raw,
+            RawTravel::ConstantOneRate { .. } | RawTravel::Constant { .. }
+        );
+        let first = find_first_displayed_beat_inner(
+            travel.request.search_beat,
+            after,
+            travel.request.note_count_stats,
+            |beat| travel.adjusted(travel.raw_beat(beat)) < -after,
+            stop_at_row_precision,
+        )
+        .map(beat_to_note_row)?;
+        let last = find_last_displayed_beat_inner(
+            travel.request.search_beat,
+            before,
+            travel.displayed_speed_percent,
+            |beat| {
+                let (y, before_peak) = travel.adjusted_with_peak(travel.raw_beat(beat));
+                let boomerang = travel.request.accel.boomerang != 0.0;
+                (!boomerang || before_peak) && y > before
+            },
+            stop_at_row_precision,
+        )
+        .map(beat_to_note_row)?;
+        Some((first, last.max(first)))
+    }
+
+    #[test]
+    fn linear_row_boundaries_fall_back_to_native_rounding() {
+        let timing = timing();
+        for center in [0.0, -4.0, 192.0, 1024.0, 32_768.0, 65_536.0] {
+            let travel = scroll_travel(request(&timing, ScrollSpeedSetting::XMod(1.0), center));
+            let cutoff = center + 120.5 / 48.0;
+            let distance = travel.adjusted(travel.raw_beat(cutoff));
+            for before in [distance.next_down(), distance, distance.next_up()] {
+                assert_eq!(travel.linear_visible_rows(64.0, before)[1], None);
+                assert_eq!(
+                    travel.visible_row_range_for_distances(64.0, before),
+                    native_visible_rows(&travel, 64.0, before),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn zero_scroll_lead_in_preserves_visible_future_rows() {
         let timing = TimingData::from_segments(
             0.0,
@@ -2365,10 +2985,68 @@ mod tests {
         );
         let mut request = request(&timing, ScrollSpeedSetting::XMod(1.0), -12.0);
         request.draw_distance_before_targets = 120.0;
-        let range = scroll_travel(request)
+        let travel = scroll_travel(request);
+        assert_eq!(travel.linear_visible_rows(64.0, 120.0), [None; 2]);
+        let range = travel
             .visible_row_range()
             .expect("finite lead-in range");
         assert!(range.1 >= beat_to_note_row(4.0), "range={range:?}");
+    }
+
+    #[test]
+    fn slow_speed_range_limits_heads_and_preserves_crossing_holds() {
+        for ratio in [0.1, 0.75] {
+            let timing = TimingData::from_segments(
+                0.0,
+                0.0,
+                &TimingSegments {
+                    bpms: vec![(0.0, 120.0)],
+                    speeds: vec![SpeedSegment {
+                        beat: 0.0,
+                        ratio,
+                        delay: 0.0,
+                        unit: SpeedUnit::Beats,
+                    }],
+                    ..TimingSegments::default()
+                },
+                &[],
+            );
+            let mut request = request(&timing, ScrollSpeedSetting::XMod(1.0), 96.35323);
+            request.draw_distance_before_targets = 6000.0;
+            let travel = scroll_travel(request);
+            let range = travel
+                .visible_row_range()
+                .expect("finite native row range");
+            let notes = vec![note(112.0), hold(112.25, 113.0), hold(113.5, 114.0)];
+            let note_itg_rows: Vec<_> = notes
+                .iter()
+                .map(|note| beat_to_note_row(note.beat))
+                .collect();
+            let note_indices = [0usize, 1, 2];
+            let note_bounds = lane_window_bounds_by_note_row_from_cursor(
+                &note_itg_rows,
+                &note_indices,
+                Some(range),
+                &mut LaneWindowCursor::default(),
+            )
+            .expect("finite row range");
+            let hold_indices = [1usize, 2];
+            let hold_bounds = lane_hold_window_bounds_by_note_row_from_cursor(
+                &notes,
+                &note_itg_rows,
+                &hold_indices,
+                Some(range),
+                &mut LaneWindowCursor::default(),
+            )
+            .expect("finite row range");
+            if ratio < 0.75 {
+                assert_eq!(&note_indices[note_bounds.0..note_bounds.1], &[0, 1]);
+                assert_eq!(&hold_indices[hold_bounds.0..hold_bounds.1], &[1]);
+            } else {
+                assert_eq!(&note_indices[note_bounds.0..note_bounds.1], &[0, 1, 2]);
+                assert_eq!(&hold_indices[hold_bounds.0..hold_bounds.1], &[1, 2]);
+            }
+        }
     }
 
     #[test]
@@ -2405,6 +3083,33 @@ mod tests {
         assert!(hold_overlaps_visible_window(0, &notes, Some(range)));
         let hold_end = notes[0].hold.as_ref().expect("hold fixture").end_beat;
         assert_near(travel.raw_beat(hold_end), 0.0);
+    }
+
+    #[test]
+    fn lane_projection_scales_move_y_with_the_native_field_zoom() {
+        let timing = timing();
+        let move_y = [-0.25, 0.5];
+        for mini in [-0.1, 0.0, 1.0, 2.0, 3.0] {
+            let field_zoom = 1.0 - mini * 0.5;
+            let mut request = request(&timing, ScrollSpeedSetting::XMod(1.0), 4.0);
+            request.field_zoom = field_zoom;
+            request.lane_move_y = &move_y;
+            let travel = scroll_travel(request);
+            for (column, local_offset) in [-16.0, 32.0].into_iter().enumerate() {
+                let expected_offset = local_offset * field_zoom;
+                assert_near(travel.lane_offset(column), expected_offset);
+                for direction in [-1.0, 1.0] {
+                    let raw = travel.raw_beat(5.0);
+                    let expected = 100.0 + direction * travel.adjusted(raw) + expected_offset;
+                    let y = travel.lane_y(column, 100.0, direction, raw);
+                    assert_near(y, expected);
+                    assert_near(
+                        travel.adjusted_from_screen_y(column, 100.0, direction, y),
+                        travel.adjusted(raw),
+                    );
+                }
+            }
+        }
     }
 
     #[test]

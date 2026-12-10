@@ -1,7 +1,7 @@
 use crate::ini::borrowed_ini_sections;
 use crate::runtime::palette_path;
-use deadlib_present::color::Color;
-use deadsync_theme::color::{JudgmentColorRole, JudgmentPalette, JudgmentPalettePreset};
+use deadlib_render_core::color::Color;
+use deadsync_core::color::{JudgmentColorRole, JudgmentPalette, JudgmentPalettePreset};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -138,7 +138,7 @@ impl JudgmentPaletteCatalog {
             Ok(content) => Self::from_ini(&content, built_in),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::new(built_in),
             Err(error) => {
-                log::warn!(
+                deadlib_log::warn!(
                     "failed to load judgment palettes from '{}': {error}",
                     path.display()
                 );

@@ -1,7 +1,8 @@
 use crate::act;
 use crate::color;
 use crate::views::ScoreInfo;
-use deadlib_assets::AssetManager;
+use deadlib_assets::AssetView;
+use deadlib_hash::xxh64;
 use deadlib_present::actors::{
     Actor, InlineU32Text, SharedActorFrameScratch, SizeSpec, TextContent,
 };
@@ -14,11 +15,9 @@ use deadsync_noteskin::{NUM_QUANTIZATIONS, Quantization};
 use deadsync_profile as profile_data;
 use deadsync_score::ColumnJudgments;
 use deadsync_theme::color::{JudgmentColorRole as Role, JudgmentPalette};
-use image::{Rgba, RgbaImage};
+use deadlib_image::{Rgba, RgbaImage};
 use std::cell::RefCell;
-use std::hash::Hasher;
 use std::sync::Arc;
-use twox_hash::XxHash64;
 
 use super::utils::{arrow_breakdown_rgba, pane3_origin_x};
 
@@ -102,9 +101,7 @@ impl Pane3SolidArrowMaskKey {
 
 #[inline(always)]
 fn pane3_solid_arrow_mask_key(texture_key: &str) -> Pane3SolidArrowMaskKey {
-    let mut hasher = XxHash64::default();
-    hasher.write(texture_key.as_bytes());
-    let hash = hasher.finish();
+    let hash = xxh64(0, texture_key.as_bytes());
     let prefix = PANE3_SOLID_ARROW_MASK_KEY_PREFIX.as_bytes();
     let mut bytes = [0_u8; 64];
     bytes[..prefix.len()].copy_from_slice(prefix);
@@ -125,9 +122,7 @@ fn pane3_solid_arrow_texture(texture_key: &str) -> Arc<str> {
         return key;
     }
 
-    let Ok(src) = deadsync_assets::open_bundled_image(&format!("assets/{texture_key}"))
-        .map(|img| img.to_rgba8())
-    else {
+    let Ok(src) = deadsync_assets::open_bundled_image(&format!("assets/{texture_key}")) else {
         return Arc::from(texture_key);
     };
 
@@ -371,7 +366,7 @@ pub fn build_column_judgments_pane(
     score_info: &ScoreInfo,
     controller: profile_data::PlayerSide,
     player_side: profile_data::PlayerSide,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     preview_elapsed: f32,
     arrow_glow_active: bool,
 ) -> Vec<Actor> {
@@ -392,7 +387,7 @@ pub fn build_column_judgments_pane_with_palette(
     score_info: &ScoreInfo,
     controller: profile_data::PlayerSide,
     player_side: profile_data::PlayerSide,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     preview_elapsed: f32,
     arrow_glow_active: bool,
     palette: JudgmentPalette,
@@ -413,7 +408,7 @@ fn build_column_judgments_pane_from_inputs(
     inputs: ColumnPaneInputs<'_>,
     controller: profile_data::PlayerSide,
     player_side: profile_data::PlayerSide,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     preview_elapsed: f32,
     arrow_glow_active: bool,
     palette: JudgmentPalette,
@@ -438,7 +433,7 @@ fn push_column_judgments_pane_from_inputs(
     inputs: ColumnPaneInputs<'_>,
     controller: profile_data::PlayerSide,
     player_side: profile_data::PlayerSide,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     preview_elapsed: f32,
     arrow_glow_active: bool,
     palette: JudgmentPalette,
@@ -872,7 +867,7 @@ pub(crate) fn push_cached_column_judgments_pane_with_palette(
     score_info: &ScoreInfo,
     controller: profile_data::PlayerSide,
     player_side: profile_data::PlayerSide,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     preview_elapsed: f32,
     arrow_glow_active: bool,
     palette: JudgmentPalette,
@@ -897,7 +892,7 @@ fn push_cached_column_judgments_pane_from_inputs(
     inputs: ColumnPaneInputs<'_>,
     controller: profile_data::PlayerSide,
     player_side: profile_data::PlayerSide,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     preview_elapsed: f32,
     arrow_glow_active: bool,
     palette: JudgmentPalette,

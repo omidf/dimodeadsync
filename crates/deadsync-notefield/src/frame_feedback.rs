@@ -1,10 +1,12 @@
-use crate::transforms::move_col_extra;
+use crate::field_frame::PreparedLaneEffects;
 use crate::explosions::{ExplosionComposeRequest, ExplosionRotation, compose_explosion_layers};
 use crate::{
-    ColumnFeedbackRequest, ModelMeshCache, NoteXParams, NotefieldComposeRequest, PreparedNotefield,
+    ColumnFeedbackRequest, ModelMeshCache, NotefieldComposeRequest, PreparedNotefield,
     ReceptorDrawRequest, ReceptorPress, compose_column_feedback, compose_receptor_draws,
-    gameplay_visual_effect_params, receptor_row_center, visual_confusion_rotation_deg,
+    receptor_row_center,
 };
+#[cfg(test)]
+use crate::{gameplay_visual_effect_params, visual_confusion_rotation_deg};
 #[cfg(test)]
 use deadlib_present::actors::FlatSprite;
 use deadlib_present::actors::{FlatDraw, SpriteSource};
@@ -12,7 +14,7 @@ use deadsync_core::input::MAX_COLS;
 use deadsync_core::note::NoteType;
 use deadsync_gameplay::{
     ActiveColumnFlash, ActiveHold, ActiveMineExplosion, ActiveTapExplosion, ColumnCue,
-    hold_explosion_active,
+    GameplayProfileData, GameplayRuntimeState, hold_explosion_active,
 };
 use deadsync_noteskin::{HoldEmitter, NoteskinSlot, actor::MAX_HOLD_FLASHES};
 #[cfg(test)]
@@ -43,7 +45,7 @@ pub struct NotefieldLaneFeedback<'a> {
     pub hold_emitter: HoldEmitterState,
 }
 
-/// Song-lifetime presentation state. Fixed storage, no allocations or asset
+/// Song-lifetime hold feedback state. Fixed storage, no allocations or asset
 /// work; even after a long frame, update visits at most MAX_HOLD_FLASHES slots.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HoldEmitterState {
@@ -114,8 +116,7 @@ impl HoldEmitterState {
 
 /// Borrowed per-frame feedback emitted around the receptor row.
 ///
-/// The concrete theme prepares this view from gameplay state; canonical
-/// notefield code owns actor selection, placement, animation, and ordering.
+/// The field compositor prepares this view from the current gameplay state.
 #[derive(Clone, Copy, Debug)]
 pub struct NotefieldFeedbackFrameView<'a> {
     /// Cue columns use chart-global column indices.
@@ -140,6 +141,80 @@ pub struct NotefieldFeedbackFrameView<'a> {
     pub countdown_text_slot: u8,
 }
 
+impl<'a> NotefieldFeedbackFrameView<'a> {
+    pub(crate) fn from_gameplay<P: GameplayProfileData, O, C, D, S>(
+        game: &'a GameplayRuntimeState<P, O, C, D>,
+        request: &NotefieldComposeRequest<'_, S>,
+        prepared: &PreparedNotefield<'_, S>,
+        hold_emitters: &mut [HoldEmitterState; MAX_COLS],
+        countdown_font: &'static str,
+        countdown_text_slot: u8,
+    ) -> Self {
+        let player = request.geometry.player_idx;
+        let settings = &request.settings;
+        let skins = &request.noteskin;
+        let col_start = prepared.frame_plan.col_start;
+        let num_cols = prepared.frame_plan.num_cols;
+        Self {
+            column_cues: settings.column_cues.then(|| game.column_cues(player)),
+            column_cue_cursor: settings.column_cues.then(|| game.column_cue_cursor(player)),
+            crossover_cues: settings.crossover_cues.then(|| game.crossover_cues(player)),
+            crossover_cue_entries: settings
+                .crossover_cues
+                .then(|| game.crossover_cue_entries(player)),
+            crossover_cue_cursor: settings
+                .crossover_cues
+                .then(|| game.crossover_cue_cursor(player)),
+            column_flashes: settings
+                .column_flash
+                .then(|| game.column_flashes_for_columns(col_start, num_cols)),
+            tap_explosions: skins
+                .tap_explosion
+                .is_some()
+                .then(|| game.tap_explosions_for_columns(col_start, num_cols)),
+            mine_explosions: skins
+                .mine
+                .or(skins.base)
+                .is_some_and(|skin| skin.mine_hit_explosion.is_some())
+                .then(|| game.mine_explosions_for_columns(col_start, num_cols)),
+            lanes: std::array::from_fn(|local_col| {
+                if local_col >= num_cols {
+                    return NotefieldLaneFeedback::default();
+                }
+                let col = col_start + local_col;
+                let active_hold = game.active_hold_for_render(col);
+                let showing = active_hold
+                    .filter(|active| {
+                        request.chart.notes.get(active.note_index).is_some_and(|note| {
+                            hold_explosion_active(Some(active), prepared.current_beat, note.beat)
+                        })
+                    })
+                    .map(|active| matches!(active.note_type, NoteType::Roll));
+                let hold_emitter = &mut hold_emitters[local_col];
+                let emitter = skins.tap_explosion.and_then(|skin| {
+                    skin.hold_visuals_for_col(local_col, showing.unwrap_or(hold_emitter.is_roll))
+                        .emitter
+                        .as_ref()
+                });
+                hold_emitter.update(request.visual.elapsed_screen_s, showing, emitter);
+                let (receptor_bop_zoom, receptor_press_visual) = if settings.hide_targets {
+                    (0.0, None)
+                } else {
+                    (game.receptor_bop_zoom(col), game.receptor_glow_visual_for_col(col))
+                };
+                NotefieldLaneFeedback {
+                    active_hold,
+                    hold_emitter: *hold_emitter,
+                    receptor_bop_zoom,
+                    receptor_press_visual,
+                }
+            }),
+            countdown_font,
+            countdown_text_slot,
+        }
+    }
+}
+
 /// Compose cues/flashes, receptor targets and feedback, then tap and mine
 /// explosions in the canonical field ordering.
 #[allow(clippy::too_many_arguments)]
@@ -150,8 +225,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
     frame: &NotefieldFeedbackFrameView<'_>,
-    lane_move_y_offsets: &[f32],
-    lane_tipsy_offsets: &[f32],
+    lane_effects: &[PreparedLaneEffects],
     sprite_source: &F,
 ) where
     S: NoteskinSlot,
@@ -161,6 +235,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
         return;
     };
     let options = &request.options;
+    let settings = &request.settings;
     let frame_plan = prepared.frame_plan;
     let col_start = frame_plan.col_start;
     let num_cols = frame_plan.num_cols;
@@ -185,7 +260,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
             // The regular cue countdown is independent of the crossover-only
             // profile toggle.
             regular_countdown: true,
-            crossover_countdown: options.frame_features.crossover_countdown,
+            crossover_countdown: settings.crossover_countdown,
             current_music_time: prepared.current_time_s,
             current_screen_time: elapsed_screen,
             music_rate: request.chart.music_rate,
@@ -207,25 +282,26 @@ pub(crate) fn compose_notefield_feedback<S, F>(
 
     let receptor = notes.receptor;
     let tap_explosion = notes.tap_explosion;
-    let col_offsets = notes.col_offsets;
+    let col_offsets = notes.unzoomed_col_offsets;
     let invert_distances = notes.invert_distances;
     let tornado_bounds = notes.tornado_bounds;
     let beat_factor = notes.beat_factor;
     let mut lane_base_zooms = [0.0; MAX_COLS];
+    let mut lane_spline_zooms = [[1.0; 3]; MAX_COLS];
     let mut lane_rotations = [0.0; MAX_COLS];
     let mut lane_rotations_x = [0.0; MAX_COLS];
     let mut lane_rotations_y = [0.0; MAX_COLS];
     let mut lane_centers = [[0.0; 2]; MAX_COLS];
     let mut lane_zooms = [0.0; MAX_COLS];
     let mut lane_depths = [0.0; MAX_COLS];
-    let targets_enabled = !options.hide_targets
+    let targets_enabled = !settings.hide_targets
         && prepared.receptor_alphas[..num_cols]
             .iter()
             .any(|alpha| *alpha > f32::EPSILON);
     let lane_work_mask = feedback_lane_work_mask(
         num_cols,
         targets_enabled,
-        options.hold_explosion_enabled,
+        settings.hold_explosion_enabled,
         tap_explosion.is_some(),
         notes.mine.mine_hit_explosion.is_some(),
         &frame.lanes,
@@ -254,114 +330,92 @@ pub(crate) fn compose_notefield_feedback<S, F>(
             continue;
         }
         let lane = frame.lanes[local_col];
-        let mut effect = gameplay_visual_effect_params(&visual, local_col);
-        effect.col_x = notes.col_offsets[local_col];
-        effect.tornado_z_bounds = notes.tornado_z_bounds[local_col];
-        let transform_cache = crate::lane_note_transform_cache(current_beat, effect);
+        let effects = &lane_effects[local_col];
+        let transform_cache = effects.transform;
         lane_rotations_x[local_col] = transform_cache.confusion_rotation_x_deg;
         lane_rotations_y[local_col] = transform_cache.confusion_rotation_y_deg;
-        lane_depths[local_col] = move_col_extra(&visual.move_z_cols, local_col)
-            + crate::note_world_z_cached(0.0, notes.note_depth_frame_cache, transform_cache);
-        let spline = prepared.column_position_splines[local_col];
-        let spline_z = prepared.column_spline_receptors[local_col][2] * field_zoom;
-        lane_depths[local_col] = if spline.enabled && spline.absolute {
+        lane_depths[local_col] = crate::transforms::note_world_z_with_field_zoom(
+            0.0,
+            field_zoom,
+            effects.move_z,
+            notes.note_depth_frame_cache,
+            transform_cache,
+        );
+        let splines = prepared.column_splines(local_col);
+        let absolute_position =
+            splines.is_some_and(|lane| lane.position.enabled && lane.position.absolute);
+        let spline_z = splines.map_or(0.0, |lane| lane.receptor[2]) * field_zoom;
+        lane_depths[local_col] = if absolute_position {
             spline_z
         } else {
             lane_depths[local_col] + spline_z
         };
         let base_zoom = crate::visual_arrow_effect_zoom_cached(0.0, transform_cache, 1.0);
-        let zoom_spline = prepared.column_zoom_splines[local_col];
-        lane_base_zooms[local_col] = prepared.spline_receptor_zoom(local_col, base_zoom);
-        let effect_zoom = if zoom_spline.enabled {
+        let (base_zoom_with_spline, spline_zoom) = crate::compose::split_spline_zoom(
+            prepared.spline_receptor_zoom_xyz(local_col, base_zoom),
+        );
+        lane_spline_zooms[local_col] = spline_zoom;
+        lane_base_zooms[local_col] = base_zoom_with_spline;
+        let effect_zoom = if splines.is_some_and(|lane| lane.zoom.enabled) {
             lane_base_zooms[local_col]
         } else {
             (base_zoom
                 + request
                     .song_lua
                     .note_hides
-                    .zoom_offset(local_col, current_beat))
+                    .map_or(0.0, |hides| hides.zoom_offset(local_col, current_beat)))
                 * prepared.column_zooms[local_col]
         };
         lane_zooms[local_col] = effect_zoom;
         let hidden = effect_zoom.abs() <= f32::EPSILON;
-        let confusion_rotation_deg = visual_confusion_rotation_deg(current_beat, effect)
-            + prepared.column_rotations_deg[local_col];
+        let [rx, ry, confusion_rotation_deg] = prepared.spline_rotation(local_col, None, [
+            lane_rotations_x[local_col],
+            lane_rotations_y[local_col],
+            transform_cache.receptor_rotation_z_deg + prepared.column_rotations_deg[local_col],
+        ]);
+        lane_rotations_x[local_col] = rx;
+        lane_rotations_y[local_col] = ry;
         lane_rotations[local_col] = confusion_rotation_deg;
-        let mut center = receptor_row_center(
-            field.playfield_center_x,
-            local_col,
-            receptor_y,
-            beat_factor,
-            prepared.arrow_effect_time_s,
-            &col_offsets[..num_cols],
-            &invert_distances[..num_cols],
-            &tornado_bounds[..num_cols],
-            &notes.tornado_lane_caches[..num_cols],
-            &notes.move_x_offsets[..num_cols],
-            lane_move_y_offsets[local_col],
-            NoteXParams {
-                screen_height: request.geometry.screen_height,
-                tornado: visual.tornado,
-                tornado_period: visual.tornado_period,
-                tornado_offset: visual.tornado_offset,
-                bounce: visual.bounce,
-                sawtooth: visual.sawtooth,
-                sawtooth_period: visual.sawtooth_period,
-                bounce_period: visual.bounce_period,
-                bounce_offset: visual.bounce_offset,
-                drunk: visual.drunk,
-                drunk_offset: visual.drunk_offset,
-                drunk_speed: visual.drunk_speed,
-                drunk_period: visual.drunk_period,
-                cosecant: visual.cosecant,
-                bumpy_x: visual.bumpy_x,
-                bumpy_x_offset: visual.bumpy_x_offset,
-                bumpy_x_period: visual.bumpy_x_period,
-                tan_bumpy_x: visual.tan_bumpy_x,
-                tan_bumpy_x_offset: visual.tan_bumpy_x_offset,
-                tan_bumpy_x_period: visual.tan_bumpy_x_period,
-                tan_drunk: visual.tan_drunk,
-                tan_drunk_offset: visual.tan_drunk_offset,
-                tan_drunk_speed: visual.tan_drunk_speed,
-                tan_drunk_period: visual.tan_drunk_period,
-                flip: visual.flip,
-                invert: visual.invert,
-                beat: visual.beat,
-                beat_period: visual.beat_period,
-                parabola_x: visual.parabola_x,
-                attenuate_x: visual.attenuate_x,
-                square: visual.square,
-                digital: visual.digital,
-                zigzag: visual.zigzag,
-                zigzag_offset: visual.zigzag_offset,
-                zigzag_period: visual.zigzag_period,
-                square_offset: visual.square_offset,
-                digital_offset: visual.digital_offset,
-                digital_steps: visual.digital_steps,
-                square_period: visual.square_period,
-                digital_period: visual.digital_period,
-                xmode: visual.xmode,
-                player_p2: matches!(request.placement, crate::FieldPlacement::P2),
-                double_style: request.geometry.double_style,
-            },
-            notes.tiny_spacing_scale,
-            lane_tipsy_offsets[local_col],
-        );
-        center[0] += prepared.column_x_offsets[local_col];
+        let mut center = if let Some(offsets) = &notes.static_note_x_offsets {
+            [
+                0.0 + offsets[local_col],
+                receptor_y + effects.move_y + effects.tipsy_y,
+            ]
+        } else {
+            receptor_row_center(
+                0.0,
+                local_col,
+                receptor_y,
+                beat_factor,
+                prepared.arrow_effect_time_s,
+                &col_offsets[..num_cols],
+                &invert_distances[..num_cols],
+                &tornado_bounds[..num_cols],
+                &notes.tornado_lane_caches[..num_cols],
+                &notes.move_x_offsets[..num_cols],
+                effects.move_y,
+                notes.note_x_params,
+                notes.tiny_spacing_scale,
+                effects.tipsy_y,
+            )
+        };
+        center[0] = field.playfield_center_x
+            + center[0] * field_zoom
+            + prepared.column_x_offsets[local_col];
         center[1] += crate::transforms::beat_wave_offset(
             0.0,
             notes.beat_y_factor,
             visual.beat_y,
             visual.beat_y_period,
         );
-        if spline.enabled && spline.absolute {
+        if let Some(lane) = splines.filter(|_| absolute_position) {
             center = [
-                field.playfield_center_x + prepared.column_spline_receptors[local_col][0] * field_zoom,
+                field.playfield_center_x + lane.receptor[0] * field_zoom,
                 receptor_y,
             ];
         }
         lane_centers[local_col] = center;
-        let hold_slot = if hidden || !options.hold_explosion_enabled {
+        let hold_slot = if hidden || !settings.hold_explosion_enabled {
             None
         } else {
             lane.active_hold.and_then(|active| {
@@ -433,10 +487,11 @@ pub(crate) fn compose_notefield_feedback<S, F>(
                     hold_slot,
                     center,
                     hidden,
-                    hide_targets: options.hide_targets,
+                    hide_targets: settings.hide_targets,
                     reverse: field.column_reverse_percent[local_col] > 0.5,
                     bop_zoom: lane.receptor_bop_zoom,
                     effect_zoom,
+                    spline_zoom,
                     confusion_rotation_deg,
                     elapsed: elapsed_screen,
                     beat: current_beat,
@@ -455,7 +510,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
             );
         }
         if !hidden
-            && options.hold_explosion_enabled
+            && settings.hold_explosion_enabled
             && let Some(emitter) = tap_explosion.and_then(|skin| {
                 skin.hold_visuals_for_col(local_col, lane.hold_emitter.is_roll)
                     .emitter
@@ -477,6 +532,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
                         center,
                         field_zoom,
                         effect_zoom,
+                        spline_zoom,
                         rotation_x_deg: lane_rotations_x[local_col],
                         rotation_y_deg: lane_rotations_y[local_col],
                         rotation: ExplosionRotation::Tap {
@@ -531,6 +587,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
                     center,
                     field_zoom,
                     effect_zoom: lane_zooms[local_col],
+                    spline_zoom: lane_spline_zooms[local_col],
                     rotation_x_deg: lane_rotations_x[local_col],
                     rotation_y_deg: lane_rotations_y[local_col],
                     rotation: ExplosionRotation::Tap {
@@ -573,6 +630,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
                     center: lane_centers[local_col],
                     field_zoom,
                     effect_zoom: lane_base_zooms[local_col],
+                    spline_zoom: lane_spline_zooms[local_col],
                     rotation_x_deg: lane_rotations_x[local_col],
                     rotation_y_deg: lane_rotations_y[local_col],
                     rotation: ExplosionRotation::Mine,
@@ -639,9 +697,9 @@ mod tests {
     use super::*;
     use crate::visual_arrow_effect_zoom;
     use crate::{
-        ErrorBarModes, FieldPlacement, LayoutMiniIndicatorPosition, MeasureLineMode,
-        NotefieldChartView, NotefieldFrameFeatures, NotefieldGeometry, NotefieldNoteskinView,
-        NotefieldOptions, NotefieldSongLuaView, NotefieldVisualState, ProxyCaptureRequests,
+        ErrorBarModes, FieldPlacement, LayoutMiniIndicatorPosition,
+        NotefieldChartView, NotefieldGeometry, NotefieldNoteskinView, NotefieldOptions,
+        NotefieldSettings, NotefieldSongLuaView, NotefieldVisualState, ProxyCaptureRequests,
         ViewOverride, ZmodLayoutParams, prepare_notefield,
     };
     use deadlib_present::actors::SpriteSource;
@@ -658,7 +716,7 @@ mod tests {
     use deadsync_rules::note::Note;
     use deadsync_rules::scroll::ScrollSpeedSetting;
     use deadsync_rules::timing::TimingData;
-    use deadsync_theme::{
+    use deadsync_core::hud_style::{
         ColumnCueStyle, ColumnFlashLayoutStyle, ColumnFlashStyle, ComboFeedbackStyle,
         CounterHudStyle, ErrorBarLayers, ErrorBarPalette, ErrorBarStyle, JudgmentFeedbackStyle,
         MiniIndicatorStyle, NotefieldHudStyle,
@@ -674,17 +732,8 @@ mod tests {
         frame: &NotefieldFeedbackFrameView<'_>,
         sprite_source: &impl Fn(&TestSlot) -> SpriteSource,
     ) {
-        let mut move_y = [0.0; MAX_COLS];
-        let mut tipsy = [0.0; MAX_COLS];
-        crate::fill_gameplay_lane_effects(
-            &request.visual.visual,
-            prepared.arrow_effect_time_s,
-            prepared.frame_plan.num_cols,
-            &mut [crate::VisualEffectParams::default(); MAX_COLS],
-            &mut [0.0; MAX_COLS],
-            &mut tipsy,
-            &mut move_y,
-        );
+        let Some(notes) = prepared.notes.as_ref() else { return; };
+        let lanes = crate::field_frame::prepare_lane_effects(request, prepared, notes);
         super::compose_notefield_feedback(
             draws,
             hud_draws,
@@ -692,8 +741,7 @@ mod tests {
             request,
             prepared,
             frame,
-            &move_y,
-            &tipsy,
+            &lanes,
             sprite_source,
         );
     }
@@ -702,6 +750,8 @@ mod tests {
     struct TestSlot {
         def: SpriteDefinition,
         key: Arc<str>,
+        actor: Option<Arc<()>>,
+        model: Option<ModelMesh>,
     }
 
     impl TestSlot {
@@ -712,6 +762,8 @@ mod tests {
                     ..SpriteDefinition::default()
                 },
                 key: key.into(),
+                actor: None,
+                model: None,
             }
         }
     }
@@ -730,7 +782,15 @@ mod tests {
         }
 
         fn model(&self) -> Option<&ModelMesh> {
-            None
+            self.model.as_ref()
+        }
+
+        fn fixed_model_draw(&self) -> Option<ModelDrawState> {
+            self.model.as_ref().map(|_| ModelDrawState::default())
+        }
+
+        fn model_actor_id(&self) -> Option<usize> {
+            self.actor.as_ref().map(|actor| Arc::as_ptr(actor) as usize)
         }
 
         fn base_rot_sin_cos(&self) -> [f32; 2] {
@@ -827,13 +887,137 @@ mod tests {
             hold: HoldVisuals::default(),
             roll: HoldVisuals::default(),
             custom_parts: Default::default(),
-            part_animation_is_beat_based: [false; deadsync_noteskin::NOTE_ANIM_PART_COUNT],
             note_display_metrics: NoteDisplayMetrics::default(),
+        }
+    }
+
+    #[test]
+    fn prepared_note_layers_match_direct_choices_and_keep_model_boundaries() {
+        use crate::note_layers::{PreparedTapColumn, TapLayers, select_tap_layers};
+        use crate::ModelMeshCache;
+        use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteAnimPart};
+
+        let mut skin = noteskin();
+        skin.notes = (0..2 * NUM_QUANTIZATIONS)
+            .map(|i| TestSlot::new(format!("slot{i}")))
+            .collect();
+        let actor = Arc::new(());
+        let materials = ["mesh1", "mesh2"].map(|key| TestSlot {
+            actor: Some(Arc::clone(&actor)),
+            ..TestSlot::new(key)
+        });
+        skin.note_layers = vec![Arc::from(materials.clone())];
+        skin.lift_note_layers = vec![Arc::from([TestSlot::new("lift")])];
+        skin.hold_columns[0].head_active_layers = Some(Arc::from(materials.clone()));
+        skin.hold_columns[1].head_inactive = Some(TestSlot::new("single-head"));
+        skin.roll.head_inactive = Some(TestSlot::new("roll"));
+        skin.mine_layers = vec![Arc::from([
+            TestSlot::new("gradient-placeholder"),
+            materials[0].clone(),
+            materials[1].clone(),
+            TestSlot::new("mine-frame"),
+        ])];
+        skin.note_display_metrics.draw_hold_head_for_taps_on_same_row = true;
+        skin.note_display_metrics.draw_roll_head_for_taps_on_same_row = true;
+
+        for hold_priority in [true, false] {
+            skin.note_display_metrics.tap_hold_roll_on_row_means_hold = hold_priority;
+            let cache = ModelMeshCache::for_noteskins([Some(&skin), None, None, None]);
+            let plan = cache.note_layer_plan(&skin).unwrap();
+            let mines = &skin.mine_layers[0];
+            let bindings = plan.bindings_for(mines).unwrap();
+            let tail = plan.bindings_for(&mines[1..]).unwrap();
+            assert_eq!(bindings.groups, &[1, 3, 4]);
+            assert_eq!(tail.groups, &[2, 3]);
+            for (i, slot) in mines.iter().enumerate() {
+                assert_eq!(bindings.slot(i), cache.slot_cache_index(slot));
+                if i > 0 {
+                    assert_eq!(tail.slot(i - 1), bindings.slot(i));
+                }
+            }
+            for column in 0..2 {
+                let lane = plan.column(column);
+                assert!(lane.unwrap().uses_row_flags());
+                for kind in [NoteType::Tap, NoteType::Lift, NoteType::Fake] {
+                    for quant in 0..=NUM_QUANTIZATIONS as u8 {
+                        for flags in 0..4 {
+                            let warmed = select_tap_layers(
+                                &skin, Some(&plan), lane, column, kind, quant, flags,
+                            );
+                            let direct = select_tap_layers(
+                                &skin, None, None, column, kind, quant, flags,
+                            );
+                            match (warmed, direct) {
+                                (Some(warmed), Some(direct)) => {
+                                    assert_eq!(warmed.part, direct.part);
+                                    match (warmed.layers, direct.layers) {
+                                        (TapLayers::Layers(a), TapLayers::Layers(b)) => {
+                                            assert!(std::ptr::eq(a, b));
+                                            if quant < NUM_QUANTIZATIONS as u8 {
+                                                let bindings = warmed.bindings.unwrap();
+                                                for (i, slot) in a.iter().enumerate() {
+                                                    assert_eq!(bindings.slot(i), cache.slot_cache_index(slot));
+                                                }
+                                            }
+                                        }
+                                        (TapLayers::Slot(a), TapLayers::Slot(b))
+                                        | (TapLayers::HeadSlot(a), TapLayers::HeadSlot(b)) => {
+                                            assert!(std::ptr::eq(a, b));
+                                            if quant < NUM_QUANTIZATIONS as u8 {
+                                                assert_eq!(warmed.slot_index, cache.slot_cache_index(a));
+                                            }
+                                        }
+                                        _ => panic!("different draw paths"),
+                                    }
+                                }
+                                (None, None) => {}
+                                _ => panic!("different note eligibility"),
+                            }
+                        }
+                    }
+                }
+            }
+            let head = select_tap_layers(&skin, Some(&plan), plan.column(0), 0, NoteType::Lift, 0, 1)
+                .unwrap();
+            assert_eq!(head.part, NoteAnimPart::HoldHead);
+            assert_eq!(head.bindings.unwrap().groups, &[2]);
+        }
+
+        skin.note_display_metrics.draw_hold_head_for_taps_on_same_row = false;
+        skin.note_display_metrics.draw_roll_head_for_taps_on_same_row = false;
+        skin.lift_note_layers.clear();
+        skin.note_layers = (0..2 * NUM_QUANTIZATIONS)
+            .map(|i| Arc::from([TestSlot::new(format!("layer{i}"))]))
+            .collect();
+        let cache = ModelMeshCache::for_noteskins([Some(&skin), None, None, None]);
+        let plan = cache.note_layer_plan(&skin).unwrap();
+        let lane = plan.column(1).unwrap();
+        assert!(matches!(lane, PreparedTapColumn::SingleLayers { .. }));
+        assert!(!lane.uses_row_flags());
+        for (kind, part) in [
+            (NoteType::Tap, NoteAnimPart::Tap),
+            (NoteType::Lift, NoteAnimPart::Lift),
+            (NoteType::Fake, NoteAnimPart::Fake),
+        ] {
+            for quant in 0..NUM_QUANTIZATIONS {
+                let selected =
+                    select_tap_layers(&skin, Some(&plan), Some(lane), 1, kind, quant as u8, 0)
+                        .unwrap();
+                let TapLayers::Layers(slots) = selected.layers else {
+                    panic!("expected a layered note");
+                };
+                assert!(std::ptr::eq(slots, skin.note_layers[NUM_QUANTIZATIONS + quant].as_ref()));
+                assert_eq!(selected.part, part);
+                let bindings = selected.bindings.unwrap();
+                assert!(bindings.groups.is_empty());
+                assert_eq!(bindings.slot(0), cache.slot_cache_index(&slots[0]));
+            }
         }
     }
 
     fn style() -> NotefieldHudStyle {
         NotefieldHudStyle {
+            field_feedback: None,
             judgment_normal_y: -30.0,
             judgment_reverse_y: 30.0,
             combo_normal_y: 30.0,
@@ -1035,19 +1219,9 @@ mod tests {
 
     fn options() -> NotefieldOptions {
         NotefieldOptions {
-            mine_size_scale: 1.0,
-            frame_features: NotefieldFrameFeatures {
-                measure_line_mode: MeasureLineMode::Off,
-                measure_cues: false,
-                column_cues: true,
-                crossover_cues: false,
-                crossover_countdown: false,
-                column_flash: true,
-                error_bar: false,
-                error_bar_text: false,
-                combo_visible: false,
-            },
-            notefield_offset: [0.0; 2],
+            error_bar: false,
+            error_bar_text: false,
+            combo_visible: false,
             judgment_offset: [0.0; 2],
             combo_offset: [0.0; 2],
             error_bar_offset: [0.0; 2],
@@ -1063,11 +1237,8 @@ mod tests {
             },
             has_judgment_texture: false,
             error_bar_up: false,
-            fallback_mini_percent: 0.0,
             column_flash_compact: false,
             column_flash_dimmed: false,
-            hide_targets: false,
-            hold_explosion_enabled: true,
             hide_combo_explosions: false,
             judgment_back: false,
             show_fa_plus_window: false,
@@ -1094,6 +1265,126 @@ mod tests {
             mini_indicator_position: LayoutMiniIndicatorPosition::Default,
             mini_indicator_zoom: 1.0,
             counter_left: false,
+        }
+    }
+
+    #[test]
+    fn retained_lane_layout_matches_fresh_layout_across_input_changes() {
+        use crate::compose::{NotefieldLayoutCache, prepare_notefield_cached};
+        use deadsync_gameplay::{
+            SongLuaColumnOffsetWindowRuntime, SongLuaColumnTransformTarget, SongLuaEase,
+        };
+
+        let base = noteskin();
+        let mut replacement = noteskin();
+        // The supplied zero column differs from a missing column's fallback.
+        replacement.column_xs = vec![0];
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let offsets = [SongLuaColumnOffsetWindowRuntime {
+            target: SongLuaColumnTransformTarget::OffsetY,
+            column: 0,
+            start_second: 0.0,
+            end_second: 1.0,
+            sustain_end_second: 2.0,
+            from_y: 10.0,
+            to_y: 58.0,
+            easing: SongLuaEase::Linear,
+            opt1: None,
+            opt2: None,
+        }];
+        let mut request = request(&base, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        let mut cache = NotefieldLayoutCache::default();
+        let mut compare = |request: &NotefieldComposeRequest<'_, TestSlot>| {
+            let expected = prepare_notefield(request).unwrap();
+            for _ in 0..2 {
+                let actual = prepare_notefield_cached(request, Some(&mut cache)).unwrap();
+                assert_eq!(actual.field, expected.field);
+                let actual_notes = actual.notes.unwrap();
+                let expected_notes = expected.notes.as_ref().unwrap();
+                assert_eq!(actual_notes.col_offsets, expected_notes.col_offsets);
+                assert_eq!(
+                    actual_notes.measure_column_xs,
+                    expected_notes.measure_column_xs
+                );
+                assert_eq!(
+                    actual_notes
+                        .static_note_x_offsets
+                        .map(|offsets| offsets.map(f32::to_bits)),
+                    expected_notes
+                        .static_note_x_offsets
+                        .map(|offsets| offsets.map(f32::to_bits)),
+                );
+            }
+            expected.field
+        };
+
+        let normal = compare(&request);
+        request.visual.scroll.reverse = 1.0;
+        request.geometry.column_dirs.fill(-1.0);
+        assert_ne!(
+            compare(&request).column_receptor_ys,
+            normal.column_receptor_ys
+        );
+        request.view.field_zoom = Some(0.0075);
+        request.geometry.screen_width = 854.0;
+        request.geometry.screen_center_x = 427.0;
+        request.geometry.screen_center_y = 300.0;
+        request.options.combo_offset = [3.0, 11.0];
+        compare(&request);
+
+        request.view.field_zoom = Some(0.75);
+        request.noteskin.base = Some(&replacement);
+        request.visual.spacing_multiplier = 1.25;
+        request.visual.visual.flip = 0.5;
+        request.visual.visual.invert = 1.0;
+        request.visual.visual.tiny = 0.25;
+        request.visual.visual.move_x_cols[0] = 0.3;
+        let static_layout = compare(&request);
+        request.visual.visual.drunk = 0.5;
+        compare(&request);
+        request.visual.visual.drunk = 0.0;
+        request.song_lua.column_offsets = &offsets;
+        let moving = compare(&request);
+        request.chart.visible_music_time_ns = 750_000_000;
+        assert_ne!(
+            compare(&request).column_receptor_ys,
+            moving.column_receptor_ys
+        );
+        request.song_lua.column_offsets = &[];
+        assert_eq!(compare(&request), static_layout);
+    }
+
+    #[test]
+    fn field_uses_the_mine_provider_animation_clock() {
+        use deadsync_noteskin::{NoteAnimPart, NotePartAnimation};
+
+        let base = noteskin();
+        let mut mines = noteskin();
+        mines.note_display_metrics.set_part_animation(
+            NoteAnimPart::Mine,
+            NotePartAnimation {
+                length: 2.0,
+                vivid: true,
+                beat_based: true,
+            },
+        );
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let mut request = request(&base, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.visual.elapsed_screen_s = 5.5;
+        request.chart.visible_beat = 3.25;
+        for (mine_skin, expected_phase) in [(None, 0.5), (Some(&mines), 0.125), (Some(&base), 0.5)] {
+            request.noteskin.mine = mine_skin;
+            let frame = prepare_notefield(&request).unwrap().notes.unwrap();
+            assert_eq!(
+                frame.part_phases[NoteAnimPart::Mine as usize].phase_for_note(0.75),
+                expected_phase,
+            );
+            assert_eq!(
+                frame.part_phases[NoteAnimPart::Tap as usize].phase_for_note(0.75),
+                0.5,
+            );
         }
     }
 
@@ -1181,16 +1472,25 @@ mod tests {
                 tap_explosion: Some(noteskin),
             },
             song_lua: NotefieldSongLuaView {
-                wrapper: glam::Mat4::IDENTITY,
+                wrapper: deadlib_math::Mat4::IDENTITY,
                 wrapper_visible: true,
-                note_hides,
+                player_position: None,
+                note_hides: Some(note_hides),
                 column_offsets: &[],
                 column_splines: &[],
             },
             options: options(),
+            settings: NotefieldSettings {
+                column_cues: true,
+                column_flash: true,
+                hold_explosion_enabled: true,
+                ..NotefieldSettings::default()
+            },
             capture_requests: ProxyCaptureRequests::default(),
+            fast_note_rendering: false,
             edit_measure_text_slot_base: 0,
             arrow_effect_time_s: 0.1,
+            arrow_tipsy_time_s: None,
             music_time_s: 0.1,
         }
     }
@@ -1202,6 +1502,7 @@ mod tests {
             NotefieldHudFrameView, TapJudgmentHudFrame, TapJudgmentSprite, compose_notefield_hud,
         };
         use deadlib_present::actors::{Actor, TextContent};
+        use deadsync_core::hud_style::FieldFeedbackStyle;
         use deadsync_gameplay::JudgmentRenderInfo;
         use deadsync_rules::judgment::{Judgment, TimingWindow};
 
@@ -1218,9 +1519,27 @@ mod tests {
             },
             started_at_screen_s: 0.0,
         };
-        for player_capture in [false, true] {
+        static LABEL_STYLE: FieldFeedbackStyle = FieldFeedbackStyle {
+            judgment_y: [-30.0, 30.0],
+            judgment_centered_add: [-20.0, 20.0],
+            combo_y: [50.0, 0.0],
+            combo_centered_add: [40.0, -30.0],
+            combo_label: "Combo",
+            combo_label_font: "label",
+            combo_artwork: None,
+            combo_label_y: 2.0,
+            combo_number_zoom: 0.9,
+            combo_number_zoom_step: 0.001,
+            combo_number_zoom_limit: 400,
+            combo_label_zoom: 0.65,
+            combo_pulse_duration: 0.05,
+            combo_pulse_scale: 1.2,
+        };
+        for (player_capture, styled) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut req = request(&ns, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
-            req.options.frame_features.combo_visible = true;
+            req.hud_style.field_feedback = styled.then_some(&LABEL_STYLE);
+            req.options.combo_visible = true;
             req.capture_requests.player = player_capture;
             req.capture_requests.direct_combo = !player_capture;
             req.capture_requests.direct_judgment = !player_capture;
@@ -1235,6 +1554,9 @@ mod tests {
                     combo_color: [1.0; 4],
                     font: Some("combo"),
                     number_text_slot: 0,
+                    label_text_slot: 0,
+                    recent_tap_age: Some(0.0),
+                    transform: None,
                 }),
                 error_bar: None,
                 counter: None,
@@ -1247,6 +1569,8 @@ mod tests {
                 judgment: Some(JudgmentHudFrame {
                     tap: Some(TapJudgmentHudFrame {
                         render: &render,
+                        animation: req.options.judgment_animation,
+                        transform: None,
                         sprite: TapJudgmentSprite {
                             source: SpriteSource::Texture("judgment".into()),
                             frame_size: [100.0, 40.0],
@@ -1258,6 +1582,7 @@ mod tests {
                     held_miss_sprite: None,
                     hold_judgments: &[],
                     hold_sprite: None,
+                    hold_style: None,
                 }),
             };
             let mut actors = Vec::new();
@@ -1270,26 +1595,226 @@ mod tests {
                 &frame,
                 &mut CapturedActorScratch::with_capacities(32, 16),
             );
+            let combo_count = 1 + usize::from(styled);
             if player_capture {
                 assert!(draws.is_empty());
                 assert_eq!(result.parts.underlay_actors, 1);
-                assert_eq!(result.parts.combo_actors, 1);
+                assert_eq!(result.parts.combo_actors, combo_count);
                 assert!(matches!(&actors[0], Actor::Text { font, .. } if *font == "widget"));
-                assert!(matches!(&actors[1], Actor::Text { font, .. } if *font == "combo"));
+                if styled {
+                    assert!(
+                        matches!(&actors[1], Actor::Text { content, .. } if content.as_str() == "Combo")
+                    );
+                }
                 assert!(
-                    matches!(&actors[2], Actor::Sprite { source: SpriteSource::Texture(key), .. } if key.as_ref() == "judgment")
+                    matches!(&actors[combo_count], Actor::Text { font, .. } if *font == "combo")
+                );
+                assert!(
+                    matches!(&actors[combo_count + 1], Actor::Sprite { source: SpriteSource::Texture(key), .. } if key.as_ref() == "judgment")
                 );
             } else {
                 assert_eq!(result.parts.underlay_actors, 1);
                 assert_eq!(result.parts.underlay_draws, 0);
-                assert_eq!(result.parts.combo_draws, 1);
+                assert_eq!(result.parts.combo_draws, combo_count);
                 assert!(matches!(&actors[0], Actor::Text { font, .. } if *font == "widget"));
-                assert!(matches!(&draws[0], FlatDraw::PreparedU32(draw) if draw.font == "combo"));
+                if styled {
+                    assert!(
+                        matches!(&draws[0], FlatDraw::PreparedInline(draw) if draw.text.as_str() == "Combo")
+                    );
+                    assert!(matches!(&draws[1], FlatDraw::PreparedU32(draw)
+                        if draw.offset[1] == req.geometry.screen_center_y + 50.0
+                            && (draw.scale[0] - 1.2).abs() < 0.0001));
+                }
                 assert!(
-                    matches!(&draws[1], FlatDraw::Sprite(draw) if matches!(&draw.source, SpriteSource::Texture(key) if key.as_ref() == "judgment"))
+                    matches!(&draws[combo_count - 1], FlatDraw::PreparedU32(draw) if draw.font == "combo")
                 );
-                assert_eq!(result.combo_draw_range, Some(0..1));
-                assert_eq!(result.judgment_draw_range, Some(1..2));
+                assert!(
+                    matches!(&draws[combo_count], FlatDraw::Sprite(draw) if matches!(&draw.source, SpriteSource::Texture(key) if key.as_ref() == "judgment"))
+                );
+                assert_eq!(result.combo_draw_range, Some(0..combo_count));
+                assert_eq!(
+                    result.judgment_draw_range,
+                    Some(combo_count..combo_count + 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hud_child_transform_positions_tap_without_moving_hold_results() {
+        use crate::{
+            CapturedActorScratch, HudActorTransform, IndicatorSprite, JudgmentHudFrame,
+            NotefieldHudFrameView, TapJudgmentHudFrame, TapJudgmentSprite, compose_notefield_hud,
+        };
+        use deadlib_present::compose::{ActorSegment, ComposeScratch, TextLayoutCache};
+        use deadsync_gameplay::{HoldJudgmentRenderInfo, JudgmentRenderInfo};
+        use deadsync_rules::{
+            judgment::{Judgment, TimingWindow},
+            note::HoldResult,
+        };
+        use deadlib_math::{Mat4, Vec3, Vec4};
+
+        struct Textures;
+        impl deadlib_present::texture::TextureContext for Textures {
+            fn texture_registry_generation(&self) -> u64 {
+                1
+            }
+            fn texture_dims(&self, _: &str) -> Option<deadlib_present::texture::TextureMeta> {
+                Some(deadlib_present::texture::TextureMeta { w: 80, h: 40 })
+            }
+            fn sprite_sheet_dims(&self, _: &str) -> (u32, u32) {
+                (1, 1)
+            }
+            fn texture_handle(&self, name: &str) -> u64 {
+                if name == "tap" { 1 } else { 2 }
+            }
+        }
+        let ns = noteskin();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let render = JudgmentRenderInfo {
+            judgment: Judgment {
+                time_error_ms: -12.0,
+                time_error_music_ns: -12_000_000,
+                grade: JudgeGrade::Great,
+                window: Some(TimingWindow::W3),
+                miss_because_held: false,
+            },
+            started_at_screen_s: 0.0,
+        };
+        let holds = [Some(HoldJudgmentRenderInfo {
+            result: HoldResult::Held,
+            started_at_screen_s: 0.0,
+            alternate: false,
+        })];
+        // Native Actor::Draw order: wrapper translation/rotation/scale, then
+        // Player's Judgment position and zoom. The theme sprite is a child.
+        let native = HudActorTransform {
+            matrix: Mat4::from_translation(Vec3::new(80.0, 40.0, 0.0))
+                * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)
+                * Mat4::from_scale(Vec3::new(2.0, 3.0, 1.0))
+                * Mat4::from_translation(Vec3::new(0.0, -30.0, 0.0))
+                * Mat4::from_scale(Vec3::new(0.5, 0.25, 1.0)),
+            tint: [0.2, 0.4, 0.6, 0.8],
+        };
+        let metrics = deadlib_present::space::Metrics::centered(640.0, 480.0);
+        let mut hold_reference = None;
+        for (transformed, captured, direct) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let mut req = request(&ns, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+            req.visual.mini_percent = 100.0;
+            req.options.judgment_animation = crate::TapJudgmentAnimation::Still;
+            req.capture_requests.judgment = captured;
+            req.capture_requests.direct_judgment = direct;
+            let prepared = prepare_notefield(&req).unwrap();
+            let hud = NotefieldHudFrameView {
+                combo: None,
+                error_bar: None,
+                counter: None,
+                mini: None,
+                judgment: Some(JudgmentHudFrame {
+                    tap: Some(TapJudgmentHudFrame {
+                        render: &render,
+                        animation: req.options.judgment_animation,
+                        sprite: TapJudgmentSprite {
+                            source: SpriteSource::Texture("tap".into()),
+                            frame_size: [80.0, 40.0],
+                            frame_cols: 1,
+                            frame_rows: 7,
+                        },
+                        transform: transformed.then_some(native),
+                    }),
+                    held_misses: &[],
+                    held_miss_sprite: None,
+                    hold_judgments: &holds,
+                    hold_style: None,
+                    hold_sprite: Some(IndicatorSprite {
+                        source: SpriteSource::Texture("hold".into()),
+                        frame_size: [80.0, 40.0],
+                        frame_cols: 1,
+                        frame_rows: 2,
+                        scale: 1.0,
+                    }),
+                }),
+            };
+            let mut actors = Vec::new();
+            let mut draws = Vec::new();
+            let result = compose_notefield_hud(
+                &mut actors,
+                &mut draws,
+                &req,
+                &prepared,
+                &hud,
+                &mut CapturedActorScratch::with_capacities(16, 8),
+            );
+            assert_eq!(result.judgment_actors.is_some(), captured);
+            let build = |segment| {
+                deadlib_present::compose::build_screen_segments_cached_with_scratch_and_texture_context_and_actor_resources(
+                    &[segment], [0.0; 4], &metrics,
+                    &deadlib_present::font::FontMap::default(), 0.1,
+                    &mut TextLayoutCache::default(), &mut ComposeScratch::default(),
+                    &Textures, &deadlib_present::actors::ActorResourceArena::new(0),
+                )
+            };
+            if let Some([source]) = &result.judgment_actors {
+                let capture = build(ActorSegment::new(source));
+                assert!(matches!(&capture.ops[..], [deadlib_render_core::DrawOp::Sprite(run)]
+                    if run.texture_handle == 1 && run.instance_count == 1));
+            }
+            assert_eq!(result.judgment_draw_range.is_some(), direct);
+            if let Some(range) = result.judgment_draw_range {
+                assert!(matches!(&draws[range], [FlatDraw::Sprite(sprite)]
+                    if sprite.source.texture_key() == Some("tap")));
+            }
+            let frame = build(ActorSegment::new(&actors).with_flat_draws(&draws, None));
+            assert_eq!(frame.sprite_instances.len(), 2, "tap and independent hold");
+            for op in &frame.ops {
+                let deadlib_render_core::DrawOp::Sprite(run) = op else {
+                    continue;
+                };
+                let sprite = &frame.sprite_instances[run.instance_start as usize];
+                let camera = frame.cameras[run.camera as usize];
+                if run.texture_handle == 2 {
+                    let geometry = (sprite.center, sprite.size, sprite.tint, camera);
+                    if let Some(expected) = hold_reference {
+                        assert_eq!(
+                            geometry, expected,
+                            "tap transform must not change hold geometry or Mini"
+                        );
+                    } else {
+                        hold_reference = Some(geometry);
+                    }
+                } else if transformed {
+                    assert_eq!(sprite.tint, native.tint);
+                    for (local, expected_local) in [
+                        ([0.0, 0.0], [170.0, 40.0]),
+                        ([-30.0, 15.0], [181.25, 10.0]),
+                        ([30.0, -15.0], [158.75, 70.0]),
+                    ] {
+                        let clip = camera
+                            * Vec4::new(
+                                sprite.center[0] + local[0],
+                                sprite.center[1] + local[1],
+                                sprite.center[2],
+                                1.0,
+                            );
+                        let expected = [
+                            (prepared.field.playfield_center_x + expected_local[0] - 320.0) / 320.0,
+                            -expected_local[1] / 240.0,
+                        ];
+                        for axis in 0..2 {
+                            assert!(
+                            (clip.to_array()[axis] / clip.w - expected[axis]).abs() < 0.000002,
+                                "captured={captured}, corner={local:?}: {clip:?} != {expected:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1359,6 +1884,95 @@ mod tests {
     }
 
     #[test]
+    fn typed_offset_splines_own_lane_pose_and_use_separate_receptor_samples() {
+        use deadsync_gameplay::{
+            SongLuaColumnOffsetWindowRuntime, SongLuaColumnSplineFrame, SongLuaColumnSplineTrack,
+            SongLuaColumnTransformTarget, SongLuaEase, SongLuaSplineData,
+        };
+        let ns = noteskin();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let data = |points: &[[f32; 3]]| SongLuaSplineData {
+            absolute: false,
+            coefficients: deadsync_gameplay::solve_song_lua_spline(points).into(),
+            constant: false,
+            looping: false,
+            beats_per_t: 0.5,
+            receptor_t: 0.5,
+            subtract_song_beat: true,
+        };
+        let position = data(&[[4., 6., 1.], [12., 24., 2.], [32., 64., 3.]]);
+        let rotation = data(&[[0., 0., 0.], [0., 0.1, 0.2], [0.1, 0.3, 0.4]]);
+        let zoom = data(&[[0.; 3], [0.1, -0.1, 0.2], [0.2, -0.3, 0.4]]);
+        let tracks = [SongLuaColumnSplineTrack {
+            player: 0,
+            column: 0,
+            time_offset: 0.0,
+            frames: vec![SongLuaColumnSplineFrame {
+                second: 0.0,
+                position: Some(position.clone()),
+                rotation: Some(rotation.clone()),
+                zoom: Some(zoom.clone()),
+            }]
+            .into(),
+        }];
+        let scalar = [
+            SongLuaColumnTransformTarget::OffsetX,
+            SongLuaColumnTransformTarget::OffsetY,
+            SongLuaColumnTransformTarget::RotationZ,
+            SongLuaColumnTransformTarget::Zoom,
+        ]
+        .map(|target| SongLuaColumnOffsetWindowRuntime {
+            target,
+            column: 0,
+            start_second: 0.0,
+            end_second: 1.0,
+            sustain_end_second: 3.0,
+            from_y: 50.0,
+            to_y: 50.0,
+            easing: SongLuaEase::Linear,
+            opt1: None,
+            opt2: None,
+        });
+        let mut request = request(&ns, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.chart.visible_beat = 4.0;
+        request.chart.visible_music_time_ns = 1_000_000_000;
+        request.geometry.field_zoom = 0.75;
+        request.song_lua.column_offsets = &scalar;
+        request.song_lua.column_splines = &tracks;
+        let prepared = prepare_notefield(&request).unwrap();
+        let receptor = position.view().receptor(4.0);
+        assert_eq!(prepared.column_splines(0).unwrap().receptor, receptor);
+        assert_eq!(prepared.column_x_offsets[0], receptor[0] * 0.75);
+        assert_eq!(prepared.column_rotations_deg[0], 0.0);
+        assert_eq!(prepared.column_zooms[0], 1.0);
+
+        let (offset, tangent) = prepared.spline_offsets(0, 5.25);
+        assert_eq!(
+            offset,
+            [
+                (32.0 - receptor[0]) * 0.75,
+                (64.0 - receptor[1]) * 0.75,
+                2.25
+            ]
+        );
+        assert_eq!(tangent, position.view().sample(4.0, 5.25).1);
+        assert_ne!(tangent, [0.0; 3]);
+        assert_eq!(
+            prepared.spline_rotation(0, Some(5.25), [5.0; 3]),
+            [0.1_f32, 0.3, 0.4].map(|rad| rad.to_degrees() + 5.0)
+        );
+        assert_eq!(
+            prepared.spline_zoom_xyz(0, 5.25, 0.9),
+            [0.2, -0.3, 0.4].map(|v| v + 0.9)
+        );
+        assert_eq!(
+            prepared.spline_receptor_zoom_xyz(0, 0.9),
+            zoom.view().receptor(4.0).map(|v| v + 0.9)
+        );
+    }
+
+    #[test]
     fn prepared_spline_receptors_follow_clock_track_changes_and_rewinds() {
         use deadsync_gameplay::{
             SongLuaColumnSplineFrame, SongLuaColumnSplineTrack, SongLuaSplineData,
@@ -1367,6 +1981,7 @@ mod tests {
         let timing = TimingData::default();
         let hides = SongLuaNoteHideWindows::default();
         let data = |points: &[[f32; 3]]| SongLuaSplineData {
+            absolute: true,
             coefficients: deadsync_gameplay::solve_song_lua_spline(points).into(),
             constant: false,
             looping: false,
@@ -1382,16 +1997,19 @@ mod tests {
                 SongLuaColumnSplineFrame {
                     second: 0.0,
                     position: Some(data(&[[0.0; 3], [32.0, 64.0, 16.0], [0.0, 128.0, 0.0]])),
+                    rotation: None,
                     zoom: None,
                 },
                 SongLuaColumnSplineFrame {
                     second: 2.0,
                     position: None,
+                    rotation: None,
                     zoom: None,
                 },
                 SongLuaColumnSplineFrame {
                     second: 4.0,
                     position: Some(data(&[[12.0, 24.0, 6.0], [-12.0, -24.0, -6.0]])),
+                    rotation: None,
                     zoom: None,
                 },
             ]
@@ -1404,13 +2022,14 @@ mod tests {
             request.chart.visible_music_time_ns = seconds * 1_000_000_000;
             request.chart.visible_beat = beat;
             let prepared = prepare_notefield(&request).unwrap();
-            let spline = prepared.column_position_splines[0];
+            let column = prepared.column_splines(0).unwrap();
+            let spline = column.position;
             let expected = spline.receptor(beat);
             assert_eq!(
-                prepared.column_spline_receptors[0].map(f32::to_bits),
+                column.receptor.map(f32::to_bits),
                 expected.map(f32::to_bits)
             );
-            assert_eq!(prepared.column_spline_receptors[1], [0.0; 3]);
+            assert_eq!(prepared.column_splines(1).unwrap().receptor, [0.0; 3]);
             if spline.enabled && spline.absolute {
                 assert_eq!(
                     prepared.field.column_receptor_ys[0].to_bits(),
@@ -1434,6 +2053,134 @@ mod tests {
             mine_result: None,
             is_fake: false,
             can_be_judged: true,
+        }
+    }
+
+    #[test]
+    fn note_travel_uses_the_selected_clock_and_falls_back_for_missing_endpoints() {
+        let ns = noteskin();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let notes = [1.5, 2.5, 3.5].map(|beat| Note {
+            beat,
+            note_type: NoteType::Tap,
+            ..note(0)
+        });
+        let lanes = [vec![0, 1, 2]
+            .into_iter()
+            .map(|index| deadsync_gameplay::ChartNoteIndex::try_from_usize(index).unwrap())
+            .collect()];
+        let mut request = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.chart.lane_note_row_indices = &lanes;
+        request.chart.visible_music_time_ns = 1_000_000_000;
+        request.chart.note_time_cache_ns = &[3_000_000_000];
+        request.chart.hold_end_time_cache_ns = &[4_000_000_000, i64::MIN];
+        request.chart.note_displayed_beat_cache = &[[5.0, 6.0], [f32::NAN; 2]];
+
+        for (speed, rate, edit, raw_head, raw_tail) in [
+            (ScrollSpeedSetting::CMod(600.0), 1.0, false, 1280.0, 1920.0),
+            (ScrollSpeedSetting::CMod(600.0), 2.0, false, 640.0, 960.0),
+            (ScrollSpeedSetting::XMod(1.0), 1.0, false, 256.0, 320.0),
+            (ScrollSpeedSetting::MMod(480.0), 1.0, false, 256.0, 320.0),
+            (ScrollSpeedSetting::XMod(1.0), 1.0, true, 32.0, 192.0),
+        ] {
+            request.geometry.scroll_speed = speed;
+            request.chart.music_rate = rate;
+            request.view.edit_beat_bars = edit;
+            let prepared = prepare_notefield(&request).unwrap();
+            let travel = &prepared.notes.as_ref().unwrap().travel;
+            let mut emitted = Vec::new();
+            travel.visit_note_heads(
+                &request.chart,
+                0,
+                0,
+                (0, notes.len()),
+                |index, _| index != 2,
+                |index, _, y| emitted.push((index, y.to_bits())),
+            );
+            assert_eq!(
+                emitted,
+                [
+                    (0, travel.adjusted(raw_head).to_bits()),
+                    (1, travel.adjusted(travel.raw_beat(notes[1].beat)).to_bits()),
+                ]
+            );
+            assert_eq!(
+                travel
+                    .raw_note_endpoint(&request.chart, 0, 4.0, true)
+                    .to_bits(),
+                f32::to_bits(raw_tail)
+            );
+            assert_eq!(
+                travel
+                    .raw_note_endpoint(&request.chart, 1, 4.5, true)
+                    .to_bits(),
+                travel.raw_beat(4.5).to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn shared_lane_effects_follow_beat_layout_and_column_mod_changes() {
+        use crate::compose::{NotefieldLayoutCache, prepare_notefield_cached};
+        use crate::transforms::{move_col_extra, note_world_z_with_field_zoom};
+        let ns = noteskin();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let mut request = request(&ns, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.visual.visual.tiny = 0.125;
+        request.visual.visual.tornado_z = 0.6;
+        request.visual.visual.confusion = 0.3;
+        request.visual.visual.tipsy = 0.33;
+        request.visual.visual.move_z_cols[0] = 0.25;
+        request.visual.visual.confusion_y_offset_cols[0] = 0.17;
+        let mut layout = NotefieldLayoutCache::default();
+        for (beat, spacing, tiny) in [
+            (1.25, 1.0, -0.25),
+            (4.5, 1.0, -0.25),
+            (5.0, 1.0, 0.83),
+            (5.5, 1.2, 0.83),
+        ] {
+            request.chart.visible_beat = beat;
+            request.arrow_effect_time_s = f64::from(beat);
+            request.visual.spacing_multiplier = spacing;
+            request.visual.visual.tiny_cols[0] = tiny;
+            let prepared = prepare_notefield_cached(&request, Some(&mut layout)).unwrap();
+            let notes = prepared.notes.as_ref().unwrap();
+            let lanes = crate::field_frame::prepare_lane_effects(&request, &prepared, notes);
+            for (col, lane) in lanes.iter().enumerate().take(prepared.frame_plan.num_cols) {
+                let visual = &request.visual.visual;
+                let mut params = gameplay_visual_effect_params(visual, col);
+                params.col_x = notes.unzoomed_col_offsets[col];
+                params.tornado_z_bounds = notes.tornado_z_bounds[col];
+                let direct = crate::lane_note_transform_cache(beat, params);
+                assert_eq!(
+                    lane.offset_y.to_bits(),
+                    notes.travel.lane_offset(col).to_bits()
+                );
+                assert_eq!(
+                    lane.transform.receptor_rotation_z_deg.to_bits(),
+                    visual_confusion_rotation_deg(beat, params).to_bits()
+                );
+                let move_z = move_col_extra(&visual.move_z_cols, col);
+                for travel in [-20.75, 0.0, 128.125] {
+                    let zoom = |transform| {
+                        crate::visual_arrow_effect_zoom_cached(travel, transform, 1.0).to_bits()
+                    };
+                    assert_eq!(zoom(lane.transform), zoom(direct));
+                    let depth = |move_z, transform| {
+                        note_world_z_with_field_zoom(
+                            travel,
+                            prepared.field_zoom,
+                            move_z,
+                            notes.note_depth_frame_cache,
+                            transform,
+                        )
+                        .to_bits()
+                    };
+                    assert_eq!(depth(lane.move_z, lane.transform), depth(move_z, direct));
+                }
+            }
         }
     }
 
@@ -1576,7 +2323,7 @@ mod tests {
             2,
             2,
         );
-        request.options.hide_targets = true;
+        request.settings.hide_targets = true;
         request.visual.elapsed_screen_s = 0.14;
         let prepared = prepare_notefield(&request).unwrap();
         let frame = NotefieldFeedbackFrameView {
@@ -1914,7 +2661,7 @@ mod tests {
                 request.chart.visible_beat = beat;
                 request.chart.is_in_delay = in_delay;
                 request.visual.visibility.dark = 0.25;
-                request.options.hide_targets = hide_targets;
+                request.settings.hide_targets = hide_targets;
                 let prepared = prepare_notefield(&request).unwrap();
                 let mut draws = Vec::new();
                 compose_notefield_feedback(
@@ -2144,7 +2891,7 @@ mod tests {
                     let y = (0.5 - v) * sprite.size[1];
                     let [sin, cos] = sprite.rot_sin_cos;
                     let clip = camera
-                        * glam::Vec4::new(
+                        * deadlib_math::Vec4::new(
                             sprite.center[0] + x * cos - y * sin,
                             sprite.center[1] + x * sin + y * cos,
                             sprite.center[2],
@@ -2153,7 +2900,7 @@ mod tests {
                     for axis in 0..4 {
                         let expected = vertex["clip"][axis].as_f64().expect("native clip") as f32;
                         assert!(
-                            (clip[axis] - expected).abs() < 0.000002,
+                            (clip.to_array()[axis] - expected).abs() < 0.000002,
                             "{name}: {clip:?} != {}",
                             vertex["clip"]
                         );
@@ -2185,8 +2932,8 @@ mod tests {
             2,
             2,
         );
-        request.options.hide_targets = true;
-        request.options.hold_explosion_enabled = false;
+        request.settings.hide_targets = true;
+        request.settings.hold_explosion_enabled = false;
         let prepared = prepare_notefield(&request).expect("test notefield should prepare");
         let inactive_taps = [None; 2];
         let inactive_mines = [const { None }; 2];
@@ -2795,11 +3542,14 @@ mod tests {
         base.notes = vec![TestSlot::new("tap-head"); 2 * NUM_QUANTIZATIONS];
         // HURG Dev TD Dark selects colors vertically; bundled Cel/Metal heads
         // select them horizontally. The latter splits a HURG sprite cell in half.
-        base.note_display_metrics.part_texture_translate[NoteAnimPart::Tap as usize]
-            .note_color_spacing = [0.0, 0.125];
-        for part in [NoteAnimPart::HoldHead, NoteAnimPart::RollHead] {
-            base.note_display_metrics.part_texture_translate[part as usize].note_color_spacing =
-                [0.03125, 0.0];
+        for (part, spacing) in [
+            (NoteAnimPart::Tap, [0.0, 0.125]),
+            (NoteAnimPart::HoldHead, [0.03125, 0.0]),
+            (NoteAnimPart::RollHead, [0.03125, 0.0]),
+        ] {
+            let mut metrics = base.note_display_metrics.part_texture_translate(part);
+            metrics.note_color_spacing = spacing;
+            base.note_display_metrics.set_part_texture_translate(part, metrics);
         }
         base.hold_columns[0].body_inactive = Some(TestSlot::new("body"));
         base.hold_columns[0].body_active = Some(TestSlot::new("body"));
@@ -3148,6 +3898,91 @@ mod tests {
     }
 
     #[test]
+    fn plain_note_lanes_match_the_effect_path() {
+        use crate::{
+            CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
+            compose_notefield_field,
+        };
+        use deadsync_gameplay::ChartNoteIndex;
+
+        let mut ns = noteskin();
+        ns.notes = (0..2 * deadsync_noteskin::NUM_QUANTIZATIONS)
+            .map(|_| TestSlot::new("note"))
+            .collect();
+        ns.mine_layers = (0..2).map(|_| vec![TestSlot::new("mine")].into()).collect();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let notes = [
+            Note {
+                beat: 0.5,
+                note_type: NoteType::Tap,
+                ..note(0)
+            },
+            Note {
+                beat: 1.0,
+                note_type: NoteType::Mine,
+                ..note(1)
+            },
+            Note {
+                beat: 1.5,
+                note_type: NoteType::Fake,
+                is_fake: true,
+                ..note(0)
+            },
+        ];
+        let index = |i| ChartNoteIndex::try_from_usize(i).unwrap();
+        let lanes = [vec![index(0), index(2)], vec![index(1)]];
+        let rows = notes
+            .each_ref()
+            .map(|n| deadsync_core::timing::beat_to_note_row(n.beat));
+        let frame = NotefieldFieldFrameView {
+            feedback: spline_feedback(&[]),
+            completed_rows: Default::default(),
+        };
+        let mut request = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.chart.lane_note_row_indices = &lanes;
+        request.chart.note_itg_rows = &rows;
+        for (reverse, mini) in [(false, 0.0), (true, 0.35)] {
+            request.visual.scroll.reverse = f32::from(reverse);
+            request.visual.mini_percent = mini;
+            request.geometry.reverse_scroll = reverse;
+            request.geometry.column_dirs = [if reverse { -1.0 } else { 1.0 }; MAX_COLS];
+            // Lane offsets stay live even when the rest of the pose is fixed.
+            request.visual.visual.tiny_cols[0] = mini;
+            request.visual.visual.move_y_cols[1] = mini;
+            let mut prepared = prepare_notefield(&request).unwrap();
+            let compose = |prepared: &PreparedNotefield<'_, TestSlot>| {
+                let mut draws = Vec::new();
+                compose_notefield_field(
+                    &mut Vec::new(),
+                    &mut draws,
+                    &mut Vec::new(),
+                    &mut ModelMeshCache::default(),
+                    &mut HoldMeshScratch::default(),
+                    &mut CapturedActorScratch::with_capacities(32, 0),
+                    &mut NotefieldCameraCache::default(),
+                    &request,
+                    prepared,
+                    &frame,
+                    &source,
+                );
+                draws
+            };
+            let plain = compose(&prepared);
+            assert_eq!(
+                sprite_keys(&plain)
+                    .into_iter()
+                    .filter(|key| *key == "note" || *key == "mine")
+                    .collect::<Vec<_>>(),
+                ["note", "note", "mine"],
+            );
+            // Empty spline lanes produce the same inputs and select the general sampler.
+            prepared.splines = Some([Default::default(); MAX_COLS]);
+            assert_eq!(format!("{plain:?}"), format!("{:?}", compose(&prepared)));
+        }
+    }
+
+    #[test]
     fn draw_size_culls_composed_taps_and_mines_before_lane_transforms() {
         use crate::{
             CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
@@ -3278,6 +4113,7 @@ mod tests {
             let spline = |key: &str| {
                 let points: Vec<[f32; 3]> = serde_json::from_value(frame[key].clone()).unwrap();
                 SongLuaSplineData {
+                    absolute: true,
                     coefficients: deadsync_gameplay::solve_song_lua_spline(&points).into(),
                     constant: false,
                     looping: false,
@@ -3296,6 +4132,7 @@ mod tests {
                 frames: vec![SongLuaColumnSplineFrame {
                     second,
                     position: Some(spline("position_points")),
+                    rotation: None,
                     zoom: Some(spline("zoom_points")),
                 }]
                 .into(),
@@ -3353,6 +4190,7 @@ mod tests {
                         SongLuaColumnSplineFrame {
                             second,
                             position: Some(SongLuaSplineData {
+                                absolute: true,
                                 coefficients: deadsync_gameplay::solve_song_lua_spline(&[
                                     [16.0 * beat, -32.0 * beat, 8.0 * beat],
                                     [
@@ -3368,7 +4206,9 @@ mod tests {
                                 receptor_t: 0.0,
                                 subtract_song_beat: true,
                             }),
+                            rotation: None,
                             zoom: Some(SongLuaSplineData {
+                                absolute: true,
                                 coefficients: deadsync_gameplay::solve_song_lua_spline(&[
                                     [1.0 + beat; 3],
                                     [2.0 + beat; 3],
@@ -3405,7 +4245,7 @@ mod tests {
                         "position at tick {tick}, axis {axis}: {position:?}"
                     );
                     assert!((tangent[axis] - slope).abs() < 0.00001);
-                    let receptor = prepared.column_spline_receptors[0][axis];
+                    let receptor = prepared.column_splines(0).unwrap().receptor[axis];
                     let captured_beat = timing.get_beat_for_time((tick / 4) as f32 * rate / 60.0);
                     assert!(
                         (receptor - slope * captured_beat).abs() < 0.00001,
@@ -3423,7 +4263,7 @@ mod tests {
                     "tick {tick}: scale oscillated to {zoom}"
                 );
                 let pinned = prepared.spline_zoom(0, request.chart.visible_beat, 0.7);
-                let receptor = prepared.spline_receptor_zoom(0, 0.7);
+                let receptor = prepared.spline_receptor_zoom_xyz(0, 0.7)[0];
                 let expected = 1.0 + request.chart.visible_beat;
                 assert!(
                     (pinned - expected).abs() < 0.00001,
@@ -3478,6 +4318,7 @@ mod tests {
         // write keeps the track sampled at 60 Hz. A lerp of already-evaluated
         // poses replaces that quadratic with a different chord every frame.
         let curve = |beat: f32, zoom: bool| SongLuaSplineData {
+            absolute: true,
             coefficients: vec![
                 [[if zoom { 1.0 + beat } else { 0.0 }, 0.0, 1.0, 0.0]; 3],
                 [[if zoom { 2.0 + beat } else { 1.0 }, 2.0, 0.0, 0.0]; 3],
@@ -3491,7 +4332,7 @@ mod tests {
                 let second = frame as f32 / 60.0;
                 let beat = timing.get_beat_for_time(second);
                 SongLuaColumnSplineFrame {
-                    second, position: Some(curve(beat, false)), zoom: Some(curve(beat, true)),
+                    second, position: Some(curve(beat, false)), rotation: None, zoom: Some(curve(beat, true)),
                 }
             }).collect::<Vec<_>>().into(),
         }];
@@ -3525,12 +4366,14 @@ mod tests {
                 let beat = timing.get_beat_for_time(second);
                 let sign = if frame < 2 { -1.0 } else { 1.0 };
                 let spline = |points: &[[f32; 3]]| SongLuaSplineData {
+                    absolute: true,
                     coefficients: deadsync_gameplay::solve_song_lua_spline(points).into(),
                     constant: false, looping: false, beats_per_t: 1.0,
                     receptor_t: 0.0, subtract_song_beat: true,
                 };
                 SongLuaColumnSplineFrame { second,
                     position: Some(spline(&[[beat, sign * 200.0, 0.0], [16.0 + beat, sign * 100.0, 0.0]])),
+                    rotation: None,
                     zoom: Some(spline(&[[1.0 + beat; 3], [2.0 + beat; 3]])),
                 }
             }).collect::<Vec<_>>().into(),
@@ -3595,6 +4438,7 @@ mod tests {
                 .map(|(index, sign)| SongLuaColumnSplineFrame {
                     second: index as f32 / 60.0,
                     position: Some(SongLuaSplineData {
+                        absolute: true,
                         coefficients: deadsync_gameplay::solve_song_lua_spline(&[
                             [0.0, sign * 200.0, 0.0],
                             [0.0, sign * 100.0, 0.0],
@@ -3606,6 +4450,7 @@ mod tests {
                         receptor_t: 0.0,
                         subtract_song_beat: true,
                     }),
+                    rotation: None,
                     zoom: None,
                 })
                 .collect::<Vec<_>>()
@@ -3620,7 +4465,7 @@ mod tests {
             request.song_lua.column_splines = &tracks;
             let prepared = prepare_notefield(&request).unwrap();
             let expected = if tick < 4 { -200.0 } else { 200.0 };
-            assert_eq!(prepared.column_spline_receptors[0][1], expected);
+            assert_eq!(prepared.column_splines(0).unwrap().receptor[1], expected);
             assert_eq!(
                 prepared.spline_sample(0, request.chart.visible_beat).0[1],
                 expected
@@ -3657,6 +4502,7 @@ mod tests {
             frames: vec![deadsync_gameplay::SongLuaColumnSplineFrame {
                 second: 0.0,
                 position: Some(deadsync_gameplay::SongLuaSplineData {
+                    absolute: true,
                     coefficients: deadsync_gameplay::solve_song_lua_spline(&points).into(),
                     constant: false,
                     looping: false,
@@ -3664,7 +4510,9 @@ mod tests {
                     receptor_t: 0.0,
                     subtract_song_beat: true,
                 }),
+                rotation: None,
                 zoom: Some(deadsync_gameplay::SongLuaSplineData {
+                    absolute: true,
                     coefficients: deadsync_gameplay::solve_song_lua_spline(&[[0.75; 3], [1.25; 3]])
                         .into(),
                     constant: false,
@@ -3771,7 +4619,9 @@ mod tests {
                         request.geometry.column_dirs.fill(direction);
                         request.geometry.field_zoom = zoom;
                         request.visual.visual.move_z_cols[0] = move_z;
-                        let lane_depth = 64.0 * move_z;
+                        // Native SetPRZForActor adds ArrowEffects and spline Z
+                        // before Player's uniform NoteField Mini scale.
+                        let lane_depth = 64.0 * move_z * zoom;
                         let before = render(&request);
                         request.song_lua.column_offsets = &windows;
                         let after = render(&request);
@@ -3789,7 +4639,6 @@ mod tests {
                                 .expect("composed sprite")
                         };
                         for key in ["note", "target0"] {
-                            // ArrowEffects depth is raw; the prepared spline supplies its own scaled Z.
                             assert_eq!(sprite(&before, key)[2], lane_depth);
                         }
                         // Native t=(2-1)/8 gives (-6,81,.025); receptor t=0
@@ -3954,6 +4803,115 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn close_model_taps_isolate_depth_at_note_boundaries_by_default() {
+        use crate::{
+            CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
+            compose_notefield_field,
+        };
+        use deadsync_noteskin::{ModelVertex, NUM_QUANTIZATIONS};
+
+        // Like Cel, each arrow has two materials sharing one genuinely 3D model.
+        let mut ns = noteskin();
+        let actor = Arc::new(());
+        let mesh = ModelMesh {
+            vertices: Arc::from(
+                [[-32.0, -32.0, 0.0], [32.0, -32.0, 8.0], [0.0, 32.0, 4.0]].map(|pos| {
+                    ModelVertex {
+                        normal: [0.0, 0.0, 1.0],
+                        pos,
+                        uv: [0.5; 2],
+                        tex_matrix_scale: [1.0; 2],
+                    }
+                }),
+            ),
+            bounds: [-32.0, -32.0, 0.0, 32.0, 32.0, 8.0],
+            material: None,
+        };
+        let parts: Arc<[TestSlot]> = Arc::from(["border", "face"].map(|key| TestSlot {
+            actor: Some(Arc::clone(&actor)),
+            model: Some(mesh.clone()),
+            ..TestSlot::new(key)
+        }));
+        ns.note_layers = vec![parts; 2 * NUM_QUANTIZATIONS];
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let notes = [2.0, 2.25].map(|beat| Note {
+            beat,
+            row_index: (beat * 48.0) as usize,
+            note_type: NoteType::Tap,
+            ..note(0)
+        });
+        let lanes = [
+            [0, 1]
+                .map(|index| deadsync_gameplay::ChartNoteIndex::try_from_usize(index).unwrap())
+                .to_vec(),
+            vec![],
+        ];
+        let mut request = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+        request.chart.lane_note_row_indices = &lanes;
+        request.chart.note_itg_rows = &[96, 108];
+        request.geometry.scroll_speed = ScrollSpeedSetting::XMod(0.1);
+        let frame = NotefieldFieldFrameView {
+            feedback: spline_feedback(&[]),
+            completed_rows: Default::default(),
+        };
+
+        // Both the generic layer composer and the warmed fixed-model fast path
+        // must bracket a whole note, not clear between its materials.
+        for warmed in [false, true] {
+            let mut cache = if warmed {
+                ModelMeshCache::for_noteskins([Some(&ns), None, None, None])
+            } else {
+                ModelMeshCache::default()
+            };
+            for fast_note_rendering in [false, true] {
+                request.fast_note_rendering = fast_note_rendering;
+                let prepared = prepare_notefield(&request).expect("prepare field");
+                let mut draws = Vec::new();
+                compose_notefield_field(
+                    &mut Vec::new(),
+                    &mut draws,
+                    &mut Vec::new(),
+                    &mut cache,
+                    &mut HoldMeshScratch::with_columns(2),
+                    &mut CapturedActorScratch::with_capacities(32, 0),
+                    &mut NotefieldCameraCache::default(),
+                    &request,
+                    &prepared,
+                    &frame,
+                    &source,
+                );
+                let meshes: Vec<_> = draws
+                    .iter()
+                    .filter_map(|draw| match draw {
+                        FlatDraw::TexturedMesh(mesh)
+                            if matches!(mesh.texture.texture_key(), Some("border" | "face")) =>
+                        {
+                            Some(mesh)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(meshes.len(), 4);
+                assert!(
+                    (meshes[0].offset[1] - meshes[2].offset[1]).abs() < 8.0,
+                    "the notes must overlap at the low scroll rate"
+                );
+                assert_ne!(meshes[0].offset[1], meshes[2].offset[1]);
+                for (index, mesh) in meshes.into_iter().enumerate() {
+                    assert_eq!(
+                        mesh.texture.texture_key(),
+                        Some(if index % 2 == 0 { "border" } else { "face" })
+                    );
+                    assert!(mesh.depth_test && mesh.depth_write);
+                    assert_eq!(mesh.clear_depth, !fast_note_rendering && index % 2 == 0);
+                    assert_eq!(mesh.clear_depth_after, !fast_note_rendering && index % 2 == 1);
                 }
             }
         }
@@ -4138,8 +5096,8 @@ mod tests {
                                 &source,
                             );
                             let endpoints = [
-                                prepared.field.column_receptor_ys[0] + dir * low * zoom + 32.0,
-                                prepared.field.column_receptor_ys[0] + dir * high * zoom + 32.0,
+                                prepared.field.column_receptor_ys[0] + (dir * low + 32.0) * zoom,
+                                prepared.field.column_receptor_ys[0] + (dir * high + 32.0) * zoom,
                             ];
                             let bounds = [
                                 endpoints[0].min(endpoints[1]),
@@ -4630,6 +5588,94 @@ mod tests {
                 assert!(opacity.is_empty(), "{mode:?}: {opacity:?}");
             }
         }
+    }
+
+    #[test]
+    fn native_tipsy_clock_is_independent_in_composed_fields() {
+        use crate::{
+            CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
+            compose_notefield_field,
+        };
+        let mut ns = noteskin();
+        ns.notes = (0..2 * deadsync_noteskin::NUM_QUANTIZATIONS)
+            .map(|_| TestSlot::new("clock-note"))
+            .collect();
+        let timing = TimingData::default();
+        let hides = SongLuaNoteHideWindows::default();
+        let mut tap = note(0);
+        tap.note_type = NoteType::Tap;
+        tap.beat = 3.0;
+        let notes = [tap];
+        let lanes = [
+            vec![deadsync_gameplay::ChartNoteIndex::try_from_usize(0).unwrap()],
+            vec![],
+        ];
+        let render = |game, tipsy| {
+            let mut request = request(&ns, &timing, &notes, &hides, FieldPlacement::P1, 0, 1, 2, 2);
+            request.chart.lane_note_row_indices = &lanes;
+            request.chart.note_itg_rows = &[144];
+            request.arrow_effect_time_s = game;
+            request.arrow_tipsy_time_s = tipsy;
+            request.visual.visual.tipsy = 1.0;
+            request.visual.visual.drunk = 1.0;
+            let prepared = prepare_notefield(&request).expect("field");
+            let lane_offset = prepared.notes.as_ref().unwrap().travel.lane_offset(0);
+            let frame = NotefieldFieldFrameView {
+                feedback: spline_feedback(&[]),
+                completed_rows: Default::default(),
+            };
+            let mut draws = Vec::new();
+            compose_notefield_field(
+                &mut Vec::new(),
+                &mut draws,
+                &mut Vec::new(),
+                &mut ModelMeshCache::default(),
+                &mut HoldMeshScratch::with_columns(2),
+                &mut CapturedActorScratch::with_capacities(16, 0),
+                &mut NotefieldCameraCache::default(),
+                &request,
+                &prepared,
+                &frame,
+                &source,
+            );
+            let mut arrow = None;
+            let mut receptor = None;
+            for draw in draws {
+                if let FlatDraw::Sprite(sprite) = draw {
+                    match sprite.source.texture_key() {
+                        Some("clock-note") => arrow = Some(sprite.center),
+                        Some("target0") => receptor = Some(sprite.center),
+                        _ => {}
+                    }
+                }
+            }
+            (arrow.expect("tap"), receptor.expect("receptor"), lane_offset)
+        };
+        let baseline = render(0.0, None);
+        let cache_time = f64::from(std::f32::consts::PI / 1.2);
+        let cached = render(0.0, Some(cache_time));
+        // Native column-zero Tipsy moves from +25.6 to -25.6 at these times.
+        // The travel/culling path and both visible actors must use that cache.
+        for (before, after) in [
+            (baseline.0[1], cached.0[1]),
+            (baseline.1[1], cached.1[1]),
+            (baseline.2, cached.2),
+        ] {
+            assert!((after - before + 51.2).abs() < 0.0001);
+        }
+        assert_eq!(baseline.0[0], cached.0[0], "Tipsy does not retime note Drunk");
+        assert_eq!(
+            baseline.1[0], cached.1[0],
+            "Tipsy does not retime receptor Drunk"
+        );
+        // A half-cycle gives both actors a decisive Drunk change, avoiding
+        // accidentally near-symmetric note phases around the cosine minimum.
+        let later_draw = render(std::f64::consts::PI, Some(cache_time));
+        assert_eq!(cached.0[1], later_draw.0[1]);
+        assert_eq!(cached.1[1], later_draw.1[1]);
+        assert!((cached.0[0] - later_draw.0[0]).abs() > 1.0);
+        assert!((cached.1[0] - later_draw.1[0]).abs() > 1.0);
+        assert_eq!(render(1.0, None), render(1.0, Some(1.0)), "normal fallback");
     }
 
     #[test]
@@ -5841,7 +6887,9 @@ mod tests {
             request.geometry.field_zoom = value("field");
             request.visual.visual.shrink_linear = value("linear");
             let mut prepared = prepare_notefield(&request).expect("prepared spline");
-            prepared.column_zoom_splines[0] = deadsync_gameplay::SongLuaPositionSpline {
+            assert!(prepared.column_splines(0).is_none());
+            let columns = prepared.splines.get_or_insert_with(Default::default);
+            columns[0].zoom = deadsync_gameplay::SongLuaPositionSpline {
                 enabled: value("mode") != 0.0,
                 absolute: value("mode") == 2.0,
                 points: [[value("point"); 3]; 2],
@@ -6206,7 +7254,12 @@ mod tests {
                         if let FlatDraw::Sprite(sprite) = draw {
                             let key = sprite.source.texture_key();
                             if key == Some(if col == 0 { "note0" } else { "note1" }) {
-                                arrow = Some(sprite.size);
+                                // Native world_zoom is signed. Sprite storage
+                                // uses positive size plus per-axis UV inversion.
+                                arrow = Some([
+                                    if sprite.flip_x { -sprite.size[0] } else { sprite.size[0] },
+                                    if sprite.flip_y { -sprite.size[1] } else { sprite.size[1] },
+                                ]);
                             } else if key == Some(if col == 0 { "target0" } else { "target1" }) {
                                 receptor = Some(sprite.center);
                             }
@@ -6355,8 +7408,15 @@ mod tests {
                     request.geometry.draw_distance_after_targets = 1536.0;
                     request.visual.visual.confusion_x = value("strength_x");
                     request.visual.visual.confusion_y = value("strength_y");
-                    request.visual.visual.confusion_x_offset = value("offset_x");
-                    request.visual.visual.confusion_y_offset = value("offset_y");
+                    if col == 0 {
+                        request.visual.visual.confusion_x_offset = value("offset_x");
+                        request.visual.visual.confusion_y_offset = value("offset_y");
+                    } else {
+                        // Native ArrowEffects adds lane offsets on the same
+                        // axes as global offsets, including hold heads/bodies.
+                        request.visual.visual.confusion_x_offset_cols[col] = value("offset_x");
+                        request.visual.visual.confusion_y_offset_cols[col] = value("offset_y");
+                    }
                     request.visual.visual.roll = value("roll");
                     request.visual.visual.twirl = value("twirl");
                     let prepared = prepare_notefield(&request).expect("prepared Beat field");
@@ -6634,7 +7694,7 @@ mod tests {
         }
     }
     #[test]
-    fn bounce_tornado_reach_composed_notes() {
+    fn mini_x_effects_reach_composed_notes_and_receptors() {
         use crate::{
             CapturedActorScratch, HoldMeshScratch, NotefieldCameraCache, NotefieldFieldFrameView,
             compose_notefield_field,
@@ -6673,7 +7733,14 @@ mod tests {
                         .expect("positive fixture beat");
             }
             let rows = [96, 144];
-            for direction in [-1.0, 1.0] {
+            for (direction, field_zoom, drunk) in [
+                (-1.0, 1.0, 0.0),
+                (1.0, 1.0, 0.0),
+                (-1.0, 0.75, 1.5),
+                (1.0, 0.75, 1.5),
+                (-1.0, -0.5, -1.5),
+                (1.0, -0.5, -1.5),
+            ] {
                 for vector in native["vectors"].as_array().expect("native vectors") {
                     let value = |name: &str| vector[name].as_f64().expect("native float") as f32;
                     if value("columns") != 2.0 || value("column") != 0.0 || value("travel") != 0.0 {
@@ -6684,12 +7751,15 @@ mod tests {
                     request.chart.lane_note_row_indices = &lanes;
                     request.chart.note_itg_rows = &rows;
                     request.geometry.column_dirs.fill(direction);
+                    request.geometry.field_zoom = field_zoom;
+                    request.arrow_effect_time_s = 0.37;
                     request.visual.visual.bounce = value("bounce");
                     request.visual.visual.bounce_offset = value("bounce_offset");
                     request.visual.visual.bounce_period = value("bounce_period");
                     request.visual.visual.tornado = value("tornado");
                     request.visual.visual.tornado_offset = value("tornado_offset");
                     request.visual.visual.tornado_period = value("tornado_period");
+                    request.visual.visual.drunk = drunk;
                     request.visual.visual.tiny = 1.0;
                     request.visual.visual.move_x_cols = [0.5; MAX_COLS];
                     request.visual.visual.move_y_cols = [0.5; MAX_COLS];
@@ -6743,17 +7813,23 @@ mod tests {
                             })
                             .expect("independent note/receptor sample");
                         let native_x = sample["x"].as_f64().expect("native X") as f32;
-                        let expected_x = prepared.field.playfield_center_x + native_x * 0.5 + 32.0;
+                        // Native evaluates Drunk with pre-Mini travel, then
+                        // scales the whole Tiny/MoveX result with NoteField.
+                        let native_drunk = drunk
+                            * ((0.37 + col as f32 * 0.2 + travel * 10.0 / 480.0).cos() * 32.0);
+                        let expected_x = prepared.field.playfield_center_x
+                            + ((native_x + native_drunk) * 0.5 + 32.0) * field_zoom;
                         assert!(
-                            (sprite.center[0] - expected_x).abs() < 0.00005,
-                            "{kind:?}, direction={direction}, {sample}, actual={:?}",
+                            (sprite.center[0] - expected_x).abs() < 0.0001,
+                            "{kind:?}, Mini={field_zoom}, direction={direction}, {sample}, actual={:?}",
                             sprite.center
                         );
-                        if index < 2 {
-                            let expected_y =
-                                prepared.field.column_receptor_ys[col] + 32.0 + direction * travel;
-                            assert!((sprite.center[1] - expected_y).abs() < 0.00005);
-                        }
+                        let expected_y = prepared.field.column_receptor_ys[col]
+                            + (32.0 + direction * travel) * field_zoom;
+                        assert!(
+                            (sprite.center[1] - expected_y).abs() < 0.00005,
+                            "{kind:?}, Mini={field_zoom}, direction={direction}, index={index}",
+                        );
                         checked[index] = true;
                     }
                     assert_eq!(checked, [true; 4], "notes and receptors must render");

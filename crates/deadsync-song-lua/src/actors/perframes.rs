@@ -8,6 +8,24 @@ pub(crate) struct Access {
 }
 type Output<T> = Arc<Mutex<Option<T>>>;
 type Reader<T> = fn(&mut HostCall<'_>, TableId) -> Result<T, Error>;
+
+pub(super) struct StateRead {
+    callback: Root,
+    result: Option<State>,
+}
+
+pub(super) struct StateWrite {
+    callback: Root,
+    pending: Option<(Value, State)>,
+}
+
+fn read_state(call: &mut HostCall<'_>) -> Result<(), Error> {
+    let actor = table(call, arg(call, 0))?;
+    let state = initial_state::read(call, actor)?;
+    call.store().perframe_state_reader.as_mut().unwrap().result = Some(state);
+    Ok(())
+}
+
 impl Actors {
     pub(crate) fn perframe_access(&self) -> Access {
         Access {
@@ -46,7 +64,34 @@ impl Access {
         Ok(output.lock().unwrap().take().unwrap())
     }
     pub fn state(&self, vm: &mut Vm, actor: Value) -> Result<State, Error> {
-        self.read(vm, actor, initial_state::read)
+        let callback = match &vm.store_ref().perframe_state_reader {
+            Some(reader) => reader.callback,
+            None => {
+                let function = vm.new_host_function(
+                    read_state,
+                    &[Value::Table(self.registry), Value::Table(self.helpers)],
+                )?;
+                let callback = vm.pin(function)?;
+                vm.store().perframe_state_reader = Some(StateRead {
+                    callback,
+                    result: None,
+                });
+                callback
+            }
+        };
+        // The actor is rooted by the call arguments. The cached callback only
+        // retains the shared registry and helpers between observations.
+        let function = vm.rooted(callback)?;
+        let result = vm.call(function, &[actor]).map(|_| ());
+        let state = vm
+            .store()
+            .perframe_state_reader
+            .as_mut()
+            .unwrap()
+            .result
+            .take();
+        result?;
+        Ok(state.expect("state callback completed"))
     }
     pub fn player(&self, vm: &mut Vm, actor: Value) -> Result<Player, Error> {
         self.read(vm, actor, |call, actor| {
@@ -93,10 +138,38 @@ impl Access {
     pub fn reset(&self, vm: &mut Vm, actor: Value) -> Result<(), Error> {
         self.read(vm, actor, function_capture::reset)
     }
-    pub fn reset_frame(&self, vm: &mut Vm, actor: Value) -> Result<(), Error> {
-        self.read(vm, actor, function_capture::reset_frame)
+    pub fn reset_frames(
+        &self,
+        vm: &mut Vm,
+        actors: impl IntoIterator<Item = Value>,
+    ) -> Result<(), Error> {
+        // Baked replay only resets raw fields and replaces the blocks table.
+        let baked = !vm
+            .store_ref()
+            .clock
+            .live
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut reset = function_capture::BakedFrameReset::new();
+        for actor in actors {
+            if baked && let Value::Table(actor) = actor {
+                reset.reset(vm, actor)?;
+            } else {
+                self.read(vm, actor, function_capture::reset_frame)?;
+            }
+        }
+        Ok(())
     }
-    pub fn is_player(&self, vm: &mut Vm, actor: Value) -> Result<bool, Error> {
+    pub fn is_player(
+        &self,
+        vm: &mut Vm,
+        actor: Value,
+        player_index_key: Value,
+    ) -> Result<bool, Error> {
+        if let Value::Table(id) = actor {
+            if vm.raw_table_get(id, player_index_key)? == Value::Nil {
+                return Ok(false);
+            }
+        }
         self.read(vm, actor, is_player)
     }
     pub fn update_getter(
@@ -118,19 +191,24 @@ impl Access {
         vm.call(callback, &[])?;
         Ok(())
     }
-    pub fn write(&self, vm: &mut Vm, actor: Value, state: State) -> Result<(), Error> {
-        self.write_state(vm, actor, state, false)
-    }
-    pub fn write_frame(&self, vm: &mut Vm, actor: Value, state: State) -> Result<(), Error> {
-        self.write_state(vm, actor, state, true)
-    }
-    fn write_state(
+    /// The caller keeps the actors rooted for the whole batch. The callback
+    /// consumes its writes before running any authored assignment hook.
+    pub fn update_rooted_getters(
         &self,
         vm: &mut Vm,
-        actor: Value,
-        state: State,
-        frame: bool,
+        writes: Vec<super::song_getters::GetterWrite>,
     ) -> Result<(), Error> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let callback = vm.new_host_function_with_data(
+            super::song_getters::write_batch,
+            &[Value::Table(self.registry), Value::Table(self.helpers)],
+            Mutex::new(writes),
+        )?;
+        vm.call(callback, &[]).map(|_| ())
+    }
+    pub fn write(&self, vm: &mut Vm, actor: Value, state: State) -> Result<(), Error> {
         let callback = vm.new_host_function_with_data(
             write,
             &[
@@ -138,10 +216,32 @@ impl Access {
                 Value::Table(self.helpers),
                 actor,
             ],
-            (state, frame),
+            state,
         )?;
-        vm.call(callback, &[])?;
-        Ok(())
+        vm.call(callback, &[]).map(|_| ())
+    }
+    pub fn write_frame(&self, vm: &mut Vm, actor: Value, state: State) -> Result<(), Error> {
+        let callback = match &vm.store_ref().perframe_state_writer {
+            Some(writer) => writer.callback,
+            None => {
+                let function = vm.new_host_function(
+                    write_frame,
+                    &[Value::Table(self.registry), Value::Table(self.helpers)],
+                )?;
+                let callback = vm.pin(function)?;
+                vm.store().perframe_state_writer = Some(StateWrite {
+                    callback,
+                    pending: None,
+                });
+                callback
+            }
+        };
+        let function = vm.rooted(callback)?;
+        vm.store().perframe_state_writer.as_mut().unwrap().pending = Some((actor, state));
+        let result = vm.call(function, &[actor]).map(|_| ());
+        // A VM failure can occur before the callback consumes the state.
+        vm.store().perframe_state_writer.as_mut().unwrap().pending = None;
+        result
     }
     pub fn motion(&self, vm: &mut Vm, actor: Value, epoch: f32, seconds: f32) {
         if let Value::Table(id) = actor
@@ -176,12 +276,12 @@ fn number(
 fn assign(
     call: &mut HostCall<'_>,
     actor: TableId,
-    key: &str,
+    key: &'static str,
     value: Value,
     state: &State,
+    frame: bool,
 ) -> Result<(), Error> {
-    sprites::set(call, actor, key, value)?;
-    let frame = call.function_data::<(State, bool)>().unwrap().1;
+    sprites::set_static(call, actor, key, value)?;
     let guard = call.store();
     let Some(actor) = guard.actors.get_mut(&actor) else {
         return Ok(());
@@ -264,11 +364,43 @@ fn assign(
     Ok(())
 }
 fn write(call: &mut HostCall<'_>) -> Result<(), Error> {
-    let (s, _) = call.function_data::<(State, bool)>().unwrap().clone();
+    let state = *call.function_data::<State>().unwrap();
     let actor = table(call, call.captures()[2])?;
+    write_state(call, actor, state, false)
+}
+
+fn write_frame(call: &mut HostCall<'_>) -> Result<(), Error> {
+    let value = arg(call, 0);
+    let actor = table(call, value)?;
+    let state = call
+        .store()
+        .perframe_state_writer
+        .as_mut()
+        .and_then(|writer| {
+            if writer
+                .pending
+                .as_ref()
+                .is_some_and(|(actor, _)| *actor == value)
+            {
+                writer.pending.take().map(|(_, state)| state)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| call.error(b"actor frame writer has no pending state"))?;
+    // The actor remains rooted in the arguments while setters can reenter Lua.
+    write_state(call, actor, state, true)
+}
+
+fn write_state(
+    call: &mut HostCall<'_>,
+    actor: TableId,
+    s: State,
+    frame: bool,
+) -> Result<(), Error> {
     macro_rules! set {
         ($key:literal, $value:expr) => {
-            assign(call, actor, $key, $value, &s)?
+            assign(call, actor, $key, $value, &s, frame)?
         };
     }
     macro_rules! scalar {
@@ -312,9 +444,9 @@ fn write(call: &mut HostCall<'_>) -> Result<(), Error> {
     set!("__songlua_state_base_rotation", value);
     scalar!("__songlua_state_halign", s.halign);
     scalar!("__songlua_state_valign", s.valign);
-    let value = call.try_intern(crate::effect_mode_label(s.effect_mode).as_bytes())?;
+    let value = call.intern_static(crate::effect_mode_label(s.effect_mode).as_bytes())?;
     set!("__songlua_state_effect_mode", value);
-    let value = call.try_intern(crate::effect_clock_label(s.effect_clock).as_bytes())?;
+    let value = call.intern_static(crate::effect_clock_label(s.effect_clock).as_bytes())?;
     set!("__songlua_state_effect_clock", value);
     set!(
         "__songlua_state_effect_timer",
@@ -327,8 +459,8 @@ fn write(call: &mut HostCall<'_>) -> Result<(), Error> {
     scalar!("__songlua_state_effect_period", s.effect_period);
     let value = sprites::vector_value(call, &s.diffuse)?;
     call.with_roots(&[value], |call| {
-        assign(call, actor, "__songlua_state_diffuse", value, &s)?;
-        assign(call, actor, "__songlua_diffuse", value, &s)
+        assign(call, actor, "__songlua_state_diffuse", value, &s, frame)?;
+        assign(call, actor, "__songlua_diffuse", value, &s, frame)
     })?;
     let value = sprites::vector_value(call, &s.glow)?;
     set!("__songlua_state_glow", value);
@@ -343,7 +475,9 @@ fn write(call: &mut HostCall<'_>) -> Result<(), Error> {
         set!("__songlua_state_stretch_rect", value);
     }
     let known = call.store().actors.contains_key(&actor);
-    if known {
+    if frame && known {
+        song_replay::sync_frame_getters(call, actor)?;
+    } else if known {
         song_replay::sync_getters(call, actor)?;
     }
     Ok(())

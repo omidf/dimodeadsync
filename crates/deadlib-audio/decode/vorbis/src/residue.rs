@@ -6,6 +6,19 @@ use crate::{
 #[path = "residue_reference.rs"]
 mod reference_tests;
 
+// Classbook symbols fit in 24 bits and residues have at most 64 classes.
+// Rounding the reciprocal up adds less than 1/256 to the quotient, which
+// cannot reach the next integer (at least 1/64 away).
+const CLASS_RECIPROCALS: [u64; 65] = {
+    let mut reciprocals = [0; 65];
+    let mut classes = 1;
+    while classes < reciprocals.len() {
+        reciprocals[classes] = (1u64 << 32).div_ceil(classes as u64);
+        classes += 1;
+    }
+    reciprocals
+};
+
 pub(crate) struct Output<'a> {
     pub behavior: ResidueBehavior,
     pub layout: Residue2Layout,
@@ -26,9 +39,31 @@ pub(crate) fn decode(
     bits: &mut BitReader<'_>,
     output: &mut Output<'_>,
 ) -> Result<(), Error> {
+    decode_layout::<false>(config, books, bits, output)
+}
+
+/// Accumulate type-two residue for two channels into interleaved scratch.
+pub(crate) fn decode_stereo(
+    config: &Residue,
+    books: &[Codebook],
+    bits: &mut BitReader<'_>,
+    output: &mut Output<'_>,
+) -> Result<(), Error> {
+    debug_assert_eq!(config.kind, 2);
+    debug_assert_eq!(output.bundle, [0, 1]);
+    debug_assert_eq!(output.spectrum.len(), output.bins * 2);
+    decode_layout::<true>(config, books, bits, output)
+}
+
+fn decode_layout<const STEREO: bool>(
+    config: &Residue,
+    books: &[Codebook],
+    bits: &mut BitReader<'_>,
+    output: &mut Output<'_>,
+) -> Result<(), Error> {
     let exhausted = bits.is_exhausted();
     let behavior = output.behavior;
-    let result = decode_inner(config, books, bits, output);
+    let result = decode_inner::<STEREO>(config, books, bits, output);
     finish_reader(bits, behavior, exhausted, result)
 }
 fn finish_reader(
@@ -45,7 +80,7 @@ fn finish_reader(
     }
     result
 }
-fn decode_inner(
+fn decode_inner<const STEREO: bool>(
     config: &Residue,
     books: &[Codebook],
     bits: &mut BitReader<'_>,
@@ -55,7 +90,7 @@ fn decode_inner(
     if channels == 0 || !output.bundle.iter().any(|&ch| output.nonzero[ch]) {
         return Ok(());
     }
-    let interleaved = config.kind == 2;
+    let interleaved = STEREO || config.kind == 2;
     let actual = output.bins * if interleaved { channels } else { 1 };
     let begin = (config.begin as usize).min(actual);
     let end = (config.end as usize).min(actual);
@@ -73,6 +108,7 @@ fn decode_inner(
     let dimensions = classbook.dimensions();
     let vectors = if interleaved { 1 } else { channels };
     let classifications = config.books.len() as u32;
+    let reciprocal = CLASS_RECIPROCALS[classifications as usize];
     // libvorbis runs only through the highest active cascade bit. In
     // particular an all-zero cascade consumes no phrasebook words, which
     // matters when a later submap reads from this same packet bit reader.
@@ -91,12 +127,14 @@ fn decode_inner(
                         continue;
                     }
                     let mut value = classbook.decode_scalar(bits)?;
+                    debug_assert!(value < (1 << 24));
                     for i in (0..dimensions).rev() {
+                        let quotient = ((u64::from(value) * reciprocal) >> 32) as u32;
                         if i < partitions - partition {
                             output.classes[ch * partitions + partition + i] =
-                                (value % classifications) as u8;
+                                (value - quotient * classifications) as u8;
                         }
-                        value /= classifications;
+                        value = quotient;
                     }
                     if value != 0 {
                         // Historical encoders can declare a phrasebook larger
@@ -126,7 +164,38 @@ fn decode_inner(
                         continue;
                     }
                     let start = begin + partition * partition_size;
-                    decode_partition(config.kind, bits, book, output, ch, start, partition_size)?;
+                    if STEREO {
+                        let end = start + partition_size;
+                        let range = if output.layout == Residue2Layout::Libvorbis {
+                            (start & !1)..(end & !1)
+                        } else {
+                            start..end
+                        };
+                        let dest = &mut output.spectrum[range];
+                        match book.dimensions() {
+                            2 => add_stereo_vectors::<2>(dest, book, bits)?,
+                            4 => add_stereo_vectors::<4>(dest, book, bits)?,
+                            8 => add_stereo_vectors::<8>(dest, book, bits)?,
+                            _ => {
+                                for dest in dest.chunks_mut(book.dimensions()) {
+                                    let vector = book.decode_vector(bits)?;
+                                    for (sample, &value) in dest.iter_mut().zip(vector) {
+                                        *sample += value;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        decode_partition(
+                            config.kind,
+                            bits,
+                            book,
+                            output,
+                            ch,
+                            start,
+                            partition_size,
+                        )?;
+                    }
                 }
                 partition += 1;
             }
@@ -134,6 +203,37 @@ fn decode_inner(
     }
     Ok(())
 }
+fn add_stereo_vectors<const DIM: usize>(
+    dest: &mut [f32],
+    book: &Codebook,
+    bits: &mut BitReader<'_>,
+) -> Result<(), Error> {
+    if dest.is_empty() {
+        return Ok(());
+    }
+    let vectors = book.vector_table::<DIM>()?;
+    let (full, tail) = dest.as_chunks_mut::<DIM>();
+    if DIM == 2
+        && let Some(decoder) = book.prefix_vector_decoder(vectors)
+    {
+        decoder.add_vectors(bits, full)?;
+    } else {
+        for samples in full {
+            let vector = &vectors[book.decode_scalar(bits)? as usize];
+            for i in 0..DIM {
+                samples[i] += vector[i];
+            }
+        }
+    }
+    if !tail.is_empty() {
+        let vector = &vectors[book.decode_scalar(bits)? as usize];
+        for (sample, &value) in tail.iter_mut().zip(vector) {
+            *sample += value;
+        }
+    }
+    Ok(())
+}
+
 fn decode_partition(
     kind: u8,
     bits: &mut BitReader<'_>,
@@ -279,6 +379,50 @@ mod tests {
     fn vector_book() -> Codebook {
         vector_book_dimensions(2)
     }
+
+    #[test]
+    fn stereo_scratch_matches_planar_residue_with_partial_vectors() {
+        let books = [vector_book_dimensions(1), vector_book_dimensions(3)];
+        let config = Residue {
+            kind: 2,
+            begin: 1,
+            end: 26,
+            partition_size: 5,
+            classbook: 0,
+            books: vec![[Some(1), Some(1), None, None, None, None, None, None]],
+        };
+        for layout in [Residue2Layout::Interleaved, Residue2Layout::Libvorbis] {
+            for behavior in [ResidueBehavior::Vorbis, ResidueBehavior::Libvorbis] {
+                for len in 0..=4 {
+                    let packet = [0; 4];
+                    let mut planar = [0.0; 32];
+                    let mut stereo = [0.0; 32];
+                    let mut bits = BitReader::new(&packet[..len]);
+                    let mut reference_bits = bits.clone();
+                    let mut output = Output {
+                        behavior,
+                        layout,
+                        spectrum: &mut planar,
+                        stride: 16,
+                        bins: 16,
+                        bundle: &[0, 1],
+                        nonzero: &[true, true],
+                        classes: &mut [0; 5],
+                    };
+                    let reference = decode(&config, &books, &mut reference_bits, &mut output);
+                    output.spectrum = &mut stereo;
+                    let actual = decode_stereo(&config, &books, &mut bits, &mut output);
+                    assert_eq!(actual, reference);
+                    assert_eq!(bits.position(), reference_bits.position());
+                    assert_eq!(bits.is_exhausted(), reference_bits.is_exhausted());
+                    for (i, &[left, right]) in stereo.as_chunks::<2>().0.iter().enumerate() {
+                        assert_eq!([left, right], [planar[i], planar[16 + i]]);
+                    }
+                }
+            }
+        }
+    }
+
     fn vector_book_dimensions(dimensions: usize) -> Codebook {
         let mut bits = BitWriter::new();
         for (value, width) in [
@@ -625,6 +769,114 @@ mod tests {
                 },
             )
             .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefix_partition_tests {
+    use super::*;
+    use crate::{Limits, bitpack::BitWriter};
+
+    fn vector_book(lengths: &[u8]) -> Codebook {
+        let mut packed = BitWriter::new();
+        for (value, width) in [
+            (0x564342, 24),
+            (2, 16),
+            (lengths.len() as u32, 24),
+            (0, 1),
+            (1, 1),
+        ] {
+            packed.write(value, width).unwrap();
+        }
+        for &length in lengths {
+            packed.write(u32::from(length != 0), 1).unwrap();
+            if length != 0 {
+                packed.write(u32::from(length - 1), 5).unwrap();
+            }
+        }
+        for (value, width) in [(2, 4), (0, 32), ((788 << 21) | 1, 32), (3, 4), (0, 1)] {
+            packed.write(value, width).unwrap();
+        }
+        for entry in 0..lengths.len() {
+            packed.write((entry * 3 % 16) as u32, 4).unwrap();
+            packed.write((entry * 7 % 16) as u32, 4).unwrap();
+        }
+        Codebook::read(
+            &mut BitReader::new(&packed.finish().unwrap()),
+            &Limits::default(),
+        )
+        .unwrap()
+    }
+
+    fn state(bits: &BitReader<'_>) -> (usize, usize, bool) {
+        (bits.position(), bits.remaining(), bits.is_exhausted())
+    }
+
+    #[test]
+    fn accelerated_stereo_matches_planar_on_partial_vectors_and_truncation() {
+        let mut deep: Vec<u8> = (1..=32).collect();
+        deep.push(32);
+        for lengths in [vec![2, 4, 4, 4, 4, 2, 3, 3], deep] {
+            let books = [vector_book(&[1]), vector_book(&lengths)];
+            assert!(
+                books[1]
+                    .prefix_vector_decoder(books[1].vector_table::<2>().unwrap())
+                    .is_some()
+            );
+            let config = Residue {
+                kind: 2,
+                begin: 1,
+                end: 36,
+                partition_size: 5,
+                classbook: 0,
+                books: vec![[Some(1), Some(1), None, None, None, None, None, None]],
+            };
+            for layout in [Residue2Layout::Interleaved, Residue2Layout::Libvorbis] {
+                for behavior in [ResidueBehavior::Vorbis, ResidueBehavior::Libvorbis] {
+                    for payload in [
+                        [0; 12],
+                        [255; 12],
+                        [
+                            0xfe, 0xff, 0xff, 0xff, 0x51, 0x83, 0x19, 0x42, 0x53, 0xaa, 0x55, 0xff,
+                        ],
+                    ] {
+                        for length in 0..=payload.len() {
+                            for offset in 0..8 {
+                                let mut bits = BitReader::new(&payload[..length]);
+                                let mut reference_bits = bits.clone();
+                                assert_eq!(bits.read(offset), reference_bits.read(offset));
+                                let mut planar = [0.125; 64];
+                                let mut stereo = [0.125; 64];
+                                let mut out = Output {
+                                    behavior,
+                                    layout,
+                                    spectrum: &mut planar,
+                                    stride: 32,
+                                    bins: 32,
+                                    bundle: &[0, 1],
+                                    nonzero: &[true, true],
+                                    classes: &mut [0; 7],
+                                };
+                                let reference =
+                                    decode(&config, &books, &mut reference_bits, &mut out);
+                                out.spectrum = &mut stereo;
+                                out.classes.fill(0);
+                                let actual = decode_stereo(&config, &books, &mut bits, &mut out);
+                                assert_eq!(actual, reference, "length={length}, offset={offset}");
+                                assert_eq!(state(&bits), state(&reference_bits));
+                                for (bin, samples) in stereo.as_chunks::<2>().0.iter().enumerate() {
+                                    assert_eq!(
+                                        [samples[0].to_bits(), samples[1].to_bits()],
+                                        [planar[bin].to_bits(), planar[32 + bin].to_bits()],
+                                        "bin={bin}, length={length}, offset={offset}",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

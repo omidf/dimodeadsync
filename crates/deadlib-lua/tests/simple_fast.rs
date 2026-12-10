@@ -1,6 +1,157 @@
 use deadlib_lua::{Value, Vm, compile};
 
 #[test]
+fn cached_global_writes_preserve_deleted_slots_and_newindex() {
+    let program = compile(
+        br#"
+local env = {}
+local function write(value) slot = value end
+setfenv(write, env)
+for i = 1, 100 do
+    write(i)
+    assert(env.slot == i)
+    write(nil)
+    assert(env.slot == nil and pcall(next, env, 'slot'))
+    collectgarbage('step', 1)
+end
+write(17)
+local calls = 0
+setmetatable(env, {__newindex = function(t, k, v)
+    assert(t == env and k == 'slot')
+    calls = calls + 1
+    if v ~= nil then rawset(t, k, v) end
+end})
+write(nil)
+assert(calls == 0 and env.slot == nil)
+write(nil)
+write(40)
+write(42)
+assert(calls == 2 and env.slot == 42)
+return env.slot
+"#,
+    )
+    .unwrap();
+    for native_order in [false, true] {
+        for checked in [false, true] {
+            let mut vm = if native_order {
+                Vm::try_new_with_lua51_table_order().unwrap()
+            } else {
+                Vm::new()
+            };
+            if checked {
+                vm.set_instruction_limit(Some(u64::MAX));
+            }
+            assert_eq!(vm.execute(&program).unwrap(), [Value::Number(42.0)]);
+        }
+    }
+}
+
+#[test]
+fn numeric_vararg_relays_keep_defaults_results_and_dispatch_guards() {
+    let program = compile(
+        br#"
+        local function target(first, ...)
+            local second, third, fourth = ...
+            return first + (second or 0) * 3, (third or 0) * 5 + (fourth or 0) * 7
+        end
+        local function relay(...) return target(...) end
+        local function one(x) return relay(x) end
+        local function check(x, y, z, w)
+            local a, b = relay(x, y, z, w)
+            return a, b
+        end
+        for i = 1, 4 do
+            local a, b = relay(4)
+            assert(a == 4 and b == 0)
+            a, b = relay(4, 6)
+            assert(a == 22 and b == 0)
+            a, b = check(4, 6, 8, 10)
+            assert(a == 22 and b == 110)
+        end
+        assert(one(4) == 4)
+        local object = setmetatable({}, {__mul = function(_, weight)
+            assert(weight == 3)
+            return 7
+        end})
+        local a, b = check(4, object, false, nil)
+        assert(a == 11 and b == 0)
+        target = function(x, ...) return x - 1, 39 end
+        a, b = check(4, 6, 8, 10)
+        return a + b
+        "#,
+    )
+    .unwrap();
+    let mut vm = Vm::new();
+    assert_eq!(vm.execute(&program).unwrap(), [Value::Number(42.0)]);
+    vm.set_instruction_limit(Some(u64::MAX));
+    assert_eq!(vm.execute(&program).unwrap(), [Value::Number(42.0)]);
+}
+
+#[test]
+fn branched_vararg_sums_recheck_arrays_targets_and_rounding() {
+    let program = compile(
+        br#"
+        local function setup(values, selectors)
+            local function target(a, ...)
+                local b, c = ...
+                return a + (b or 0) * 2, (c or 0) * -3
+            end
+            local function relay(...) return target(...) end
+            local function scan(first, last, step, total)
+                for i = first, last, step do
+                    local x, selected = values[i], selectors[i]
+                    local a, b
+                    if selected == 1 then
+                        a, b = relay(x, x - 4)
+                    elseif selected == 2 then
+                        a, b = relay(x, x + 5, x * 2)
+                    else
+                        a, b = relay(x)
+                    end
+                    total = total + a + b
+                end
+                return total
+            end
+            return scan, function(new) target = new end
+        end
+        local values, selectors = {}, {}
+        for i = 1, 192 do
+            values[i] = (i % 19 - 10) / 4
+            selectors[i] = i % 3
+        end
+        local scan, retarget = setup(values, selectors)
+        local a = scan(1, 192, 1, 0)
+        local b = scan(1, 192, 1, 21)
+        values[81] = 11
+        local c = scan(1, 192, 1, 0)
+        selectors[149] = 2
+        local d = scan(1, 192, 1, 0)
+        local e = scan(192, 1, -1, 1e16)
+        retarget(function(a, ...)
+            local b = ...
+            return a - (b or 0), 3
+        end)
+        local f = scan(1, 192, 1, 0)
+        local hits = 0
+        values[5] = nil
+        setmetatable(values, {__index = function(_, key)
+            assert(key == 5)
+            hits = hits + 1
+            return 15
+        end})
+        local g = scan(1, 192, 1, 0)
+        assert(hits == 1)
+        return a, b, c, d, e, f, g
+        "#,
+    )
+    .unwrap();
+    let mut vm = Vm::new();
+    let optimized = vm.execute(&program).unwrap().to_vec();
+    vm.set_instruction_limit(Some(u64::MAX));
+    assert_eq!(vm.execute(&program).unwrap(), optimized);
+}
+
+#[test]
 fn fast_table_lengths_match_observed_execution_and_ignore_table_len_metamethods() {
     let program = compile(
         br#"
@@ -340,7 +491,12 @@ return out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[9], out[10], 
             Value::String(id) => String::from_utf8(vm.string_bytes(id).unwrap().to_vec()).unwrap(),
             other => format!("{other:?}"),
         };
-        results.push(values.iter().map(|&value| text(&vm, value)).collect::<Vec<_>>());
+        results.push(
+            values
+                .iter()
+                .map(|&value| text(&vm, value))
+                .collect::<Vec<_>>(),
+        );
     }
     assert_eq!(results[0], results[1]);
     assert_eq!(
@@ -364,4 +520,27 @@ return out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[9], out[10], 
             "(deadlib-lua):34: loop in gettable",
         ]
     );
+}
+#[test]
+fn comparison_calls_return_booleans_and_preserve_metamethod_dispatch() {
+    let program = compile(
+        br#"
+        local function less(a,b) return a<b end
+        local function inverted(a,b) return not(a>=b) end
+        local function equal(a,b) return a==b end
+        local first, extra = less(2,3)
+        assert(first == true and extra == nil and less(3,2) == false)
+        assert(inverted(2,3) == true and inverted(3,2) == false)
+        local z = 0
+        assert(equal(z,-z) and not equal(z/z,z/z))
+        local calls = 0
+        local mt = {__lt=function(a,b) calls=calls+1; return a.n<b.n end}
+        local a,b = setmetatable({n=2},mt),setmetatable({n=3},mt)
+        assert(less(a,b) and calls==1)
+        assert(less(4,5) and calls==1)
+        return 42
+        "#,
+    )
+    .unwrap();
+    assert_eq!(Vm::new().execute(&program).unwrap(), [Value::Number(42.0)]);
 }

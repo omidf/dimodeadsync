@@ -638,6 +638,7 @@ mod tests {
 
     fn test_chart(difficulty: &str, meter: u32, has_note_data: bool) -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".to_string(),
             difficulty: difficulty.to_string(),
             description: String::new(),
@@ -709,6 +710,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 123,
             precise_last_second_seconds: 123.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: Some(123.0),
             last_second_hint: 0.0,
             charts: Vec::new(),

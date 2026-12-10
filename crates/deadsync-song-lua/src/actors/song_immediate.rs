@@ -47,11 +47,21 @@ pub(super) struct Dispatch {
 
 #[derive(Default)]
 pub(super) struct Capture {
-    touched: Vec<usize>,
-    pub(super) frames: HashMap<usize, SongReplayImmediateUpdates>,
+    // Overlay indices are dense. Rows themselves stay in first-touch order.
+    row_by_index: Vec<usize>,
+    frames: Vec<SongReplayImmediateUpdates>,
+    // The compiler returns rows after a successful drain. Keep their buffers
+    // for subsequent frames while publishing in the usual touched order.
+    recycled: Vec<SongReplayImmediateUpdates>,
+    // Actual setters are discontinuities; published tween/effect poses are
+    // samples of continuous motion. Retain that distinction until frame drain.
+    step_player_indices: [Option<usize>; crate::LUA_PLAYERS],
+    player_step_targets: [u128; crate::LUA_PLAYERS],
     pending: HashMap<usize, Vec<(Target, UpdateValue)>>,
-    pub(super) prior_positions: HashMap<usize, [f32; 3]>,
+    pub(super) prior_positions: Vec<[f32; 3]>,
 }
+
+const UNTOUCHED: usize = usize::MAX;
 
 fn replace(values: &mut Vec<(Target, UpdateValue)>, target: Target, value: UpdateValue) {
     if let Some((_, old)) = values.iter_mut().find(|(key, _)| *key == target) {
@@ -69,6 +79,9 @@ impl Capture {
         pose: crate::tween_pose::TweenPose,
     ) {
         let frame = self.touch(index);
+        if targets == 0 {
+            return;
+        }
         for target in crate::tween_pose::TARGETS {
             if targets & (1_u128 << target as usize) != 0 {
                 let value = pose.get(target);
@@ -78,13 +91,21 @@ impl Capture {
         }
     }
     pub(super) fn touch(&mut self, index: usize) -> &mut SongReplayImmediateUpdates {
-        self.frames.entry(index).or_insert_with(|| {
-            self.touched.push(index);
-            SongReplayImmediateUpdates {
-                overlay_index: index,
-                ..Default::default()
-            }
-        })
+        if index >= self.row_by_index.len() {
+            self.row_by_index.resize(index + 1, UNTOUCHED);
+        }
+        let slot = &mut self.row_by_index[index];
+        if *slot == UNTOUCHED {
+            let mut row = self.recycled.pop().unwrap_or_default();
+            row.overlay_index = index;
+            *slot = self.frames.len();
+            self.frames.push(row);
+        }
+        &mut self.frames[*slot]
+    }
+
+    pub(super) fn frame(&self, index: usize) -> Option<&SongReplayImmediateUpdates> {
+        self.frames.get(*self.row_by_index.get(index)?)
     }
 
     pub(super) fn record(
@@ -127,21 +148,69 @@ impl Capture {
     }
 
     fn drain(&mut self, include_empty: bool) -> Vec<SongReplayImmediateUpdates> {
-        self.touched
-            .drain(..)
-            .map(|index| self.frames.remove(&index).unwrap())
-            .filter(|frame| {
-                include_empty
-                    || frame.tween_reset
+        self.player_step_targets.fill(0);
+        for frame in &self.frames {
+            self.row_by_index[frame.overlay_index] = UNTOUCHED;
+        }
+        let mut frames = std::mem::take(&mut self.frames);
+        if !include_empty {
+            frames.retain(|frame| {
+                frame.tween_reset
                     || !frame.values.is_empty()
                     || !frame.scheduled.is_empty()
                     || !frame.final_values.is_empty()
-            })
-            .collect()
+            });
+        }
+        frames
+    }
+
+    fn recycle(&mut self, mut frames: Vec<SongReplayImmediateUpdates>) {
+        self.recycled.extend(frames.drain(..).map(|mut frame| {
+            frame.values.clear();
+            frame.scheduled.clear();
+            frame.final_values.clear();
+            frame.tween_reset = false;
+            frame
+        }));
+        if self.frames.is_empty() && frames.capacity() > self.frames.capacity() {
+            self.frames = frames;
+        }
     }
 }
 
 impl Actors {
+    pub(crate) fn track_song_player_steps(
+        &self,
+        vm: &mut Vm,
+        screen: ActorScene,
+        indices: [Option<usize>; crate::LUA_PLAYERS],
+    ) {
+        let store = vm.store();
+        if let Some(capture) = store
+            .scenes
+            .get_mut(&screen.id)
+            .and_then(|scene| scene.song_session.as_mut())
+            .and_then(|session| session.messages.as_mut())
+        {
+            capture.immediate.step_player_indices = indices;
+        }
+    }
+
+    pub(crate) fn song_player_step_targets(
+        &self,
+        vm: &Vm,
+        screen: ActorScene,
+    ) -> [u128; crate::LUA_PLAYERS] {
+        vm.store_ref()
+            .scenes
+            .get(&screen.id)
+            .and_then(|scene| scene.song_session.as_ref())
+            .and_then(|session| session.messages.as_ref())
+            .map_or([0; crate::LUA_PLAYERS], |capture| {
+                capture.immediate.player_step_targets
+            })
+    }
+
     pub(crate) fn set_song_pending_overlay_updates(
         &self,
         vm: &mut Vm,
@@ -268,21 +337,58 @@ impl Actors {
         if store.replay_frame?.0 != screen.id {
             return None;
         }
-        Some(
-            store
-                .scenes
-                .get_mut(&screen.id)?
-                .song_session
-                .as_mut()?
-                .messages
-                .as_mut()?
-                .immediate
-                .drain(include_empty),
-        )
+        let capture = store
+            .scenes
+            .get_mut(&screen.id)?
+            .song_session
+            .as_mut()?
+            .messages
+            .as_mut()?;
+        // Sample after all Sprite::Update calls. Each sprite can advance the
+        // same movie, and later siblings can apply rate, loop or rewind.
+        for actor in &store.movie_sprites {
+            if let Some(&index) = capture.indices.get(actor)
+                && let Some((position, looping)) = store
+                    .actors
+                    .get(actor)
+                    .and_then(sprite_animation::movie_sample)
+            {
+                capture.immediate.record(
+                    index,
+                    Target::MoviePositionSeconds,
+                    UpdateValue::F32(position),
+                    None,
+                );
+                capture.immediate.record(
+                    index,
+                    Target::SpriteLoop,
+                    UpdateValue::Bool(looping),
+                    None,
+                );
+            }
+        }
+        Some(capture.immediate.drain(include_empty))
     }
 
     pub(crate) fn chronological_song_capture(&self, vm: &Vm) -> bool {
         vm.store_ref().replay_clock.is_some()
+    }
+
+    pub(crate) fn recycle_song_overlay_updates(
+        &self,
+        vm: &mut Vm,
+        screen: ActorScene,
+        frames: Vec<SongReplayImmediateUpdates>,
+    ) {
+        let store = vm.store();
+        if let Some(capture) = store
+            .scenes
+            .get_mut(&screen.id)
+            .and_then(|scene| scene.song_session.as_mut())
+            .and_then(|session| session.messages.as_mut())
+        {
+            capture.immediate.recycle(frames);
+        }
     }
 
     /// Metadata classification performs no authored calls. If it fails, retain
@@ -305,10 +411,10 @@ impl Actors {
             .as_mut()
             .unwrap()
             .immediate;
-        debug_assert!(capture.touched.is_empty() && capture.frames.is_empty());
+        debug_assert!(capture.frames.is_empty());
         for frame in frames {
-            capture.touched.push(frame.overlay_index);
-            capture.frames.insert(frame.overlay_index, frame);
+            let index = frame.overlay_index;
+            *capture.touch(index) = frame;
         }
     }
 }
@@ -333,11 +439,58 @@ pub(super) fn context(store: &Store, id: TableId) -> Option<(u64, usize)> {
     Some((owner, *capture.indices.get(&id)?))
 }
 
+pub(super) fn record_pose_step(store: &mut Store, id: TableId, targets: u128, fallback: bool) {
+    if targets == 0 {
+        return;
+    }
+    let Some((owner, index)) = context(store, id) else {
+        return;
+    };
+    let actor = &store.actors[&id];
+    // Ordinary queues identify a live back tween. Sampled actors retain their
+    // physical entries after completion; their scheduled/retargeted updates
+    // decide whether a setter changes a pending tween instead. Otherwise the
+    // setter changes the current pose on this frame, never before.
+    if (!fallback && !actor.queue.is_empty())
+        || actor
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.scheduled())
+    {
+        return;
+    }
+    let capture = store
+        .scenes
+        .get_mut(&owner)
+        .unwrap()
+        .song_session
+        .as_mut()
+        .unwrap()
+        .messages
+        .as_mut()
+        .unwrap();
+    for (player_index, player_targets) in capture
+        .immediate
+        .step_player_indices
+        .into_iter()
+        .zip(&mut capture.immediate.player_step_targets)
+    {
+        if player_index == Some(index) {
+            *player_targets |= targets;
+        }
+    }
+}
+
 pub(super) fn record(call: &mut HostCall<'_>, id: TableId, target: Target, value: UpdateValue) {
     capture::retain_render_update(call.store(), id, target, &value, true);
     record_frame(call, id, target, value);
 }
-fn record_frame(call: &mut HostCall<'_>, id: TableId, target: Target, value: UpdateValue) {
+pub(super) fn record_frame(
+    call: &mut HostCall<'_>,
+    id: TableId,
+    target: Target,
+    value: UpdateValue,
+) {
     if context(&call.store(), id).is_none() {
         return;
     }

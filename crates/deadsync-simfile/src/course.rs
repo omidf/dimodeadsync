@@ -1,5 +1,6 @@
 use crate::runtime_cache;
 use crate::scan::{RuntimeScanLogEntry, fmt_scan_time, push_unique_path};
+use deadlib_hash::{Xxh64, xxh64};
 use deadsync_chart::{ChartData, SongData, SongPack};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -9,7 +10,8 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use twox_hash::XxHash64;
+
+const AUTOGEN_NONSTOP_FILE: &str = "__deadsync_autogen_nonstop_random.crs";
 
 pub use rssp::course::{
     CourseEntry, CourseFile, CourseSong, Difficulty, SongSelect, SongSort, StepsSpec,
@@ -17,6 +19,11 @@ pub use rssp::course::{
 };
 
 pub type LoadedCourse = (PathBuf, CourseFile);
+
+#[must_use]
+pub fn is_autogen_course_path(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == AUTOGEN_NONSTOP_FILE)
+}
 
 pub const COURSE_RATING_ORDER: [Difficulty; 6] = [
     Difficulty::Beginner,
@@ -27,14 +34,7 @@ pub const COURSE_RATING_ORDER: [Difficulty; 6] = [
     Difficulty::Edit,
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CourseType {
-    #[default]
-    Nonstop,
-    Oni,
-    Endless,
-    Survival,
-}
+pub use deadsync_rules::course::CourseType;
 
 #[must_use]
 pub fn course_type(course: &CourseFile) -> CourseType {
@@ -476,7 +476,7 @@ fn fixed_course_stage(
     if song.charts.is_empty() {
         return None;
     }
-    let mut indices = smallvec::SmallVec::<[usize; 8]>::with_capacity(song.charts.len());
+    let mut indices = deadlib_collection::SmallVec::<[usize; 8]>::with_capacity(song.charts.len());
     for (index, chart) in song.charts.iter().enumerate() {
         if chart.has_note_data
             && chart.chart_type.eq_ignore_ascii_case(chart_type)
@@ -1036,16 +1036,14 @@ fn random_pick_index(seed: u64, course_path: &Path, entry_index: usize, len: usi
     if len <= 1 {
         return 0;
     }
-    let mut hasher = XxHash64::with_seed(seed);
+    let mut hasher = Xxh64::with_seed(seed);
     hasher.write(course_path.to_string_lossy().as_bytes());
     hasher.write_u64(entry_index as u64);
     (hasher.finish() as usize) % len
 }
 
 fn song_key_hash(song_key: &str) -> u64 {
-    let mut hasher = XxHash64::with_seed(0x53_4f_4e_47_53_45_4c);
-    hasher.write(song_key.as_bytes());
-    hasher.finish()
+    xxh64(0x53_4f_4e_47_53_45_4c, song_key.as_bytes())
 }
 
 #[must_use]
@@ -1169,7 +1167,7 @@ pub fn autogen_nonstop_group_courses(
         out.push((
             courses_root
                 .join(group_name)
-                .join("__deadsync_autogen_nonstop_random.crs"),
+                .join(AUTOGEN_NONSTOP_FILE),
             CourseFile {
                 name: format!("{display_name} Random"),
                 name_translit: String::new(),
@@ -1545,6 +1543,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: Vec::new(),
@@ -1558,6 +1557,7 @@ mod tests {
         hash: &str,
     ) -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".to_string(),
             difficulty: difficulty.to_string(),
             description: String::new(),

@@ -32,8 +32,8 @@
 //! every range it can into one multi-range request. A preview that cost ten
 //! "downloads" would be a lie told about somebody's pack.
 //!
-//! **Decoding is not ours.** The `zip` crate does local headers, inflate, CRC
-//! and zip64; all it needs is `Read + Seek`. [`SparseReader`] gives it one over
+//! **Decoding is shared.** The native `deadlib-archive` ZIP reader handles
+//! local headers, inflate, CRC and ZIP64; all it needs is `Read + Seek`. [`SparseReader`] gives it one over
 //! the bytes actually fetched, each at its real offset in the file, and fails
 //! any read of a byte that was not. What the crate will not do is say where an
 //! entry's bytes are without reading them -- and reading them is the thing
@@ -43,8 +43,9 @@
 //!
 //! Everything here blocks on the network or the disk. Worker threads only.
 
+use crate::network;
 use crate::stepmaniaonline as smo;
-use deadsync_net as network;
+use deadlib_archive::zip::{ArchiveOffset, Config, ZipArchive, ZipError, ZipFile};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -52,9 +53,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use zip::ZipArchive;
-use zip::read::{ArchiveOffset, Config, ZipFile};
-use zip::result::ZipError;
 
 pub(crate) const PACK_URL_BASE: &str = "https://stepmaniaonline.net/download/pack/";
 
@@ -113,7 +111,8 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 /// bound; the buffer grows to what actually arrives.
 const MAX_RESERVE_BYTES: usize = 8 * 1024 * 1024;
 const CANCELLED: &str = "cancelled";
-const AUDIO_EXTENSIONS: [&str; 6] = ["ogg", "mp3", "wav", "flac", "opus", "oga"];
+/// Audio extensions accepted by pack indexing and preview selection/downloads.
+pub(crate) const AUDIO_EXTENSIONS: [&str; 7] = ["ogg", "mp3", "wav", "wave", "flac", "opus", "oga"];
 /// The most an entry read alongside a song folder may weigh, either way. A
 /// `Pack.ini` is a few hundred bytes; this is the relay's bound on one.
 const MAX_ALSO_BYTES: u64 = 64 * 1024;
@@ -221,7 +220,7 @@ fn smo_error(error: smo::StepManiaOnlineError) -> ArchiveError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ZipEntry {
-    /// The path inside the archive, exactly as the `zip` crate decodes it.
+    /// The path inside the archive, exactly as the native ZIP reader decodes it.
     pub name: String,
     pub compressed: u64,
     pub uncompressed: u64,
@@ -298,7 +297,7 @@ pub(crate) struct PackIndex {
     /// bytes. `None` when the server gave no strong one; the total still
     /// catches most replacements.
     pub etag: Option<String>,
-    /// Every entry, in central-directory order -- which is the `zip` crate's
+    /// Every entry, in central-directory order -- which is the native ZIP reader's
     /// `by_index` order. A name the directory repeats appears once, at its
     /// first position, carrying its last record, because that is what the
     /// crate does with it.
@@ -674,7 +673,7 @@ fn fetch_borrowed_banner_with(
     ) {
         Ok(_) => Some(name),
         Err(error) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Could not fetch the banner '{}' borrows from its pack: {error}",
                 staged.display()
             );
@@ -924,7 +923,7 @@ impl Transport for Http<'_> {
 }
 
 /// `bytes a-b/total` as `(a, b + 1, total)`.
-fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
     let value = value.trim();
     let rest = value
         .get(..5)
@@ -956,7 +955,7 @@ fn multipart_boundary(content_type: &str) -> Option<String> {
 }
 
 /// A strong validator, or nothing. A weak one may not be used in `If-Range`.
-fn strong_etag(tag: Option<&str>) -> Option<String> {
+pub(crate) fn strong_etag(tag: Option<&str>) -> Option<String> {
     tag.map(str::trim)
         .filter(|tag| !tag.is_empty() && !tag.starts_with("W/"))
         .map(str::to_owned)
@@ -1521,7 +1520,7 @@ struct Directory {
 }
 
 /// The end-of-central-directory record, searched for from the end of the file
-/// back across the longest comment the format allows, the way the `zip` crate
+/// back across the longest comment the format allows, the way the native ZIP reader
 /// searches -- so both settle on the same record.
 fn locate_directory(tail: &[u8], tail_start: u64, total: u64) -> Result<Directory, ArchiveError> {
     let Some(mut at) = tail.len().checked_sub(EOCD_LEN) else {
@@ -1664,7 +1663,7 @@ fn read_zip64_end(
 
 /// One central-directory record, as far as planning needs it.
 struct RawEntry {
-    /// What the `zip` crate keys the entry by: the raw name, or the Info-ZIP
+    /// What the native ZIP reader keys the entry by: the raw name, or the Info-ZIP
     /// Unicode path that replaces it.
     key: Vec<u8>,
     /// The raw name alone, whatever replaces it: how the relay names the
@@ -1734,9 +1733,9 @@ fn parse_directory(bytes: &[u8], count: u64) -> Result<Vec<RawEntry>, ArchiveErr
 }
 
 /// The two extra fields that change what an entry is: zip64 sizes and
-/// offsets, and a Unicode path. Read the way the crate reads them -- including
-/// its habit of taking all three zip64 values whenever the field is long
-/// enough to hold them -- so both agree on where every entry is.
+/// offsets, and a Unicode path. Retain the planner's full-field ZIP64
+/// interpretation when all three values are present, separately from the
+/// payload reader's decoding of the entry metadata.
 fn read_extra_fields(extra: &[u8], entry: &mut RawEntry) -> Result<(), ArchiveError> {
     let mut at = 0;
     while let (Some(kind), Some(len)) = (read_u16(extra, at), read_u16(extra, at + 2)) {
@@ -1778,7 +1777,7 @@ fn read_extra_fields(extra: &[u8], entry: &mut RawEntry) -> Result<(), ArchiveEr
     Ok(())
 }
 
-/// The `zip` crate's own reading of the directory: its names, in its
+/// The native ZIP reader's own reading of the directory: its names, in its
 /// `by_index` order. This is what says what each entry is called -- CP437,
 /// UTF-8 and Unicode-path names all decoded one way, the crate's -- and its
 /// count is what the planner's must match.
@@ -1984,7 +1983,7 @@ struct Stream<'a> {
 }
 
 /// Why a read of the pack could not be answered. Carried inside an
-/// `io::Error` through the `zip` crate and recovered on the far side.
+/// `io::Error` through the native ZIP reader and recovered on the far side.
 #[derive(Debug)]
 enum Fault {
     NotFetched(u64),
@@ -2330,7 +2329,7 @@ fn fetch_entry_to_file_with(
     if result.is_err()
         && let Err(error) = fs::remove_file(dest)
     {
-        log::warn!(
+        deadlib_log::warn!(
             "Could not remove a partial song file '{}': {error}",
             dest.display()
         );
@@ -2533,7 +2532,7 @@ fn fetch_folder_skipping_with(
     );
     drop(file);
     if let Err(error) = fs::remove_file(temp) {
-        log::warn!(
+        deadlib_log::warn!(
             "Could not remove the song download '{}': {error}",
             temp.display()
         );
@@ -2656,7 +2655,7 @@ fn download_and_extract(
                     .entries
                     .get(entry)
                     .map_or("", |meta| meta.name.as_str());
-                log::warn!("Could not read '{name}' alongside a song: {error}");
+                deadlib_log::warn!("Could not read '{name}' alongside a song: {error}");
                 None
             }
         },
@@ -2694,7 +2693,7 @@ fn extract_folder(
     if result.is_err()
         && let Err(error) = smo::remove_temp_path(&root)
     {
-        log::warn!("Could not remove a partly extracted song folder: {error}");
+        deadlib_log::warn!("Could not remove a partly extracted song folder: {error}");
     }
     result
 }
@@ -3521,7 +3520,7 @@ mod tests {
         assert_eq!(index.etag.as_deref(), Some(ETAG));
         assert_eq!(index.tail_start, 0);
 
-        let mut reference = ZipArchive::new(Cursor::new(bytes.clone())).expect("reference");
+        let mut reference = zip::ZipArchive::new(Cursor::new(bytes.clone())).expect("reference");
         let directory_start = reference.central_directory_start();
         assert_eq!(index.entries.len(), reference.len());
         for (ix, entry) in index.entries.iter().enumerate() {
@@ -3682,7 +3681,7 @@ mod tests {
         let mut server = FakeServer::new(bytes.clone());
         let index = fetch_index_with(&mut server, 2, 1).expect("index");
 
-        let reference = ZipArchive::new(Cursor::new(bytes.clone())).expect("reference");
+        let reference = zip::ZipArchive::new(Cursor::new(bytes.clone())).expect("reference");
         let directory_start = reference.central_directory_start();
         let tail_start = bytes.len() as u64 - 64 * 1024;
         assert!(directory_start < tail_start);
@@ -3732,7 +3731,7 @@ mod tests {
             ],
             true,
         );
-        let mut reference = ZipArchive::new(Cursor::new(bytes.clone())).expect("reference");
+        let mut reference = zip::ZipArchive::new(Cursor::new(bytes.clone())).expect("reference");
         let index = fetch_index_with(&mut FakeServer::new(bytes), 3, 1).expect("hand zip64");
         for (ix, entry) in index.entries.iter().enumerate() {
             let file = reference.by_index(ix).expect("reference entry");
@@ -3758,7 +3757,7 @@ mod tests {
             ],
             false,
         );
-        let reference = ZipArchive::new(Cursor::new(bytes.clone())).expect("reference");
+        let reference = zip::ZipArchive::new(Cursor::new(bytes.clone())).expect("reference");
         assert_eq!(reference.len(), 2);
         let index = fetch_index_with(&mut FakeServer::new(bytes), 4, 1).expect("index");
         assert_eq!(index.entries.len(), 2);
@@ -4012,6 +4011,52 @@ Content-Range:bytes 7-8/10\r\n\r\nhi\r\n--SEPARATOR--\r\n";
             receive_all(multipart_reply(kind, none), 10, &mut 100),
             Err(ArchiveError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn wave_aliases_are_indexed_and_fetched() {
+        let wave = include_bytes!("../../../assets/sounds/tear.wav");
+        let bytes = build_zip(&[
+            Item::Stored(
+                "Pack/Song/song.ssc",
+                b"#TITLE:Wave;#MUSIC:music.wave;#PREVIEW:clips/preview.WaVe;",
+            ),
+            Item::Stored("Pack/Song/music.wave", wave),
+            Item::Deflated("Pack/Song/clips/preview.WaVe", wave),
+            Item::Stored("Pack/Song/._ignored.wave", b"resource fork"),
+        ]);
+        let mut server = FakeServer::new(bytes);
+        let index = fetch_index_with(&mut server, 1, 1).expect("index");
+        let audio = &index.folders[0].audio;
+        assert_eq!(
+            audio
+                .iter()
+                .map(|&entry| index.entries[entry].name.as_str())
+                .collect::<Vec<_>>(),
+            ["Pack/Song/music.wave", "Pack/Song/clips/preview.WaVe"],
+        );
+        let restored = index_from_bytes(&index_to_bytes(&index)).expect("cached index");
+        assert_eq!(restored.folders[0].audio, *audio);
+
+        let dir = temp_dir("wave-aliases");
+        for (&entry, name) in audio.iter().zip(["music.wave", "preview.WaVe"]) {
+            let destination = dir.join(name);
+            let written = fetch_entry_to_file_with(
+                &mut server,
+                &index,
+                entry,
+                &destination,
+                MAX,
+                &mut accept_all(),
+            )
+            .expect("WAVE audio");
+            assert_eq!(written, wave.len() as u64);
+            assert_eq!(
+                fs::read(destination).expect("extracted WAVE"),
+                wave.as_slice()
+            );
+        }
+        fs::remove_dir_all(dir).expect("clean fixture root");
     }
 
     #[test]

@@ -1,0 +1,22 @@
+[package]
+name = "deadsync-theme-openitg"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0"
+
+[dependencies]
+deadlib-assets = { path = "../deadlib-assets" }
+deadlib-platform = { path = "../deadlib-platform" }
+deadlib-present = { path = "../deadlib-present" }
+deadsync-assets = { path = "../deadsync-assets" }
+deadsync-core = { path = "../deadsync-core" }
+deadsync-gameplay = { path = "../deadsync-gameplay" }
+deadsync-input = { path = "../deadsync-input" }
+deadsync-rules = { path = "../deadsync-rules" }
+deadsync-theme = { path = "../deadsync-theme" }
+deadlib-math = { path = "../deadlib-math" }
+
+[lints.clippy]
+perf = { level = "warn", priority = -1 }
+
+inline_always = "allow"

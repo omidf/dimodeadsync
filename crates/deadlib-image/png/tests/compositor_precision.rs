@@ -87,6 +87,163 @@ fn every_palette_size_transparency_length_and_expansion_boundary_matches_model()
 }
 
 #[test]
+fn indexed_frame_lookup_at_the_size_boundary_matches_the_model() {
+    for (width, bit_depth) in [(31, 4), (32, 4), (33, 4), (255, 8), (256, 8), (257, 8)] {
+        let image = |width, height, seed| Image {
+            width,
+            height,
+            color_type: ColorType::Indexed,
+            bit_depth,
+            samples: Samples::U8(
+                (0..width * height)
+                    .map(|n| ((n + seed) % 16) as u8)
+                    .collect(),
+            ),
+        };
+        let mut png = Png::new(image(width + 1, 2, 0));
+        png.palette = (0..11).map(|n| [n * 19, n * 13, n * 5]).collect();
+        png.transparency = Some(deadlib_image_png::Transparency::Palette(vec![0, 127, 254]));
+        png.animation = Some(Animation {
+            plays: 0,
+            default_is_frame: true,
+            frames: vec![
+                Frame {
+                    control: control(width + 1, 2),
+                    image: None,
+                },
+                Frame {
+                    control: FrameControl {
+                        x_offset: 1,
+                        y_offset: 1,
+                        blend: BlendOp::Over,
+                        dispose: DisposeOp::Previous,
+                        ..control(width, 1)
+                    },
+                    image: Some(image(width, 1, 3)),
+                },
+                Frame {
+                    control: FrameControl {
+                        x_offset: 1,
+                        ..control(width, 1)
+                    },
+                    image: Some(image(width, 1, 7)),
+                },
+            ],
+        });
+        let mut compositor = png.compositor(Limits::default()).unwrap();
+        for frame in oracle::render(&png) {
+            assert_eq!(compositor.next_frame().unwrap().unwrap().samples, frame);
+        }
+        assert!(compositor.next_frame().unwrap().is_none());
+    }
+}
+
+#[test]
+fn keyed_gray_and_rgb_source_and_over_match_the_model() {
+    use deadlib_image_png::Transparency;
+
+    for (color_type, bit_depth, key, sample) in [
+        (
+            ColorType::Grayscale,
+            4,
+            Transparency::Grayscale(0x305),
+            vec![5],
+        ),
+        (
+            ColorType::Rgb,
+            8,
+            Transparency::Rgb([0x104, 37, 119]),
+            vec![4, 37, 119],
+        ),
+    ] {
+        let image = |width, height, pixel: &[u8]| Image {
+            width,
+            height,
+            color_type,
+            bit_depth,
+            samples: Samples::U8(pixel.repeat((width * height) as usize)),
+        };
+        let mut png = Png::new(image(3, 2, &vec![9; sample.len()]));
+        png.transparency = Some(key);
+        png.animation = Some(Animation {
+            plays: 0,
+            default_is_frame: true,
+            frames: vec![
+                Frame {
+                    control: control(3, 2),
+                    image: None,
+                },
+                Frame {
+                    control: FrameControl {
+                        x_offset: 2,
+                        blend: BlendOp::Over,
+                        ..control(1, 2)
+                    },
+                    image: Some(image(1, 2, &sample)),
+                },
+                Frame {
+                    control: FrameControl {
+                        x_offset: 1,
+                        ..control(1, 2)
+                    },
+                    image: Some(image(1, 2, &sample)),
+                },
+            ],
+        });
+        let mut compositor = png.compositor(Limits::default()).unwrap();
+        for frame in oracle::render(&png) {
+            assert_eq!(compositor.next_frame().unwrap().unwrap().samples, frame);
+        }
+        assert!(compositor.next_frame().unwrap().is_none());
+    }
+}
+
+#[test]
+fn full_and_partial_previous_restore_across_buffer_swaps() {
+    let mut png = Png::new(image([4000, 21000, 59000, 57000].repeat(3)));
+    let mut frames = vec![Frame {
+        control: control(3, 1),
+        image: None,
+    }];
+    for (width, x_offset, blend, dispose) in [
+        (3, 0, BlendOp::Source, DisposeOp::Previous),
+        (3, 0, BlendOp::Source, DisposeOp::Previous),
+        (3, 0, BlendOp::Over, DisposeOp::Previous),
+        (1, 1, BlendOp::Over, DisposeOp::Previous),
+        (1, 2, BlendOp::Source, DisposeOp::None),
+    ] {
+        let color = frames.len() as u16 * 7000;
+        frames.push(Frame {
+            control: FrameControl {
+                x_offset,
+                blend,
+                dispose,
+                ..control(width, 1)
+            },
+            image: Some(image([color, 7200, 1900, 22000].repeat(width as usize))),
+        });
+    }
+    png.animation = Some(Animation {
+        plays: 0,
+        default_is_frame: true,
+        frames,
+    });
+    let limits = Limits {
+        max_output_bytes: 3 * 8 * 2,
+        ..Limits::default()
+    };
+    let expected = oracle::render(&png);
+    let mut compositor = png.compositor(limits).unwrap();
+    for _ in 0..2 {
+        for frame in &expected {
+            assert_eq!(compositor.next_frame().unwrap().unwrap().samples, frame);
+        }
+        assert!(compositor.next_frame().unwrap().is_none());
+        compositor.reset();
+    }
+}
+
+#[test]
 fn opaque_white_blends_stay_white_at_every_source_alpha() {
     let mut png = Png::new(image(vec![65535; 65536 * 4]));
     png.animation = Some(Animation {
@@ -178,6 +335,14 @@ fn native_rgba_source_rows_preserve_offsets_transparent_rgb_and_disposal() {
                                 ..control(width, 2)
                             },
                             image: Some(make(width, 2, 137)),
+                        },
+                        Frame {
+                            control: FrameControl {
+                                y_offset: 4,
+                                dispose: DisposeOp::Background,
+                                ..control(width + 4, 2)
+                            },
+                            image: Some(make(width + 4, 2, 173)),
                         },
                         Frame {
                             control: FrameControl {

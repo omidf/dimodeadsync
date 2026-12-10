@@ -1,8 +1,11 @@
 use crate::OnlineRequestError;
+use crate::network::{self, NetworkError};
+#[cfg(test)]
+use deadlib_serialize::json;
+use deadlib_serialize::json::Decode;
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_core::song_time::song_time_ns_to_seconds;
 use deadsync_gameplay::GameplayProfileData;
-use deadsync_net::{self as network, NetworkError};
 use deadsync_profile as profile_data;
 use deadsync_profile::Profile;
 use deadsync_rules::{
@@ -20,17 +23,13 @@ use deadsync_score::{
     LeaderboardPane, RejectReason, SUBMIT_RETRY_MAX_ATTEMPTS, ScoreBulkImportSummary,
     ScoreImportEndpoint, ScoreImportProgress, SubmitRetryState,
     arrowcloud_autosubmit_after_payload_decision, arrowcloud_autosubmit_player_decision,
-    arrowcloud_autosubmit_session_decision, arrowcloud_entry_flags, arrowcloud_leaderboard_entry,
-    arrowcloud_golf_leaderboard_entry, arrowcloud_leaderboard_pane, arrowcloud_pane_kind_from_type,
-    arrowcloud_score_from_retrieve_fields,
-    arrowcloud_submit_stats_from_live_or_results, arrowcloud_submit_ui_status,
-    arrowcloud_user_id, gameplay_run_failed,
-    log_arrowcloud_bulk_import_event, run_arrowcloud_bulk_import_pack_groups,
+    arrowcloud_autosubmit_session_decision, arrowcloud_entry_flags,
+    arrowcloud_golf_leaderboard_entry, arrowcloud_leaderboard_entry, arrowcloud_leaderboard_pane,
+    arrowcloud_pane_kind_from_type, arrowcloud_score_from_retrieve_fields,
+    arrowcloud_submit_stats_from_live_or_results, arrowcloud_submit_ui_status, arrowcloud_user_id,
+    gameplay_run_failed, log_arrowcloud_bulk_import_event, run_arrowcloud_bulk_import_pack_groups,
     set_arrowcloud_score_for_leaderboard, validate_score_import_credentials,
 };
-use serde::Deserializer;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ops::Deref;
@@ -39,6 +38,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::Instant;
+
+mod read_wire;
+use read_wire::encode_retrieve_request;
+mod submit_wire;
+pub use read_wire::{
+    ArrowCloudLeaderboardEntry, ArrowCloudLeaderboardPane, ArrowCloudLeaderboardsApiResponse,
+    ArrowCloudRetrieveScoreEntry, ArrowCloudRetrieveScoresRequest,
+    ArrowCloudRetrieveScoresResponse, ArrowCloudUserApiResponse, ArrowCloudUserApiUser,
+};
+pub use submit_wire::{
+    ArrowCloudJudgmentCounts, ArrowCloudLifePoint, ArrowCloudModifiers, ArrowCloudNpsInfo,
+    ArrowCloudNpsPoint, ArrowCloudPayload, ArrowCloudRadar, ArrowCloudSpeed, ArrowCloudTimingDatum,
+    ArrowCloudTimingOffset,
+};
+use submit_wire::{encode_submit_payload, result_dialog_urls_from_body};
+mod device_wire;
+use device_wire::{DEVICE_LOGIN_SCRATCH_BYTES, encode_poll_request, encode_start_request};
+pub use device_wire::{
+    DeviceLoginPollReq, DeviceLoginPollResp, DeviceLoginStartReq, DeviceLoginStartResp,
+    DeviceLoginStatus,
+};
 
 const ARROWCLOUD_API_BASE_URL: &str = "https://api.arrowcloud.dance";
 const ARROWCLOUD_USER_URL: &str = "https://api.arrowcloud.dance/user";
@@ -55,8 +75,7 @@ const ARROWCLOUD_SUBMIT_RETRY_TRACKED_PER_SIDE: usize = 128;
 /// The submit response is small JSON; cap it so a malformed endpoint cannot
 /// grow the submission worker without bound.
 const ARROWCLOUD_SUBMIT_RESPONSE_MAX_BYTES: usize = 64 * 1024;
-/// A result set is UI paging, not an image gallery. Fixed limits keep the
-/// download and GPU handoff bounded for both players.
+/// Bound the result-image URLs and downloads carried by a submit response.
 const ARROWCLOUD_RESULT_DIALOG_MAX_IMAGES: usize = 4;
 const ARROWCLOUD_RESULT_DIALOG_MAX_URL_BYTES: usize = 2 * 1024;
 const ARROWCLOUD_RESULT_DIALOG_MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -77,17 +96,17 @@ const ARROWCLOUD_APPEARANCE_NAMES: [&str; 5] = ["Hidden", "Sudden", "Stealth", "
 
 #[inline(always)]
 pub fn warn_submit_skip(side: profile_data::PlayerSide, chart_hash: &str, reason: &str) {
-    log::warn!("Skipping ArrowCloud submit for {side:?} ({chart_hash}): {reason}.");
+    deadlib_log::warn!("Skipping ArrowCloud submit for {side:?} ({chart_hash}): {reason}.");
 }
 
 #[inline(always)]
 pub fn log_global_submit_skip(log: ArrowCloudAutosubmitLog) {
     match log.level {
         ArrowCloudAutosubmitLogLevel::Debug => {
-            log::debug!("Skipping ArrowCloud submit: {}.", log.reason);
+            deadlib_log::debug!("Skipping ArrowCloud submit: {}.", log.reason);
         }
         ArrowCloudAutosubmitLogLevel::Warn => {
-            log::warn!("Skipping ArrowCloud submit: {}.", log.reason);
+            deadlib_log::warn!("Skipping ArrowCloud submit: {}.", log.reason);
         }
     }
 }
@@ -99,7 +118,7 @@ pub fn log_player_submit_skip(
     log: ArrowCloudAutosubmitLog,
 ) {
     match log.level {
-        ArrowCloudAutosubmitLogLevel::Debug => log::debug!(
+        ArrowCloudAutosubmitLogLevel::Debug => deadlib_log::debug!(
             "Skipping ArrowCloud submit for {:?} ({}): {}.",
             side,
             chart_hash,
@@ -231,7 +250,7 @@ pub fn fetch_player_leaderboards(
     if response.status().as_u16() != 200 {
         return Err(OnlineRequestError::HttpStatus(response.status().as_u16()));
     }
-    network::read_json_body(response).map_err(OnlineRequestError::from)
+    network::read_native_json_body(response).map_err(OnlineRequestError::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,22 +261,16 @@ pub struct ArrowCloudSubmitRequestSuccess {
 }
 
 #[derive(Debug)]
-pub struct ArrowCloudResultDialogDownload {
+pub struct ArrowCloudResultDialogRequest {
     pub side: profile_data::PlayerSide,
     pub chart_hash: Box<str>,
     pub token: u64,
-    pub images: Box<[Box<[u8]>]>,
+    urls: Box<[Box<str>]>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct ArrowCloudSubmitResponse {
-    #[serde(default, rename = "resultImages")]
-    result_images: Vec<String>,
-}
-
-static ARROWCLOUD_RESULT_DIALOG_DOWNLOADS: LazyLock<Mutex<Vec<ArrowCloudResultDialogDownload>>> =
+static ARROWCLOUD_RESULT_DIALOG_REQUESTS: LazyLock<Mutex<Vec<ArrowCloudResultDialogRequest>>> =
     LazyLock::new(|| Mutex::new(Vec::with_capacity(MAX_PLAYERS)));
-static ARROWCLOUD_RESULT_DIALOG_DOWNLOADS_PENDING: AtomicBool = AtomicBool::new(false);
+static ARROWCLOUD_RESULT_DIALOG_REQUESTS_PENDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrowCloudSubmitRequestError {
@@ -627,18 +640,20 @@ pub fn arrowcloud_submit_error_from_request(
     ArrowCloudSubmitError { status, message }
 }
 
-pub fn submit_job_request(job: &ArrowCloudSubmitJob) -> Result<(), ArrowCloudSubmitError> {
+pub fn submit_job_request(
+    job: &ArrowCloudSubmitJob,
+) -> Result<ArrowCloudSubmitRequestSuccess, ArrowCloudSubmitError> {
     match submit_score_request(job.api_key.as_str(), &job.payload) {
         Ok(success) => {
             if success.body_snippet.is_empty() {
-                log::debug!(
+                deadlib_log::debug!(
                     "ArrowCloud submit success for {:?} ({}) status={}",
                     job.side,
                     job.payload.hash,
                     success.status
                 );
             } else {
-                log::debug!(
+                deadlib_log::debug!(
                     "ArrowCloud submit success for {:?} ({}) status={} body='{}'",
                     job.side,
                     job.payload.hash,
@@ -646,118 +661,80 @@ pub fn submit_job_request(job: &ArrowCloudSubmitJob) -> Result<(), ArrowCloudSub
                     success.body_snippet.as_str()
                 );
             }
-            spawn_result_dialog_download_if_enabled(job, success.result_dialog_urls);
-            Ok(())
+            Ok(success)
         }
         Err(error) => Err(arrowcloud_submit_error_from_request(error)),
     }
 }
 
-fn result_dialog_urls_from_body(body: &str) -> Box<[Box<str>]> {
-    if body.trim().is_empty() {
-        return Box::default();
-    }
-    let Ok(response) = serde_json::from_str::<ArrowCloudSubmitResponse>(body) else {
-        return Box::default();
-    };
-    response
-        .result_images
-        .into_iter()
-        .filter_map(|url| {
-            let url = url.trim();
-            (url.starts_with("https://") && url.len() <= ARROWCLOUD_RESULT_DIALOG_MAX_URL_BYTES)
-                .then(|| Box::<str>::from(url))
-        })
-        .take(ARROWCLOUD_RESULT_DIALOG_MAX_IMAGES)
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
-}
-
-fn download_result_dialog_images(urls: &[Box<str>]) -> Box<[Box<[u8]>]> {
-    let agent = network::get_agent();
-    let mut images = Vec::with_capacity(urls.len());
-    for (index, url) in urls.iter().enumerate() {
-        let result = agent
-            .get(url.as_ref())
-            .call()
-            .map_err(network::error_from_ureq)
-            .and_then(|response| {
-                let status = response.status().as_u16();
-                if !(200..300).contains(&status) {
-                    return Err(NetworkError::HttpStatus(status));
-                }
-                network::read_bytes_body_bounded(response, ARROWCLOUD_RESULT_DIALOG_MAX_IMAGE_BYTES)
-            });
-        match result {
-            Ok(bytes) if !bytes.is_empty() => images.push(bytes),
-            Ok(_) => log::warn!(
-                "ArrowCloud result dialog image {} returned an empty body.",
-                index + 1
-            ),
-            Err(error) => log::warn!(
-                "ArrowCloud result dialog image {} could not be downloaded: {error}.",
-                index + 1
-            ),
+impl ArrowCloudResultDialogRequest {
+    #[must_use]
+    pub fn download_images(&self) -> Box<[Box<[u8]>]> {
+        let agent = network::get_agent();
+        let mut images = Vec::with_capacity(self.urls.len());
+        for (index, url) in self.urls.iter().enumerate() {
+            let result = agent
+                .get(url.as_ref())
+                .call()
+                .map_err(network::error_from_ureq)
+                .and_then(|response| {
+                    let status = response.status().as_u16();
+                    if !(200..300).contains(&status) {
+                        return Err(NetworkError::HttpStatus(status));
+                    }
+                    network::read_bytes_body_bounded(
+                        response,
+                        ARROWCLOUD_RESULT_DIALOG_MAX_IMAGE_BYTES,
+                    )
+                });
+            match result {
+                Ok(bytes) if !bytes.is_empty() => images.push(bytes),
+                Ok(_) => deadlib_log::warn!(
+                    "ArrowCloud result dialog image {} returned an empty body.",
+                    index + 1
+                ),
+                Err(error) => deadlib_log::warn!(
+                    "ArrowCloud result dialog image {} could not be downloaded: {error}.",
+                    index + 1
+                ),
+            }
         }
+        images.into_boxed_slice()
     }
-    images.into_boxed_slice()
 }
 
-fn publish_result_dialog_download(download: ArrowCloudResultDialogDownload) {
-    let side = download.side;
-    let mut pending = ARROWCLOUD_RESULT_DIALOG_DOWNLOADS.lock().unwrap();
-    if let Some(slot) = pending.iter_mut().find(|entry| entry.side == side) {
-        *slot = download;
+fn publish_result_dialog_request(job: &ArrowCloudSubmitJob, urls: Box<[Box<str>]>) {
+    if urls.is_empty() {
+        return;
+    }
+    let mut pending = ARROWCLOUD_RESULT_DIALOG_REQUESTS.lock().unwrap();
+    let request = ArrowCloudResultDialogRequest {
+        side: job.side,
+        chart_hash: Box::from(job.payload.hash.as_str()),
+        token: job.token,
+        urls,
+    };
+    if let Some(slot) = pending.iter_mut().find(|entry| entry.side == job.side) {
+        if slot.token > request.token {
+            return;
+        }
+        *slot = request;
     } else if pending.len() < MAX_PLAYERS {
-        pending.push(download);
+        pending.push(request);
     } else {
         return;
     }
-    drop(pending);
-    ARROWCLOUD_RESULT_DIALOG_DOWNLOADS_PENDING.store(true, Ordering::Release);
+    ARROWCLOUD_RESULT_DIALOG_REQUESTS_PENDING.store(true, Ordering::Release);
 }
 
-fn spawn_result_dialog_download_if_enabled(job: &ArrowCloudSubmitJob, urls: Box<[Box<str>]>) {
-    if urls.is_empty() || !deadsync_config::runtime::get().show_arrowcloud_result_dialogs {
-        return;
-    }
-    let side = job.side;
-    let chart_hash = Box::<str>::from(job.payload.hash.as_str());
-    let token = job.token;
-    let spawn = thread::Builder::new()
-        .name(format!("arrowcloud-result-{:?}", side))
-        .spawn(move || {
-            let images = download_result_dialog_images(&urls);
-            if images.is_empty()
-                || !deadsync_config::runtime::get().show_arrowcloud_result_dialogs
-                || !deadsync_score::arrowcloud_submit_ui_token_matches(
-                    profile_data::player_side_index(side),
-                    chart_hash.as_ref(),
-                    token,
-                )
-            {
-                return;
-            }
-            publish_result_dialog_download(ArrowCloudResultDialogDownload {
-                side,
-                chart_hash,
-                token,
-                images,
-            });
-        });
-    if let Err(error) = spawn {
-        log::warn!("Could not start the ArrowCloud result dialog worker: {error}.");
-    }
-}
-
-/// Takes completed compressed result-dialog downloads. The atomic gate keeps
+/// Takes result-image URLs from accepted score submissions. The atomic gate keeps
 /// stable frames from acquiring the queue lock.
 #[must_use]
-pub fn take_result_dialog_downloads() -> Vec<ArrowCloudResultDialogDownload> {
-    if !ARROWCLOUD_RESULT_DIALOG_DOWNLOADS_PENDING.swap(false, Ordering::AcqRel) {
+pub fn take_result_dialog_requests() -> Vec<ArrowCloudResultDialogRequest> {
+    if !ARROWCLOUD_RESULT_DIALOG_REQUESTS_PENDING.swap(false, Ordering::AcqRel) {
         return Vec::new();
     }
-    let mut pending = ARROWCLOUD_RESULT_DIALOG_DOWNLOADS.lock().unwrap();
+    let mut pending = ARROWCLOUD_RESULT_DIALOG_REQUESTS.lock().unwrap();
     std::mem::replace(&mut *pending, Vec::with_capacity(MAX_PLAYERS))
 }
 
@@ -979,7 +956,7 @@ pub fn begin_ready_submit_retry_job(
     let token = next_submit_ui_token();
     let job = take_ready_submit_retry_job(hash, side, manual, token)?;
     set_submit_ui_status(side, hash, token, ArrowCloudSubmitUiStatus::Submitting);
-    log::debug!("Retrying ArrowCloud submit for {side:?} ({hash}).");
+    deadlib_log::debug!("Retrying ArrowCloud submit for {side:?} ({hash}).");
     Some(job)
 }
 
@@ -1059,23 +1036,24 @@ pub fn run_submit_jobs_with<S, C, A>(
     mut after_submit: A,
 ) -> ArrowCloudSubmitRunSummary
 where
-    S: FnMut(&ArrowCloudSubmitJob) -> Result<(), ArrowCloudSubmitError>,
+    S: FnMut(&ArrowCloudSubmitJob) -> Result<ArrowCloudSubmitRequestSuccess, ArrowCloudSubmitError>,
     C: FnMut(&ArrowCloudSubmitJob),
     A: FnMut(&ArrowCloudSubmitJob),
 {
     let mut summary = ArrowCloudSubmitRunSummary::default();
     for job in jobs {
         match submit_job(&job) {
-            Ok(()) => {
+            Ok(success) => {
                 summary.succeeded += 1;
                 if complete_submit_job_success(&job) {
+                    publish_result_dialog_request(&job, success.result_dialog_urls);
                     cache_success(&job);
                 }
             }
             Err(err) => {
                 summary.failed += 1;
                 let _ = complete_submit_job_failure(&job, err.status);
-                log::warn!(
+                deadlib_log::warn!(
                     "ArrowCloud submit failed for {:?} ({}) status={:?}: {}",
                     job.side,
                     job.payload.hash,
@@ -1224,7 +1202,7 @@ pub fn submit_score_request(
         .post(&url)
         .header("Content-Type", "application/json")
         .header("Authorization", &bearer)
-        .send_json(payload)
+        .send(encode_submit_payload(payload))
         .map_err(|error| {
             let message = format!("network error: {error}");
             ArrowCloudSubmitRequestError::Transport {
@@ -1238,7 +1216,7 @@ pub fn submit_score_request(
     {
         Ok(body) => body,
         Err(error) => {
-            log::warn!("Could not read the bounded ArrowCloud submit response: {error}.");
+            deadlib_log::warn!("Could not read the bounded ArrowCloud submit response: {error}.");
             String::new()
         }
     };
@@ -1346,16 +1324,16 @@ pub fn runtime_init(enabled: bool, log_probe: ConnectionProbeLogFn) {
 
 pub fn runtime_init_with_default_log(enabled: bool) {
     if enabled {
-        log::debug!("Initializing ArrowCloud network check...");
+        deadlib_log::debug!("Initializing ArrowCloud network check...");
     }
     runtime_init(enabled, log_probe_transition);
 }
 
 pub fn log_probe_transition(log: Option<ConnectionProbeLog>) {
     match log {
-        Some(ConnectionProbeLog::Connected) => log::info!("Connected to ArrowCloud."),
+        Some(ConnectionProbeLog::Connected) => deadlib_log::info!("Connected to ArrowCloud."),
         Some(ConnectionProbeLog::CannotConnect { error }) => {
-            log::warn!("HTTP error to ArrowCloud: {error}");
+            deadlib_log::warn!("HTTP error to ArrowCloud: {error}");
         }
         None => {}
     }
@@ -1376,7 +1354,7 @@ impl From<NetworkError> for ConnectionProbeError {
     }
 }
 
-fn get_arrowcloud_json<T: DeserializeOwned>(
+fn get_arrowcloud_json<T: for<'de> Decode<'de>>(
     api_url: &str,
     api_key: Option<&str>,
     query: Option<(&str, &str)>,
@@ -1397,7 +1375,7 @@ fn get_arrowcloud_json<T: DeserializeOwned>(
         .map_err(network::error_from_ureq)
         .map_err(OnlineRequestError::from)?;
     match response.status().as_u16() {
-        200 => network::read_json_body(response)
+        200 => network::read_native_json_body(response)
             .map(Some)
             .map_err(OnlineRequestError::from),
         404 => Ok(None),
@@ -1421,45 +1399,15 @@ pub fn fetch_leaderboards(
         return Ok(None);
     };
     let limit = limit.max(1).to_string();
-    get_arrowcloud_json(api_url.as_str(), Some(api_key), Some(("limit", limit.as_str())))
+    get_arrowcloud_json(
+        api_url.as_str(),
+        Some(api_key),
+        Some(("limit", limit.as_str())),
+    )
 }
 
 pub fn fetch_user(api_key: &str) -> Result<Option<ArrowCloudUserApiResponse>, OnlineRequestError> {
     get_arrowcloud_json(user_url(), Some(api_key), None)
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudRetrieveScoresRequest<'a> {
-    pub chart_hashes: &'a [String],
-    pub leaderboard_ids: &'a [ArrowCloudLeaderboard],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<&'a str>,
-}
-
-#[derive(Deserialize, Debug, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudRetrieveScoresResponse {
-    #[serde(default)]
-    pub scores: HashMap<String, HashMap<String, ArrowCloudRetrieveScoreEntry>>,
-}
-
-#[derive(Deserialize, Debug, Default, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudRetrieveScoreEntry {
-    /// Score percent on a 0..100 scale (string in JSON, e.g. `"99.12"`).
-    /// `None` means the server returned an entry without a score field.
-    #[serde(default, deserialize_with = "de_optional_f64_from_string_or_number")]
-    pub score: Option<f64>,
-    #[serde(default)]
-    pub grade: Option<String>,
-    /// ISO-8601 / RFC-3339 timestamp string, e.g. `"2026-05-03T19:10:17.504Z"`.
-    #[serde(default)]
-    pub date: Option<String>,
-    #[serde(default, deserialize_with = "de_optional_i64_from_string_or_number")]
-    pub play_id: Option<i64>,
-    #[serde(default)]
-    pub is_fail: bool,
 }
 
 pub fn retrieve_scores(
@@ -1478,13 +1426,13 @@ pub fn retrieve_scores(
         .post(&retrieve_scores_url())
         .header("Content-Type", "application/json")
         .header("Authorization", &bearer)
-        .send_json(&body)
+        .send(encode_retrieve_request(&body))
         .map_err(network::error_from_ureq)
         .map_err(OnlineRequestError::from)?;
     if response.status().as_u16() != 200 {
         return Err(OnlineRequestError::HttpStatus(response.status().as_u16()));
     }
-    network::read_json_body(response).map_err(OnlineRequestError::from)
+    network::read_native_json_body(response).map_err(OnlineRequestError::from)
 }
 
 /// Convert one bulk-score entry into the shared `ArrowCloud` score cache type.
@@ -1627,7 +1575,7 @@ where
         Ok(Some(ctx)) => ctx.self_user_id,
         Ok(None) => None,
         Err(e) => {
-            log::warn!("Could not resolve ArrowCloud user id, sending without it: {e}");
+            deadlib_log::warn!("Could not resolve ArrowCloud user id, sending without it: {e}");
             None
         }
     };
@@ -1643,62 +1591,6 @@ where
         should_cancel,
         log_arrowcloud_bulk_import_event,
     ))
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudLeaderboardsApiResponse {
-    #[serde(default)]
-    pub leaderboards: Vec<ArrowCloudLeaderboardPane>,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudLeaderboardPane {
-    #[serde(default)]
-    pub r#type: String,
-    #[serde(default)]
-    pub scores: Vec<ArrowCloudLeaderboardEntry>,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub page: u32,
-    #[serde(default)]
-    pub has_next: bool,
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub total_pages: u32,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudLeaderboardEntry {
-    #[serde(default, deserialize_with = "de_u32_from_string_or_number")]
-    pub rank: u32,
-    #[serde(default, deserialize_with = "de_f64_from_string_or_number")]
-    pub score: f64, // 0..100
-    #[serde(default)]
-    pub alias: String,
-    #[serde(default)]
-    pub date: String,
-    #[serde(default)]
-    pub user_id: String,
-    #[serde(default)]
-    pub is_rival: bool,
-    #[serde(default)]
-    pub is_self: bool,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudUserApiResponse {
-    pub user: ArrowCloudUserApiUser,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudUserApiUser {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub rival_user_ids: Vec<String>,
 }
 
 pub fn user_context_from_api(mut user: ArrowCloudUserApiUser) -> ArrowCloudUserContext {
@@ -1885,31 +1777,6 @@ pub fn fetch_leaderboard_panes(
         .collect())
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudSpeed {
-    pub value: f64,
-    #[serde(rename = "type")]
-    pub speed_type: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudModifiers {
-    #[serde(rename = "visualDelay")]
-    pub visual_delay: i32,
-    pub acceleration: Vec<&'static str>,
-    pub appearance: Vec<&'static str>,
-    pub effect: Vec<&'static str>,
-    pub mini: i32,
-    pub turn: &'static str,
-    #[serde(rename = "disabledWindows")]
-    pub disabled_windows: &'static str,
-    pub speed: ArrowCloudSpeed,
-    pub perspective: &'static str,
-    pub noteskin: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scroll: Option<&'static str>,
-}
-
 #[inline]
 fn mask_labels(mask: u16, names: &'static [&'static str]) -> Vec<&'static str> {
     let mask = mask & ((1 << names.len()) - 1);
@@ -2016,37 +1883,6 @@ pub fn modifiers_from_profile(profile: &Profile) -> ArrowCloudModifiers {
         noteskin: profile.noteskin.as_str().to_string(),
         scroll: scroll_label(profile.scroll_option),
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudRadar {
-    #[serde(rename = "Holds")]
-    pub holds: [u32; 2],
-    #[serde(rename = "Mines")]
-    pub mines: [u32; 2],
-    #[serde(rename = "Rolls")]
-    pub rolls: [u32; 2],
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudLifePoint {
-    pub x: f64,
-    pub y: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudNpsPoint {
-    pub x: f64,
-    pub y: f64,
-    pub measure: u32,
-    pub nps: f64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudNpsInfo {
-    #[serde(rename = "peakNPS")]
-    pub peak_nps: f64,
-    pub points: Vec<ArrowCloudNpsPoint>,
 }
 
 fn life_lerp_at(records: &[(f32, f32)], start_life: f32, start_time: f32, sample_time: f32) -> f32 {
@@ -2168,15 +2004,6 @@ pub fn nps_info_from_measure_data(
     ArrowCloudNpsInfo { peak_nps, points }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum ArrowCloudTimingOffset {
-    Seconds(f64),
-    Miss(&'static str),
-}
-
-pub type ArrowCloudTimingDatum = (f64, ArrowCloudTimingOffset);
-
 #[inline(always)]
 #[must_use]
 pub fn format_length(seconds: f32) -> String {
@@ -2260,25 +2087,6 @@ fn timing_datum(point: &ScatterPoint, fail_time_s: Option<f32>) -> Option<ArrowC
     Some((f64::from(point.time_sec), value))
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArrowCloudJudgmentCounts {
-    pub fantastic_plus: u32,
-    pub fantastic: u32,
-    pub excellent: u32,
-    pub great: u32,
-    pub decent: u32,
-    pub way_off: u32,
-    pub miss: u32,
-    pub total_steps: u32,
-    pub holds_held: u32,
-    pub total_holds: u32,
-    pub mines_hit: u32,
-    pub total_mines: u32,
-    pub rolls_held: u32,
-    pub total_rolls: u32,
-}
-
 #[must_use]
 pub fn judgment_counts_from_stats(
     counts: judgment::JudgeCounts,
@@ -2319,41 +2127,6 @@ pub fn judgment_counts_from_stats(
         rolls_held,
         total_rolls,
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ArrowCloudPayload {
-    #[serde(rename = "songName")]
-    pub song_name: String,
-    pub artist: String,
-    pub pack: String,
-    pub length: String,
-    pub hash: String,
-    #[serde(rename = "timingData")]
-    pub timing_data: Vec<ArrowCloudTimingDatum>,
-    pub difficulty: u32,
-    pub stepartist: String,
-    pub radar: ArrowCloudRadar,
-    #[serde(rename = "judgmentCounts")]
-    pub judgment_counts: ArrowCloudJudgmentCounts,
-    #[serde(rename = "npsInfo")]
-    pub nps_info: ArrowCloudNpsInfo,
-    #[serde(rename = "lifebarInfo")]
-    pub lifebar_info: Vec<ArrowCloudLifePoint>,
-    pub modifiers: ArrowCloudModifiers,
-    #[serde(rename = "musicRate")]
-    pub music_rate: f64,
-    #[serde(rename = "usedAutoplay")]
-    pub used_autoplay: bool,
-    pub passed: bool,
-    #[serde(rename = "bodyVersion")]
-    pub body_version: &'static str,
-    #[serde(rename = "_arrowCloudBodyVersion")]
-    pub arrow_cloud_body_version: &'static str,
-    #[serde(rename = "_engineName")]
-    pub engine_name: &'static str,
-    #[serde(rename = "_engineVersion")]
-    pub engine_version: &'static str,
 }
 
 #[derive(Debug, Clone)]
@@ -2717,7 +2490,7 @@ fn cache_submit_success_from_app_runtime(job: &ArrowCloudSubmitJob) {
             job.ex_percent,
             job.hard_ex_percent,
             job.is_fail,
-            chrono::Utc::now(),
+            deadlib_os::calendar::UtcDateTime::now(),
         );
     }
 }
@@ -2794,129 +2567,6 @@ pub(crate) fn tick_auto_submit_retries_from_app_frame(enabled: bool) -> bool {
     )
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum U32OrString {
-    U32(u32),
-    F64(f64),
-    String(String),
-}
-
-fn de_u32_from_string_or_number<'de, D>(deserializer: D) -> Result<u32, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<U32OrString>::deserialize(deserializer)? {
-        Some(U32OrString::U32(v)) => Ok(v),
-        Some(U32OrString::F64(v)) => Ok(v as u32),
-        Some(U32OrString::String(text)) => Ok(text.trim().parse::<u32>().unwrap_or(0)),
-        None => Ok(0),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum F64OrString {
-    F64(f64),
-    String(String),
-}
-
-fn de_f64_from_string_or_number<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<F64OrString>::deserialize(deserializer)? {
-        Some(F64OrString::F64(v)) => Ok(v),
-        Some(F64OrString::String(text)) => Ok(text.trim().parse::<f64>().unwrap_or(0.0)),
-        None => Ok(0.0),
-    }
-}
-
-fn de_optional_f64_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<F64OrString>::deserialize(deserializer)? {
-        Some(F64OrString::F64(v)) => Ok(Some(v)),
-        Some(F64OrString::String(text)) => Ok(text.trim().parse::<f64>().ok()),
-        None => Ok(None),
-    }
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(untagged)]
-enum StringOrNumber {
-    String(String),
-    I64(i64),
-    U64(u64),
-    F64(f64),
-}
-
-fn de_optional_i64_from_string_or_number<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    match Option::<StringOrNumber>::deserialize(deserializer)? {
-        Some(StringOrNumber::I64(v)) => Ok(Some(v)),
-        Some(StringOrNumber::U64(v)) => Ok(i64::try_from(v).ok()),
-        Some(StringOrNumber::F64(v)) => {
-            if v.is_finite() && v >= i64::MIN as f64 && v <= i64::MAX as f64 {
-                Ok(Some(v as i64))
-            } else {
-                Ok(None)
-            }
-        }
-        Some(StringOrNumber::String(text)) => Ok(text.trim().parse::<i64>().ok()),
-        None => Ok(None),
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceLoginStartReq {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine_label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub client_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theme_version: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceLoginStartResp {
-    pub session_id: String,
-    pub short_code: String,
-    pub poll_token: String,
-    pub poll_interval_seconds: Option<u64>,
-    pub verification_url: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceLoginPollReq {
-    pub session_id: String,
-    pub poll_token: String,
-}
-
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceLoginPollResp {
-    pub status: DeviceLoginStatus,
-    pub poll_interval_seconds: Option<u64>,
-    pub api_key: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DeviceLoginStatus {
-    Pending,
-    Approved,
-    Consumed,
-    Cancelled,
-    Expired,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceLoginEvent {
     Started {
@@ -2937,14 +2587,26 @@ pub enum DeviceLoginEvent {
 pub fn device_login_start(
     body: &DeviceLoginStartReq,
 ) -> Result<DeviceLoginStartResp, NetworkError> {
-    network::post_json(&format!("{DEVICE_LOGIN_BASE}/start"), body)
+    let mut scratch = [0; DEVICE_LOGIN_SCRATCH_BYTES];
+    let bytes = encode_start_request(body, &mut scratch);
+    network::post_json_bytes_with(
+        &network::get_agent(),
+        &format!("{DEVICE_LOGIN_BASE}/start"),
+        bytes.as_ref(),
+    )
 }
 
 /// `POST /device-login/poll`. Asks `ArrowCloud` for the current status of
 /// a device-login session. When `status == "consumed"`, the response
 /// carries the new API key.
 pub fn device_login_poll(body: &DeviceLoginPollReq) -> Result<DeviceLoginPollResp, NetworkError> {
-    network::post_json(&format!("{DEVICE_LOGIN_BASE}/poll"), body)
+    let mut scratch = [0; DEVICE_LOGIN_SCRATCH_BYTES];
+    let bytes = encode_poll_request(body, &mut scratch);
+    network::post_json_bytes_with(
+        &network::get_agent(),
+        &format!("{DEVICE_LOGIN_BASE}/poll"),
+        bytes.as_ref(),
+    )
 }
 
 pub fn run_device_login_session<F>(cancel: Arc<AtomicBool>, dispatch: F)
@@ -3134,7 +2796,8 @@ mod tests {
 
             let modifiers = modifiers_from_profile(&profile);
             assert_eq!(modifiers.disabled_windows, expected);
-            let json = serde_json::to_value(&modifiers).unwrap();
+            let json =
+                serde_json::from_slice::<serde_json::Value>(&json::to_vec(&modifiers)).unwrap();
             assert_eq!(json["disabledWindows"], expected);
         }
     }
@@ -3209,7 +2872,8 @@ mod tests {
         ];
 
         let timing_data = timing_data_from_scatter(&scatter, Some(2.0));
-        let value = serde_json::to_value(&timing_data).expect("serialize timing data");
+        let value = serde_json::from_slice::<serde_json::Value>(&json::to_vec(&timing_data))
+            .expect("serialize timing data");
         assert_eq!(value[0][0], 1.0);
         let first_offset = value[0][1].as_f64().expect("numeric timing offset");
         assert!((first_offset - 0.008).abs() < 1e-6);
@@ -3304,10 +2968,19 @@ mod tests {
             leaderboard_ids: &ArrowCloudLeaderboard::ALL_GLOBAL,
             user_id: Some("user-1"),
         };
-        let raw = serde_json::to_string(&body).expect("serialize");
-        assert!(raw.contains("\"chartHashes\":[\"006fb5c4890e98a2\"]"));
-        assert!(raw.contains("\"leaderboardIds\":[4,2,3]"));
-        assert!(raw.contains("\"userId\":\"user-1\""));
+        let raw = json::to_string(&body);
+        assert_eq!(
+            raw,
+            r#"{"chartHashes":["006fb5c4890e98a2"],"leaderboardIds":[4,2,3],"userId":"user-1"}"#
+        );
+        let body = ArrowCloudRetrieveScoresRequest {
+            user_id: None,
+            ..body
+        };
+        assert_eq!(
+            json::to_string(&body),
+            r#"{"chartHashes":["006fb5c4890e98a2"],"leaderboardIds":[4,2,3]}"#
+        );
     }
 
     #[test]
@@ -3383,7 +3056,7 @@ mod tests {
             }]
         }"#;
         let decoded: ArrowCloudLeaderboardsApiResponse =
-            serde_json::from_str(raw).expect("deserialize");
+            json::decode_str(raw).expect("deserialize");
         let pane = &decoded.leaderboards[0];
         assert_eq!(pane.r#type, "HardEX");
         assert_eq!(pane.page, 2);
@@ -3396,7 +3069,7 @@ mod tests {
     #[test]
     fn user_response_deserializes_rival_ids() {
         let raw = r#"{"user":{"id":"self","rivalUserIds":["rival"]}}"#;
-        let decoded: ArrowCloudUserApiResponse = serde_json::from_str(raw).expect("deserialize");
+        let decoded: ArrowCloudUserApiResponse = json::decode_str(raw).expect("deserialize");
         assert_eq!(decoded.user.id, "self");
         assert_eq!(decoded.user.rival_user_ids, vec!["rival"]);
     }
@@ -3504,15 +3177,21 @@ mod tests {
             {"rank":"2","score":"4.10","alias":"RIVAL","userId":"rival","date":"2026-10-26T00:00:00.000Z","isSelf":false,"isRival":true}
         ],"page":1,"perPage":7,"hasNext":false,"total":2,"totalPages":1}]}"#;
         let decoded: ArrowCloudLeaderboardsApiResponse =
-            serde_json::from_str(raw).expect("deserialize");
+            json::decode_str(raw).expect("deserialize");
         let mut panes = panes_from_response(decoded);
         assert_eq!(panes.len(), 1);
         let (kind, page) = panes.remove(0);
         assert_eq!(kind, ArrowCloudPaneKind::Golf);
         let pane = pane_from_pages(kind, page, Vec::new(), None);
         assert_eq!(pane.name, "Golf (ArrowCloud)");
-        assert!(pane.personalized, "the server already flagged the player's own row");
-        assert_eq!(pane.entries[0].score, 3820.0, "strokes stay strokes, never a clamped percent");
+        assert!(
+            pane.personalized,
+            "the server already flagged the player's own row"
+        );
+        assert_eq!(
+            pane.entries[0].score, 3820.0,
+            "strokes stay strokes, never a clamped percent"
+        );
         assert!(pane.entries[0].is_self);
         assert_eq!(pane.entries[1].score, 4100.0);
         assert!(pane.entries[1].is_rival);
@@ -3643,8 +3322,7 @@ mod tests {
                 }
             }
         }"#;
-        let decoded: ArrowCloudRetrieveScoresResponse =
-            serde_json::from_str(raw).expect("deserialize");
+        let decoded: ArrowCloudRetrieveScoresResponse = json::decode_str(raw).expect("deserialize");
         assert_eq!(decoded.scores.len(), 2);
         assert!(decoded.scores["006fb5c4890e98a2"].contains_key("2"));
         assert!(decoded.scores["006fb5c4890e98a2"].contains_key("3"));
@@ -3654,8 +3332,7 @@ mod tests {
     #[test]
     fn retrieve_response_ignores_unknown_top_level_fields() {
         let raw = r#"{ "scores": {}, "extra": 42, "meta": { "x": 1 } }"#;
-        let decoded: ArrowCloudRetrieveScoresResponse =
-            serde_json::from_str(raw).expect("deserialize");
+        let decoded: ArrowCloudRetrieveScoresResponse = json::decode_str(raw).expect("deserialize");
         assert!(decoded.scores.is_empty());
     }
 
@@ -3666,8 +3343,7 @@ mod tests {
                 "abc": { "3": { "grade": "n/a" } }
             }
         }"#;
-        let decoded: ArrowCloudRetrieveScoresResponse =
-            serde_json::from_str(raw).expect("deserialize");
+        let decoded: ArrowCloudRetrieveScoresResponse = json::decode_str(raw).expect("deserialize");
         assert_eq!(decoded.scores["abc"]["3"].score, None);
     }
 
@@ -3811,7 +3487,7 @@ mod tests {
 
     #[test]
     fn retrieved_perfect_ex_score_displays_as_a_quint() {
-        let response: ArrowCloudRetrieveScoresResponse = serde_json::from_str(
+        let response: ArrowCloudRetrieveScoresResponse = json::decode_str(
             r#"{
                 "scores": {
                     "quint": {
@@ -3898,7 +3574,8 @@ mod tests {
         };
         payload.fill_metadata();
 
-        let value = serde_json::to_value(&payload).expect("serialize");
+        let value = serde_json::from_slice::<serde_json::Value>(&json::to_vec(&payload))
+            .expect("serialize");
         assert_eq!(value["timingData"][0][1], serde_json::json!("Miss"));
         assert_eq!(value["judgmentCounts"]["miss"], serde_json::json!(3));
         assert_eq!(value["judgmentCounts"]["wayOff"], serde_json::json!(60));
@@ -4437,33 +4114,61 @@ mod tests {
     }
 
     #[test]
-    fn run_submit_jobs_with_caches_success_and_runs_after_hook() {
+    fn run_submit_jobs_with_publishes_only_current_success_and_runs_after_hook() {
         let side = profile_data::PlayerSide::P1;
+        let stale_side = profile_data::PlayerSide::P2;
         let hash = "ac-run-submit-success";
         let job = sample_submit_draft(hash, side).submit_job(51);
+        let stale_job = sample_submit_draft(hash, stale_side).submit_job(50);
         reset_submit_ui_status(side, hash);
         reset_submit_retry(side, hash);
         set_submit_ui_status(side, hash, job.token, ArrowCloudSubmitUiStatus::Submitting);
+        set_submit_ui_status(stale_side, hash, 52, ArrowCloudSubmitUiStatus::Submitting);
 
         let mut cached = 0;
         let mut after = 0;
-        let summary = run_submit_jobs_with(vec![job], |_| Ok(()), |_| cached += 1, |_| after += 1);
+        let summary = run_submit_jobs_with(
+            vec![job, stale_job],
+            |_| {
+                Ok(ArrowCloudSubmitRequestSuccess {
+                    status: 200,
+                    body_snippet: String::new(),
+                    result_dialog_urls: Box::new([Box::from("https://cdn.example/result.png")]),
+                })
+            },
+            |_| cached += 1,
+            |_| after += 1,
+        );
 
         assert_eq!(
             summary,
             ArrowCloudSubmitRunSummary {
-                succeeded: 1,
+                succeeded: 2,
                 failed: 0
             }
         );
         assert_eq!(cached, 1);
-        assert_eq!(after, 1);
+        assert_eq!(after, 2);
         assert_eq!(
             submit_ui_status_for_side(hash, side),
             Some(ArrowCloudSubmitUiStatus::Submitted)
         );
+        assert_eq!(
+            submit_ui_status_for_side(hash, stale_side),
+            Some(ArrowCloudSubmitUiStatus::Submitting)
+        );
+        let requests = take_result_dialog_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].side, side);
+        assert_eq!(requests[0].chart_hash.as_ref(), hash);
+        assert_eq!(requests[0].token, 51);
+        assert_eq!(
+            requests[0].urls[0].as_ref(),
+            "https://cdn.example/result.png"
+        );
 
         reset_submit_ui_status(side, hash);
+        reset_submit_ui_status(stale_side, hash);
         reset_submit_retry(side, hash);
     }
 
@@ -4765,7 +4470,7 @@ mod tests {
             "verificationUrl": "https://arrowcloud.dance/device-login/11111111-2222-3333-4444-555555555555",
             "expiresAt": "2030-01-01T00:00:00.000Z"
         }"#;
-        let resp: DeviceLoginStartResp = serde_json::from_str(json).expect("deserialize");
+        let resp: DeviceLoginStartResp = json::decode_str(json).expect("deserialize");
         assert_eq!(resp.short_code, "ABCD2345");
         assert_eq!(resp.poll_token, "tok-xyz");
         assert_eq!(resp.poll_interval_seconds, Some(3));
@@ -4778,7 +4483,7 @@ mod tests {
     #[test]
     fn poll_resp_pending_omits_api_key() {
         let json = r#"{"status":"pending","pollIntervalSeconds":3}"#;
-        let resp: DeviceLoginPollResp = serde_json::from_str(json).expect("deserialize");
+        let resp: DeviceLoginPollResp = json::decode_str(json).expect("deserialize");
         assert_eq!(resp.status, DeviceLoginStatus::Pending);
         assert_eq!(resp.poll_interval_seconds, Some(3));
         assert!(resp.api_key.is_none());
@@ -4787,7 +4492,7 @@ mod tests {
     #[test]
     fn poll_resp_consumed_carries_api_key() {
         let json = r#"{"status":"consumed","apiKey":"AC-KEY-123"}"#;
-        let resp: DeviceLoginPollResp = serde_json::from_str(json).expect("deserialize");
+        let resp: DeviceLoginPollResp = json::decode_str(json).expect("deserialize");
         assert_eq!(resp.status, DeviceLoginStatus::Consumed);
         assert_eq!(resp.api_key.as_deref(), Some("AC-KEY-123"));
     }
@@ -4799,7 +4504,7 @@ mod tests {
             (r#"{"status":"cancelled"}"#, DeviceLoginStatus::Cancelled),
             (r#"{"status":"expired"}"#, DeviceLoginStatus::Expired),
         ] {
-            let resp: DeviceLoginPollResp = serde_json::from_str(raw).expect("deserialize");
+            let resp: DeviceLoginPollResp = json::decode_str(raw).expect("deserialize");
             assert_eq!(resp.status, expected);
         }
     }
@@ -4807,7 +4512,7 @@ mod tests {
     #[test]
     fn start_req_skips_none_optional_fields() {
         let body = DeviceLoginStartReq::default();
-        let s = serde_json::to_string(&body).unwrap();
+        let s = json::to_string(&body);
         assert_eq!(s, "{}");
     }
 
@@ -4818,7 +4523,7 @@ mod tests {
             client_version: Some("deadsync 0.1".into()),
             theme_version: None,
         };
-        let s = serde_json::to_string(&body).unwrap();
+        let s = json::to_string(&body);
         assert!(s.contains("\"machineLabel\":\"cab-1\""));
         assert!(s.contains("\"clientVersion\":\"deadsync 0.1\""));
         assert!(!s.contains("themeVersion"));

@@ -1,12 +1,170 @@
 //! Completed gameplay results, independent of screen construction and rendering.
 use crate::GameplayProfile;
+use deadsync_chart::{ChartData, SongData};
 use deadsync_core::input::MAX_PLAYERS;
+use deadsync_gameplay::course_run::CourseRun;
 use deadsync_gameplay::{GameplayRuntimeState, build_crossover_rows};
 use deadsync_profile as profile_data;
-use deadsync_rules::{judgment, timing as timing_stats};
-use deadsync_score::stage_stats::{PlayerStageSummary, StageSummary};
+use deadsync_rules::course::CourseType;
+use deadsync_rules::scroll::ScrollSpeedSetting;
+use deadsync_rules::{judgment, note::HoldResult, timing as timing_stats};
+use deadsync_score::stage_stats::{self, PlayerStageSummary, StageSummary};
 use deadsync_score::{self as score_data, GrooveStatsEvalState, ItlEvalState};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Played chart identities and resolved settings retained for Evaluation.
+#[derive(Clone)]
+pub struct EvaluationStage {
+    pub song: Arc<SongData>,
+    players: [Option<EvaluationPlayer>; MAX_PLAYERS],
+    pub music_rate: f32,
+    pub scroll_speed: [ScrollSpeedSetting; MAX_PLAYERS],
+}
+
+#[derive(Clone)]
+pub struct EvaluationPlayer {
+    pub side: profile_data::PlayerSide,
+    pub chart: Arc<ChartData>,
+    pub grade: score_data::Grade,
+}
+
+impl EvaluationStage {
+    pub fn from_gameplay_result<A, C, D>(
+        game: &GameplayRuntimeState<GameplayProfile, A, C, D>,
+        result: &StageSummary,
+    ) -> Option<Self> {
+        let players = std::array::from_fn(|player| {
+            (player < game.num_players()).then(|| {
+                let side = crate::profile_side_from_gameplay(
+                    game.setup.session.runtime_player_side(player),
+                );
+                (side, game.scroll_speed_for_player(player))
+            })
+        });
+        Self::from_stage_result(result, players)
+    }
+
+    /// Players are in result slot order. Restart settings use physical-side order.
+    pub fn from_stage_result(
+        result: &StageSummary,
+        players: [Option<(profile_data::PlayerSide, ScrollSpeedSetting)>; MAX_PLAYERS],
+    ) -> Option<Self> {
+        let mut scroll_speed = [ScrollSpeedSetting::default(); MAX_PLAYERS];
+        let players = players.map(|player| {
+            let (side, speed) = player?;
+            let index = profile_data::player_side_index(side);
+            let result = result.players[index].as_ref()?;
+            scroll_speed[index] = speed;
+            Some(EvaluationPlayer {
+                side,
+                chart: Arc::clone(&result.chart),
+                grade: result.grade,
+            })
+        });
+        players.iter().any(Option::is_some).then(|| Self {
+            song: Arc::clone(&result.song),
+            players,
+            music_rate: if result.music_rate.is_finite() && result.music_rate > 0.0 {
+                result.music_rate
+            } else {
+                1.0
+            },
+            scroll_speed,
+        })
+    }
+
+    pub fn chart_hashes(&self) -> [&str; MAX_PLAYERS] {
+        let mut hashes = [""; MAX_PLAYERS];
+        for (side, chart_hash) in self.player_chart_queries().into_iter().flatten() {
+            hashes[profile_data::player_side_index(side)] = chart_hash;
+        }
+        hashes
+    }
+
+    /// The players in result slot order, including P2 as the first slot in solo P2.
+    pub fn players(&self) -> impl Iterator<Item = &EvaluationPlayer> {
+        self.players.iter().flatten()
+    }
+
+    pub fn player_chart_queries(&self) -> [Option<(profile_data::PlayerSide, &str)>; MAX_PLAYERS] {
+        self.players.each_ref().map(|entry| {
+            entry.as_ref().map(|player| (player.side, player.chart.short_hash.as_str()))
+        })
+    }
+}
+
+fn course_summary_totals(run: &CourseRun) -> [stage_stats::CourseSummaryTotals; MAX_PLAYERS] {
+    if run.course_type == CourseType::Endless {
+        [stage_stats::CourseSummaryTotals::default(); MAX_PLAYERS]
+    } else {
+        run.course_display_totals
+            .map(|total| stage_stats::CourseSummaryTotals {
+                possible_grade_points: total.possible_grade_points,
+                total_steps: total.total_steps,
+                holds_total: total.holds_total,
+                rolls_total: total.rolls_total,
+                mines_total: total.mines_total,
+            })
+    }
+}
+
+pub fn course_summary_stage(
+    run: &CourseRun,
+    stage_summaries: &[StageSummary],
+    song_stub: &SongData,
+) -> Option<StageSummary> {
+    stage_stats::build_course_summary_stage(stage_stats::CourseSummaryInput {
+        path: run.path.as_path(),
+        name: &song_stub.title,
+        banner_path: song_stub.banner_path.as_deref(),
+        score_hash: run.score_hash.as_str(),
+        difficulty_name: run.course_difficulty_name.as_str(),
+        meter: run.course_meter,
+        song_stub,
+        course_total_seconds: run.total_seconds(),
+        course_step_seconds: run.stages.iter().map(|stage| stage_stats::song_step_seconds(&stage.song)).sum(),
+        totals: course_summary_totals(run),
+        unplayed_jumps: run.stages[stage_summaries.len().min(run.stages.len())..]
+            .iter()
+            .filter(|_| run.course_type != CourseType::Endless)
+            .fold([0u32; MAX_PLAYERS], |totals, stage| {
+                std::array::from_fn(|player| totals[player].saturating_add(stage.jumps[player]))
+            }),
+        stage_summaries,
+    })
+}
+
+/// The shared result saved for the master participant in a Routine course.
+pub fn routine_shared_course_result(
+    run: &CourseRun,
+    summary: &StageSummary,
+    play_style: profile_data::PlayStyle,
+) -> Option<PlayerStageSummary> {
+    if !play_style.is_routine() {
+        return None;
+    }
+    let [Some(first), Some(second)] = &summary.players else {
+        return None;
+    };
+    Some(stage_stats::routine_shared_course_player(
+        first,
+        second,
+        course_summary_totals(run),
+    ))
+}
+
+/// The result each side saves for a course: StageStats::CommitScores saves
+/// one shared Routine result, for the master player.
+pub fn course_summary_records<'a>(
+    summary: &'a StageSummary,
+    routine_shared: Option<&'a PlayerStageSummary>,
+) -> [Option<&'a PlayerStageSummary>; MAX_PLAYERS] {
+    match routine_shared {
+        Some(shared) => std::array::from_fn(|idx| (idx == 0).then_some(shared)),
+        None => summary.players.each_ref().map(Option::as_ref),
+    }
+}
 
 /// Capture each completed player's original chart result before the runtime is
 /// discarded. Online eligibility is supplied by the shell after score saving.
@@ -30,6 +188,9 @@ pub fn stage_result<A, C, D>(
         let p = &gs.players()[player_idx];
         let prof = &gs.profiles()[player_idx];
         let col_offset = player_idx.saturating_mul(cols_per_player);
+        let dropped_hold_or_roll = notes.iter().any(|note| {
+            note.hold.as_ref().is_some_and(|hold| hold.result == Some(HoldResult::LetGo))
+        });
         let fail_stream_progress = p.fail_time.and_then(|fail_time| {
             let timing = gs.timing_for_player(player_idx)?;
             let chart = gs.gameplay_chart(player_idx)?;
@@ -181,6 +342,11 @@ pub fn stage_result<A, C, D>(
                 .saturating_add(column.w5)
         });
         let side = gs.setup.session.runtime_player_side(player_idx);
+        let step_samples = if disqualified && p.judgment_counts.iter().all(|&count| count == 0) {
+            &[]
+        } else {
+            p.stage_life_record.samples.as_slice()
+        };
         let golf_par = deadsync_chart::golf::par(
             &gs.song().simfile_path,
             &gs.charts()[player_idx].difficulty,
@@ -197,14 +363,26 @@ pub fn stage_result<A, C, D>(
             itl,
             grade,
             score_percent,
+            numeric_score: p.stage_score.score,
+            radar_achievement: Some(score_data::radar::achievement(
+                notes,
+                &p.combo_runs,
+                stage_stats::song_step_seconds(gs.song()) / gs.music_rate(),
+                [p.earned_grade_points, totals.possible_grade_points],
+            )),
+            stages_passed: u32::from(outcome.song_completed_naturally && !outcome.is_failing),
             earned_grade_points: p.earned_grade_points,
             possible_grade_points: totals.possible_grade_points,
             ex_score_percent,
             hard_ex_score_percent,
+            max_combo: p.recorded_max_combo,
+            combo_runs: p.combo_runs.as_slice().into(),
+            jumps: gs.stage_jumps_for_player(player_idx),
             hands_achieved: p.hands_achieved,
             hands_total: gs.hands_total_for_player(player_idx),
             holds_held: p.holds_held,
             holds_held_for_score: p.holds_held_for_score,
+            dropped_hold_or_roll,
             holds_total: totals.holds_total,
             rolls_held: p.rolls_held,
             rolls_held_for_score: p.rolls_held_for_score,
@@ -224,6 +402,12 @@ pub fn stage_result<A, C, D>(
             graph_first_second,
             graph_last_second,
             life_history: p.life_history.clone(),
+            steps_life: stage_stats::StageLifeTimeline {
+                samples: step_samples.into(),
+                judgment_times: p.life_judgment_times,
+                possible_seconds: stage_stats::song_step_seconds(gs.song()),
+                elapsed_seconds: p.stage_life_record.steps_seconds,
+            },
             fail_time: p.fail_time,
             show_w0: (prof.show_fa_plus_window && prof.show_fa_plus_pane) || prof.show_ex_score,
             show_fa_plus_pane: prof.show_fa_plus_pane,

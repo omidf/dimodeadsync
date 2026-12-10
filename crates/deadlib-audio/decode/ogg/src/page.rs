@@ -1,6 +1,9 @@
 use crate::{BOS, CONTINUED, EOS, Error, crc, reserve};
 use std::io::Write;
 
+pub(crate) const FIXED_HEADER_SIZE: usize = 27;
+pub(crate) const MAX_HEADER_SIZE: usize = FIXED_HEADER_SIZE + 255;
+
 /// Fields with codec-independent meaning. The granule is kept bit-for-bit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageHeader {
@@ -55,7 +58,7 @@ impl<'a> Page<'a> {
     }
     #[inline]
     pub fn header(self) -> PageHeader {
-        let bytes = self.bytes;
+        let bytes = self.bytes.first_chunk::<FIXED_HEADER_SIZE>().unwrap();
         PageHeader {
             flags: bytes[5],
             granule_position: u64::from_le_bytes(bytes[6..14].try_into().unwrap()),
@@ -82,10 +85,22 @@ impl<'a> Page<'a> {
     #[inline]
     pub fn completed_packets(self) -> usize {
         let lacing = self.lacing();
-        if lacing.len() < 8 {
-            return lacing.iter().filter(|&&n| n < 255).count();
+        if let [lace] = lacing {
+            return usize::from(*lace != 255);
         }
-        count_packets(lacing)
+        if lacing.len() < 8 {
+            return lacing.iter().filter(|&&lace| lace < 255).count();
+        }
+        // A 255 lace needs 255 body bytes, so every lace in a smaller body terminates.
+        if self.bytes.len() < FIXED_HEADER_SIZE + lacing.len() + 255 {
+            return lacing.len();
+        }
+        // At maximum body size every lace continues a packet.
+        if self.bytes.len() == FIXED_HEADER_SIZE + 256 * lacing.len() {
+            return 0;
+        }
+        // Each of the at most 255 laces terminates at most one packet.
+        usize::from(lacing.iter().map(|&lace| u8::from(lace != 255)).sum::<u8>())
     }
     pub fn fragments(self) -> Fragments<'a> {
         self.fragments_from(0, 0)
@@ -102,25 +117,6 @@ impl<'a> Page<'a> {
             },
         }
     }
-}
-
-// Keep the wide loop out of consumers that usually see only a few laces.
-#[inline(never)]
-fn count_packets(lacing: &[u8]) -> usize {
-    let (words, tail) = lacing.as_chunks::<8>();
-    let mut continued = 0u64;
-    for word in words {
-        let word = u64::from_le_bytes(*word);
-        // A byte is 0xff exactly when its low seven bits plus one and
-        // its original high bit both set the high bit. No byte carries.
-        let flags =
-            ((word & 0x7f7f_7f7f_7f7f_7f7f) + 0x0101_0101_0101_0101) & word & 0x8080_8080_8080_8080;
-        continued += flags >> 7;
-    }
-    // At most 31 words: each byte lane and their total fit in one byte.
-    let mut continued = (continued.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
-    continued += tail.iter().filter(|&&n| n == 255).count();
-    lacing.len() - continued
 }
 
 // The exact page length and strict header rules must already be verified.
@@ -140,13 +136,19 @@ pub(crate) fn header_size(input: &[u8]) -> Result<usize, Error> {
     if &input[..4] != b"OggS" {
         return Err(Error::Invalid("capture pattern"));
     }
-    if input[4] != 0 {
+    check_version_flags(input[4], input[5])?;
+    Ok(27 + input[26] as usize)
+}
+
+#[inline]
+pub(crate) fn check_version_flags(version: u8, flags: u8) -> Result<(), Error> {
+    if version != 0 {
         return Err(Error::Invalid("unsupported stream structure version"));
     }
-    if input[5] & !7 != 0 {
+    if flags & !7 != 0 {
         return Err(Error::Invalid("reserved page flags"));
     }
-    Ok(27 + input[26] as usize)
+    Ok(())
 }
 pub(crate) fn page_size(input: &[u8]) -> Result<usize, Error> {
     let header = header_size(input)?;
@@ -192,7 +194,11 @@ pub struct Fragments<'a> {
 
 // Keep the wide scan out of packet loops; most fragments end in the first few laces.
 #[inline(never)]
-fn fragment_segment_count(lacing: &[u8]) -> usize {
+fn fragment_segment_count(lacing: &[u8], body_len: usize) -> usize {
+    // The laces sum to the remaining body length.
+    if body_len == lacing.len() * 255 {
+        return lacing.len();
+    }
     let (words, tail) = lacing.as_chunks::<8>();
     for (i, word) in words.iter().enumerate() {
         // Only 0xff continues a packet. The first differing bit identifies
@@ -209,51 +215,43 @@ fn fragment_segment_count(lacing: &[u8]) -> usize {
             .map_or(tail.len(), |n| n + 1)
 }
 
+impl Fragments<'_> {
+    pub(crate) fn remaining(&self) -> (usize, usize) {
+        (self.lacing.len(), self.body.len())
+    }
+}
+
 impl<'a> Iterator for Fragments<'a> {
     type Item = Fragment<'a>;
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        let &first = self.lacing.first()?;
-        let (count, len, ends_packet) = if first < 255 {
-            (1, first as usize, true)
-        } else if let Some(&second) = self.lacing.get(1)
-            && second < 255
-        {
-            (2, 255 + second as usize, true)
-        } else if let Some(&third) = self.lacing.get(2)
-            && third < 255
-        {
-            (3, 2 * 255 + third as usize, true)
-        } else if let Some(&fourth) = self.lacing.get(3)
-            && fourth < 255
-        {
-            (4, 3 * 255 + fourth as usize, true)
-        } else if self.lacing.len() <= 4 {
-            (self.lacing.len(), self.lacing.len() * 255, false)
-        } else {
-            let count = if self.lacing.len() < 8 {
-                // The four inline probes already established this prefix is all 255.
-                let tail = &self.lacing[4..];
-                4 + tail
-                    .iter()
-                    .position(|&n| n < 255)
-                    .map_or(tail.len(), |n| n + 1)
-            } else {
-                fragment_segment_count(self.lacing)
-            };
-            let last = self.lacing[count - 1];
-            // Every segment before the terminator is exactly 255 bytes.
-            (count, (count - 1) * 255 + last as usize, last < 255)
+        let (rest, len, ends_packet) = match self.lacing {
+            [] => return None,
+            [len @ 0..=254, rest @ ..] => (rest, *len as usize, true),
+            [255, len @ 0..=254, rest @ ..] => (rest, 255 + *len as usize, true),
+            [255, 255, len @ 0..=254, rest @ ..] => (rest, 510 + *len as usize, true),
+            // A maximum-sized body requires all 255 laces to be 255.
+            _ if self.body.len() == 255 * 255 => (&[][..], 255 * 255, false),
+            lacing => {
+                let count = fragment_segment_count(lacing, self.body.len());
+                let last = lacing[count - 1];
+                // Every segment before the terminator is exactly 255 bytes.
+                (
+                    &lacing[count..],
+                    (count - 1) * 255 + last as usize,
+                    last < 255,
+                )
+            }
         };
-        let fragment = Fragment {
-            data: &self.body[..len],
-            starts_packet: !self.continued,
+        let (data, body) = self.body.split_at(len);
+        self.body = body;
+        self.lacing = rest;
+        // Only the first fragment can continue a packet from the previous page.
+        Some(Fragment {
+            data,
+            starts_packet: !core::mem::take(&mut self.continued),
             ends_packet,
-        };
-        self.lacing = &self.lacing[count..];
-        self.body = &self.body[len..];
-        self.continued = !ends_packet;
-        Some(fragment)
+        })
     }
 }
 
@@ -292,25 +290,44 @@ pub fn write_page(
     body: &[u8],
 ) -> Result<usize, Error> {
     validate_page(fields, lacing, body.len())?;
-    write_page_inner(writer, fields, lacing, body)
+    let mut header = [0; MAX_HEADER_SIZE];
+    let len = FIXED_HEADER_SIZE + lacing.len();
+    header[..FIXED_HEADER_SIZE].copy_from_slice(&encoded_header(fields, lacing.len() as u8));
+    header[FIXED_HEADER_SIZE..len].copy_from_slice(lacing);
+    write_page_inner::<_, false>(writer, &mut header[..len], body, (0, 0, 0))
 }
 
-// The caller has already checked flags, segment count and lacing/body length.
-pub(crate) fn write_page_inner(
-    mut writer: impl Write,
-    fields: PageHeader,
-    lacing: &[u8],
+// The prefix contains the header and laces.
+pub(crate) fn write_page_inner<W: Write, const FIXED_SERIAL: bool>(
+    mut writer: W,
+    header: &mut [u8],
     body: &[u8],
+    serial_crc: (u32, u32, u32),
 ) -> Result<usize, Error> {
-    let mut header = [0; 282];
-    let len = 27 + lacing.len();
-    header[..27].copy_from_slice(&encoded_header(fields, lacing.len() as u8));
-    header[27..len].copy_from_slice(lacing);
-    let checksum = crc::update(crc::update(0, &header[..len]), body);
+    let (prefix_crc, one_lace_crc, one_byte_crc) = serial_crc;
+    let checksum = if FIXED_SERIAL
+        && let [payload] = *body
+        && let Ok(prefix) = <&[u8; 28]>::try_from(&*header)
+    {
+        crc::packet_byte_crc(one_byte_crc, prefix, payload)
+    } else {
+        // Keep long prefixes contiguous for the hardware fold.
+        let prefix = if header.len() < 64 {
+            if FIXED_SERIAL {
+                crc::packet_page_crc(prefix_crc, one_lace_crc, header)
+            } else {
+                crc::page_crc(header)
+            }
+        } else {
+            header[22..26].fill(0);
+            crc::update(0, header)
+        };
+        crc::update(prefix, body)
+    };
     header[22..26].copy_from_slice(&checksum.to_le_bytes());
-    writer.write_all(&header[..len])?;
+    writer.write_all(header)?;
     writer.write_all(body)?;
-    Ok(len + body.len())
+    Ok(header.len() + body.len())
 }
 
 pub fn encode_page(fields: PageHeader, lacing: &[u8], body: &[u8]) -> Result<Vec<u8>, Error> {

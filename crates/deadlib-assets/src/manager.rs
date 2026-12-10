@@ -1,25 +1,52 @@
 use crate::{
-    AssetError, FontStore, TextureDecodeJob, TextureStore, black_texture_image,
+    AssetError, FontStore, TextureBindingContext, TextureDecodeJob, TextureStore, black_texture_image,
     decode::{TextureDecodeResult, decode_texture_jobs_with},
     decode_texture, fallback_texture_image, generated_texture, register_texture_dims,
     upload::{TextureUploadBudget, TextureUploadImage},
     white_texture_image,
 };
 use deadlib_present::font::{Font, FontMap};
-use deadlib_render::{Backend, Texture as RendererTexture};
-use deadlib_render_core::{SamplerDesc, TextureHandle, TextureHandleMap, Yuv420Upload};
-use image::RgbaImage;
-use log::{debug, warn};
+use deadlib_render_core::{SamplerDesc, TextureBackend, TextureHandle, TextureHandleMap, Yuv420Image};
+use deadlib_image::RgbaImage;
+use deadlib_log::{debug, warn};
+use std::sync::mpsc::SyncSender;
+
+/// Read-only fonts and texture bindings for presentation.
+pub trait AssetView {
+    fn fonts(&self) -> &FontMap;
+    fn texture_context(&self) -> &dyn TextureBindingContext;
+    fn has_texture_key(&self, key: &str) -> bool;
+
+    fn has_font(&self, name: &str) -> bool {
+        self.fonts().contains_key(name)
+    }
+}
+
+impl dyn AssetView + '_ {
+    pub fn with_fonts<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&FontMap) -> R,
+    {
+        f(self.fonts())
+    }
+
+    pub fn with_font<F, R>(&self, name: &str, f: F) -> Option<R>
+    where
+        F: FnOnce(&Font) -> R,
+    {
+        self.fonts().get(name).map(f)
+    }
+}
 
 /// Render-thread asset owner. Workers only supply decoded images; renderer calls
 /// and retirement stay on the owner thread. Identities and upload queues retain
 /// their storage across frames, and replacement delegates destruction to the backend.
-pub struct AssetManager {
-    texture_store: TextureStore<RendererTexture>,
+pub struct AssetManager<T = ()> {
+    texture_store: TextureStore<T>,
     font_store: FontStore,
 }
 
-impl AssetManager {
+impl<T> AssetManager<T> {
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -29,7 +56,7 @@ impl AssetManager {
     }
 
     /// Borrows this store's texture identities and dimensions for presentation.
-    pub fn texture_context(&self) -> &TextureStore<RendererTexture> {
+    pub fn texture_context(&self) -> &TextureStore<T> {
         &self.texture_store
     }
 
@@ -68,7 +95,7 @@ impl AssetManager {
 
     #[inline(always)]
     #[must_use]
-    pub const fn textures(&self) -> &TextureHandleMap<RendererTexture> {
+    pub const fn textures(&self) -> &TextureHandleMap<T> {
         self.texture_store.textures()
     }
 
@@ -96,7 +123,7 @@ impl AssetManager {
         self.texture_store.has_pending_texture_upload_handle(handle)
     }
 
-    pub fn take_textures(&mut self) -> TextureHandleMap<RendererTexture> {
+    pub fn take_textures(&mut self) -> TextureHandleMap<T> {
         self.texture_store.take_textures()
     }
 
@@ -107,23 +134,23 @@ impl AssetManager {
     pub fn insert_texture(
         &mut self,
         key: String,
-        texture: RendererTexture,
+        texture: T,
         width: u32,
         height: u32,
-    ) -> Option<RendererTexture> {
+    ) -> Option<T> {
         self.texture_store
             .insert_texture(key, texture, width, height)
     }
 
-    pub fn remove_texture(&mut self, key: &str) -> Option<(TextureHandle, RendererTexture)> {
+    pub fn remove_texture(&mut self, key: &str) -> Option<(TextureHandle, T)> {
         self.texture_store.remove_texture(key)
     }
 
     pub fn set_texture_for_key(
         &mut self,
-        backend: &mut Backend,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
         key: String,
-        texture: RendererTexture,
+        texture: T,
         width: u32,
         height: u32,
     ) -> TextureHandle {
@@ -138,14 +165,14 @@ impl AssetManager {
 
     pub fn update_texture_for_key(
         &mut self,
-        backend: &mut Backend,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
         key: &str,
         rgba: &RgbaImage,
     ) -> Result<(), AssetError> {
         if let Some(texture) =
             self.texture_store
                 .uploaded_texture_mut(key, rgba.width(), rgba.height())
-            && !Backend::texture_is_yuv420(texture)
+            && !backend.texture_is_yuv420(texture)
         {
             backend.update_texture(texture, rgba)?;
             let handle = self.texture_store.texture_handle(key);
@@ -159,7 +186,7 @@ impl AssetManager {
 
     pub fn update_texture_for_key_with_sampler(
         &mut self,
-        backend: &mut Backend,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
         key: &str,
         rgba: &RgbaImage,
         sampler: SamplerDesc,
@@ -180,12 +207,12 @@ impl AssetManager {
         self.texture_store.queue_texture_upload(key, image);
     }
 
-    pub fn queue_video_frame_upload(
+    pub fn queue_recyclable_yuv420_upload(
         &mut self,
         handle: TextureHandle,
-        frame: deadlib_video::VideoFrame,
+        image: Yuv420Image,
+        recycle_tx: SyncSender<Vec<u8>>,
     ) {
-        let (image, recycle_tx) = frame.into_upload_parts();
         self.texture_store
             .queue_recyclable_yuv420_upload(handle, image, recycle_tx);
     }
@@ -196,7 +223,11 @@ impl AssetManager {
 
     /// Drains the render-thread queue with count/byte budgets. Pending uploads own
     /// their recycle sender, so every exit (including failure) returns frame storage.
-    pub fn drain_texture_uploads(&mut self, backend: &mut Backend, budget: TextureUploadBudget) {
+    pub fn drain_texture_uploads(
+        &mut self,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
+        budget: TextureUploadBudget,
+    ) {
         let mut drained_uploads = 0usize;
         let mut drained_bytes = 0usize;
         while let Some((handle, upload)) =
@@ -209,7 +240,7 @@ impl AssetManager {
             if let Some(texture) =
                 self.texture_store
                     .apply_upload_update(handle, image.width(), image.height())
-                && Backend::texture_is_yuv420(texture)
+                && backend.texture_is_yuv420(texture)
                     == matches!(image, TextureUploadImage::Yuv420(_))
             {
                 match update_upload_texture(backend, texture, image) {
@@ -249,9 +280,19 @@ impl AssetManager {
 
     /// Startup boundary: reserve identities, install primitives, and stream decoded
     /// images from bounded workers to the renderer. A decode failure uses a checker.
+    /// Decodes and uploads a bundled image using the ordinary texture registry.
+    pub fn load_embedded_png(
+        &mut self,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
+        png: crate::EmbeddedPng,
+    ) -> Result<(), AssetError> {
+        let image = deadlib_image_io::load_png(png.bytes)?;
+        self.update_texture_for_key(backend, png.key, &image)
+    }
+
     pub fn load_textures(
         &mut self,
-        backend: &mut Backend,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
         jobs: Vec<TextureDecodeJob>,
     ) -> Result<(), AssetError> {
         self.texture_store
@@ -298,7 +339,7 @@ impl AssetManager {
     /// Decode and upload one resolved asset at a loading boundary.
     pub fn load_texture(
         &mut self,
-        backend: &mut Backend,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
         job: &TextureDecodeJob,
     ) -> Result<(), AssetError> {
         let decoded = decode_texture(&job.path, &job.hints)?;
@@ -311,7 +352,7 @@ impl AssetManager {
 
     pub fn load_generated_texture(
         &mut self,
-        backend: &mut Backend,
+        backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
         key: &str,
         sampler: Option<SamplerDesc>,
     ) -> Result<bool, AssetError> {
@@ -334,75 +375,65 @@ impl AssetManager {
     }
 }
 
-fn create_upload_texture(
-    backend: &mut Backend,
+fn create_upload_texture<T>(
+    backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
     image: TextureUploadImage<'_>,
     sampler: SamplerDesc,
-) -> Result<RendererTexture, AssetError> {
+) -> Result<T, AssetError> {
     match image {
         TextureUploadImage::Rgba(image) => Ok(backend.create_texture(image, sampler)?),
         TextureUploadImage::Yuv420(image) => {
-            let (y, u, v) = image.planes();
-            let conversion = image.conversion();
-            Ok(backend.create_yuv420_texture(
-                Yuv420Upload {
-                    width: image.width(),
-                    height: image.height(),
-                    y,
-                    u,
-                    v,
-                    levels: conversion.levels,
-                    coeffs: conversion.coeffs,
-                },
-                sampler,
-            )?)
+            Ok(backend.create_yuv420_texture(image.as_upload(), sampler)?)
         }
     }
 }
 
-fn update_upload_texture(
-    backend: &mut Backend,
-    texture: &mut RendererTexture,
+fn update_upload_texture<T>(
+    backend: &mut impl TextureBackend<Texture = T, RgbaImage = RgbaImage>,
+    texture: &mut T,
     image: TextureUploadImage<'_>,
 ) -> Result<(), AssetError> {
     match image {
         TextureUploadImage::Rgba(image) => Ok(backend.update_texture(texture, image)?),
         TextureUploadImage::Yuv420(image) => {
-            let (y, u, v) = image.planes();
-            let conversion = image.conversion();
-            Ok(backend.update_yuv420_texture(
-                texture,
-                Yuv420Upload {
-                    width: image.width(),
-                    height: image.height(),
-                    y,
-                    u,
-                    v,
-                    levels: conversion.levels,
-                    coeffs: conversion.coeffs,
-                },
-            )?)
+            Ok(backend.update_yuv420_texture(texture, image.as_upload())?)
         }
     }
 }
 
-impl Default for AssetManager {
+impl<T> Default for AssetManager<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<T> AssetView for AssetManager<T> {
+    fn fonts(&self) -> &FontMap {
+        AssetManager::fonts(self)
+    }
+
+    fn texture_context(&self) -> &dyn TextureBindingContext {
+        AssetManager::texture_context(self)
+    }
+
+    fn has_texture_key(&self, key: &str) -> bool {
+        AssetManager::has_texture_key(self, key)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
+    use deadlib_render::{Backend, Texture as RendererTexture};
 
     fn blank_rgba(width: u32, height: u32) -> RgbaImage {
-        RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 0]))
+        RgbaImage::from_pixel(width, height, deadlib_image::Rgba([0, 0, 0, 0]))
     }
 
     #[test]
     fn remove_texture_cancels_pending_upload_for_reserved_handle() {
-        let mut assets = AssetManager::new();
+        let mut assets = AssetManager::<()>::new();
         assets.queue_texture_upload("queued".to_string(), blank_rgba(2, 2));
 
         assert!(assets.has_texture_key("queued"));
@@ -417,22 +448,19 @@ mod tests {
     // or a mock renderer. Keep the sequence together to share the OS event loop.
     #[cfg(target_os = "windows")]
     #[test]
-    #[allow(deprecated)] // EventLoop::create_window avoids a running UI loop in this test.
     fn renderer_uploads_preserve_budgets_recycling_and_formats() {
         use deadlib_render_core::{BackendType, PresentModePolicy};
-        use deadlib_video::Yuv420Image;
         use std::sync::{Arc, mpsc::sync_channel};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
 
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .expect("create test event loop");
         let window = event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(64, 64)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(64, 64)),
             )
             .expect("create hidden test window");
         let mut backend = deadlib_render::create_backend(
@@ -512,7 +540,7 @@ mod tests {
         };
         let handle = assets.reserve_texture_handle("video".into());
         let (tx, rx) = sync_channel(4);
-        let frame = RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]));
+        let frame = RgbaImage::from_pixel(2, 2, deadlib_image::Rgba([1, 2, 3, 255]));
         let raw_ptr = frame.as_ptr();
         assets
             .texture_store
@@ -534,7 +562,7 @@ mod tests {
         let first_pixels = software_image(&assets, "video").as_ptr();
         assets.queue_texture_upload(
             "video".into(),
-            RgbaImage::from_pixel(2, 2, image::Rgba([9, 8, 7, 255])),
+            RgbaImage::from_pixel(2, 2, deadlib_image::Rgba([9, 8, 7, 255])),
         );
         assets.drain_texture_uploads(&mut backend, budget); // Earlier queued key owns this budget.
         assert!(assets.has_pending_texture_upload("video"));
@@ -547,9 +575,7 @@ mod tests {
 
         let yuv = Yuv420Image::from_raw(2, 2, vec![16, 16, 16, 16, 128, 128]).expect("YUV frame");
         let yuv_ptr = yuv.planes().0.as_ptr();
-        assets
-            .texture_store
-            .queue_recyclable_yuv420_upload(handle, yuv, tx.clone());
+        assets.queue_recyclable_yuv420_upload(handle, yuv, tx.clone());
         assets.drain_texture_uploads(&mut backend, budget);
         assert!(Backend::texture_is_yuv420(
             assets.textures().get(&handle).expect("YUV texture")
@@ -596,7 +622,7 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
-    fn software_image<'a>(assets: &'a AssetManager, key: &str) -> &'a RgbaImage {
+    fn software_image<'a>(assets: &'a AssetManager<RendererTexture>, key: &str) -> &'a RgbaImage {
         let handle = assets
             .texture_store
             .bind_texture(key)

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use deadsync_theme::views::{
     AudioTimingView, CourseGraphStageView, CourseStageView, DensityGraphView, EvaluationView,
-    FrameStatsSample, SelectedCourseView, TimingHealthView,
+    FrameStatsSample, ScoreboxSideView, SelectedCourseView, TimingHealthView,
 };
 
 /// Concrete evaluation view used by the Simply Love screens.
@@ -67,6 +67,7 @@ pub struct SimplyLoveVisualPolicyView {
     pub title_logo_texture_key: Option<&'static str>,
     pub srpg10_tint: bool,
     pub screen_bar: ScreenBarBackgroundView,
+    pub holiday_cheer: bool,
 }
 
 impl PartialEq for SimplyLoveVisualPolicyView {
@@ -80,6 +81,7 @@ impl PartialEq for SimplyLoveVisualPolicyView {
             && self.title_logo_texture_key == other.title_logo_texture_key
             && self.srpg10_tint == other.srpg10_tint
             && self.screen_bar == other.screen_bar
+            && self.holiday_cheer == other.holiday_cheer
     }
 }
 
@@ -93,6 +95,56 @@ pub enum VisualBackgroundView {
 }
 
 impl SimplyLoveVisualPolicyView {
+    pub fn from_config(config: &deadsync_config::app_config::Config) -> Self {
+        use crate::{color, visual_styles};
+
+        let srpg10 = config.visual_style.is_srpg()
+            && matches!(config.srpg_variant, deadsync_config::theme::SrpgVariant::Srpg10);
+        let ecs15 = visual_styles::ecs15_active(config.visual_style, config.srpg_variant);
+        let background = match config.visual_style {
+            _ if ecs15 => VisualBackgroundView::Ecs15,
+            deadsync_config::theme::VisualStyle::Technique => VisualBackgroundView::Technique,
+            deadsync_config::theme::VisualStyle::Srpg9 => VisualBackgroundView::Srpg,
+            _ => VisualBackgroundView::Tiled,
+        };
+        let screen_bar = match config
+            .machine_bar_color
+            .resolve(config.visual_style.presentation_style(config.srpg_variant))
+        {
+            deadsync_config::theme::MachineBarColor::Default => ScreenBarBackgroundView::Default,
+            deadsync_config::theme::MachineBarColor::Colored => ScreenBarBackgroundView::Colored(if srpg10 {
+                color::srpg10_rgba(config.theme_color)
+            } else if ecs15 {
+                color::decorative_rgba(config.theme_color)
+            } else {
+                color::srpg9_rgba(config.theme_color)
+            }),
+            deadsync_config::theme::MachineBarColor::Transparent => ScreenBarBackgroundView::Transparent,
+        };
+
+        Self {
+            background,
+            assets: visual_styles::for_style_and_variant(config.visual_style, config.srpg_variant),
+            machine_font: config.machine_font,
+            title_logo_texture_key: if ecs15 {
+                Some(visual_styles::ECS15_TITLE_LOGO)
+            } else {
+                srpg10.then_some(visual_styles::SRPG10_TITLE_LOGO)
+            },
+            srpg10_tint: srpg10,
+            screen_bar,
+            holiday_cheer: crate::holiday::active(config),
+        }
+    }
+
+    /// The selected style's shared background movie, if video is enabled.
+    #[must_use]
+    pub fn background_video(self, enabled: bool) -> Option<&'static str> {
+        self.assets
+            .shared_background_video
+            .filter(|_| enabled && !self.holiday_cheer)
+    }
+
     /// ECS15 replaces menu backdrops but retains Technique on music selection.
     #[must_use]
     pub fn music_selection_background(self) -> Self {
@@ -127,11 +179,12 @@ impl Default for SimplyLoveVisualPolicyView {
             title_logo_texture_key: None,
             srpg10_tint: false,
             screen_bar: ScreenBarBackgroundView::Default,
+            holiday_cheer: false,
         }
     }
 }
 
-/// Shell-owned presentation policy used while constructing Gameplay state.
+/// Simply Love presentation preferences used while constructing Gameplay state.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GameplayPolicyView {
     pub translated_titles: bool,
@@ -149,7 +202,15 @@ pub struct GameplayPolicyView {
 
 impl Default for GameplayPolicyView {
     fn default() -> Self {
-        let config = deadsync_config::app_config::Config::default();
+        Self::from_config(&deadsync_config::app_config::Config::default(), Default::default())
+    }
+}
+
+impl GameplayPolicyView {
+    pub fn from_config(
+        config: &deadsync_config::app_config::Config,
+        scorebox_pane_filter: deadsync_score::SelectMusicScoreboxFilter,
+    ) -> Self {
         Self {
             translated_titles: config.translated_titles,
             center_single_notefield: config.center_1player_notefield,
@@ -161,63 +222,20 @@ impl Default for GameplayPolicyView {
             show_bpm_decimal: config.show_bpm_decimal,
             bpm_position: config.gameplay_bpm_position,
             machine_font: config.machine_font,
-            scorebox_pane_filter: deadsync_score::SelectMusicScoreboxFilter::default(),
+            scorebox_pane_filter,
         }
     }
 }
 
-/// Score/cache data prepared by the shell before Gameplay constructs its
-/// deterministic runtime and song-lifetime presentation state.
-#[derive(Clone, Debug)]
-pub struct GameplayScoreInitView {
-    pub mini_indicator: deadsync_gameplay::GameplayMiniIndicatorData,
-    pub scorebox_profiles: [deadsync_score::GameplayScoreboxProfileSnapshot; 2],
-    pub scorebox_snapshots: [Option<deadsync_score::CachedPlayerLeaderboardData>; 2],
-    pub rival_score_types: [Option<deadsync_profile::MiniIndicatorScoreType>; 2],
-}
+pub use deadsync_profile_gameplay::stage_scores::GameplayScoreSnapshots as GameplayScoreInitView;
 
-impl Default for GameplayScoreInitView {
-    fn default() -> Self {
-        Self {
-            mini_indicator: deadsync_gameplay::GameplayMiniIndicatorData::default(),
-            scorebox_profiles: std::array::from_fn(|_| {
-                deadsync_score::GameplayScoreboxProfileSnapshot::default()
-            }),
-            scorebox_snapshots: std::array::from_fn(|_| None),
-            rival_score_types: [None; 2],
-        }
-    }
-}
-
-/// Live score/cache data polled by the shell while Gameplay is active.
-#[derive(Clone, Debug)]
-pub struct GameplayScoreRuntimeView {
-    /// Newly completed snapshots only; `None` preserves the screen's current
-    /// value without cloning it on steady gameplay frames.
-    pub scorebox_updates: [Option<deadsync_score::CachedPlayerLeaderboardData>; 2],
-    pub rival_score_updates: [Option<f64>; 2],
-    pub itl_cmod_warning: [bool; 2],
-}
-
-impl Default for GameplayScoreRuntimeView {
-    fn default() -> Self {
-        Self {
-            scorebox_updates: std::array::from_fn(|_| None),
-            rival_score_updates: [None; 2],
-            itl_cmod_warning: [false; 2],
-        }
-    }
-}
-
-/// Live shell-prepared session and lobby state consumed by Gameplay's screen
-/// logic, separate from the deterministic gameplay simulation state.
+/// Shell-prepared presentation policy and local HUD identity.
 #[derive(Clone, Debug)]
 pub struct GameplayRuntimeView {
     pub policy: GameplayPolicyView,
     pub play_style: PlayStyle,
     pub player_side: PlayerSide,
     pub joined: [bool; 2],
-    pub lobby: SimplyLoveLobbyRuntimeView,
 }
 
 impl Default for GameplayRuntimeView {
@@ -227,7 +245,6 @@ impl Default for GameplayRuntimeView {
             play_style: PlayStyle::default(),
             player_side: PlayerSide::default(),
             joined: [true, false],
-            lobby: SimplyLoveLobbyRuntimeView::default(),
         }
     }
 }
@@ -240,7 +257,6 @@ pub struct GameplayInitView {
     pub hud: deadsync_profile::GameplayHudSnapshot,
     pub judgment_palettes: [deadsync_theme::color::JudgmentPalette; 2],
     pub scores: GameplayScoreInitView,
-    pub background_changes: Vec<deadsync_chart::SongBackgroundChange>,
 }
 
 impl Default for GameplayInitView {
@@ -259,7 +275,6 @@ impl Default for GameplayInitView {
             },
             judgment_palettes: [crate::color::SIMPLY_LOVE_JUDGMENT_PALETTE; 2],
             scores: GameplayScoreInitView::default(),
-            background_changes: Vec::new(),
         }
     }
 }
@@ -284,62 +299,11 @@ impl Default for PracticeRuntimeView {
     }
 }
 
-/// Shell-owned machine/runtime policy consumed by Player Options.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlayerOptionsPolicyView {
-    pub allow_per_player_global_offsets: bool,
-    pub heart_rate_monitors: bool,
-    pub arcade_navigation: bool,
-    pub machine_font: deadsync_config::theme::MachineFont,
-    pub smx_input: bool,
-    pub smx_panel_lights: bool,
-    pub scorebox_available: bool,
-    pub golf_enabled: bool,
-    pub keyboard_features: bool,
-    pub tournament_mode: bool,
-}
+pub use deadsync_profile_gameplay::stage_options::{
+    JudgmentPaletteChoiceView, PlayerOptionsPlayerView, PlayerOptionsPolicyView,
+};
 
-impl Default for PlayerOptionsPolicyView {
-    fn default() -> Self {
-        let config = deadsync_config::app_config::Config::default();
-        Self {
-            allow_per_player_global_offsets: config.machine_allow_per_player_global_offsets,
-            heart_rate_monitors: config.machine_enable_heart_rate_monitors,
-            arcade_navigation: config.arcade_options_navigation,
-            machine_font: config.machine_font,
-            smx_input: config.smx_input,
-            smx_panel_lights: config.smx_panel_lights,
-            scorebox_available: false,
-            golf_enabled: config.enable_golf,
-            keyboard_features: config.keyboard_features,
-            tournament_mode: config.tournament.enabled,
-        }
-    }
-}
-
-/// One player's shell-prepared editable options and HRM selection.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlayerOptionsPlayerView {
-    pub options: deadsync_profile::PlayerOptionsData,
-    pub judgment_palette_id: Option<String>,
-    pub heart_rate_device_id: Option<String>,
-    pub max_heart_rate: u16,
-}
-
-impl Default for PlayerOptionsPlayerView {
-    fn default() -> Self {
-        Self {
-            options: deadsync_profile::PlayerOptionsData::default(),
-            judgment_palette_id: None,
-            heart_rate_device_id: None,
-            max_heart_rate: deadsync_profile::MAX_HEART_RATE_DEFAULT,
-        }
-    }
-}
-
-/// Shell-prepared session and option snapshot used for one Player Options
-/// state. Option edits remain local to the screen and use typed persistence
-/// requests without retaining profile identity, stats, or credentials.
+/// Standalone Simply Love initializer with the theme's legacy defaults.
 #[derive(Clone, Debug)]
 pub struct PlayerOptionsInitView {
     pub policy: PlayerOptionsPolicyView,
@@ -349,13 +313,6 @@ pub struct PlayerOptionsInitView {
     pub music_rate: f32,
     pub players: [PlayerOptionsPlayerView; 2],
     pub judgment_palettes: Vec<JudgmentPaletteChoiceView>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct JudgmentPaletteChoiceView {
-    pub id: String,
-    pub name: String,
-    pub palette: deadsync_theme::color::JudgmentPalette,
 }
 
 impl Default for PlayerOptionsInitView {
@@ -372,6 +329,20 @@ impl Default for PlayerOptionsInitView {
                 name: crate::color::JUDGMENT_PRESET.name.to_owned(),
                 palette: crate::color::SIMPLY_LOVE_JUDGMENT_PALETTE,
             }],
+        }
+    }
+}
+
+impl From<PlayerOptionsInitView> for deadsync_profile_gameplay::stage_options::PlayerOptionsView {
+    fn from(view: PlayerOptionsInitView) -> Self {
+        Self {
+            policy: view.policy,
+            play_style: view.play_style,
+            player_side: view.player_side,
+            joined: view.joined,
+            music_rate: view.music_rate,
+            players: view.players,
+            judgment_palettes: view.judgment_palettes,
         }
     }
 }
@@ -410,6 +381,7 @@ pub struct SelectFlowPlayerView {
 /// Shell-prepared config and session state for Select Color, Style, and Mode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectFlowRuntimeView {
+    pub primary_side: usize,
     pub players: [SelectFlowPlayerView; 2],
     pub game: deadsync_config::theme::GameFlag,
     pub play_style: PlayStyle,
@@ -571,54 +543,6 @@ impl Default for EvaluationContextView {
             players,
         }
     }
-}
-
-/// A view of the canonical completed stage; constructing a screen cannot
-/// determine the result later consumed by session or course bookkeeping.
-#[derive(Clone, Default)]
-pub struct EvaluationInitView {
-    pub score_info: [Option<ScoreInfo>; 2],
-    /// ScoreKeeperShared's Routine score, shown beside each participant's own.
-    pub routine_shared_score_percent: Option<f64>,
-    pub stage_duration_seconds: f32,
-    pub fail_stream_progress: [Option<(u32, u32)>; 2],
-    pub context: EvaluationContextView,
-}
-
-/// One normalized local score used by Simply Love's selected-chart scorebox.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ScoreboxLocalView {
-    pub score_10000: f64,
-    pub failed: bool,
-}
-
-/// One normalized machine record used by Simply Love's selected-chart pane.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScoreboxMachineView {
-    pub name: String,
-    pub score_10000: f64,
-    pub failed: bool,
-}
-
-/// Shell-prepared score and leaderboard data for one Select Music side.
-#[derive(Clone, Debug, Default)]
-pub struct ScoreboxSideView {
-    pub joined: bool,
-    pub chart_hash: Option<String>,
-    /// Any online leaderboard service (GrooveStats, BoogieStats, or ArrowCloud)
-    /// can serve this side.
-    pub online_active: bool,
-    pub show_ex_score: bool,
-    pub pane_filter: deadsync_score::SelectMusicScoreboxFilter,
-    pub display_name: Arc<str>,
-    pub groovestats_username: Arc<str>,
-    pub player_initials: Arc<str>,
-    pub local_itg: Option<ScoreboxLocalView>,
-    pub local_ex: Option<ScoreboxLocalView>,
-    pub local_hard_ex: Option<ScoreboxLocalView>,
-    pub local_itl: Option<ScoreboxLocalView>,
-    pub machine_itg: Option<ScoreboxMachineView>,
-    pub leaderboards: Option<deadsync_score::CachedPlayerLeaderboardData>,
 }
 
 /// Selected player-slot charts whose scorebox data shell should prepare.
@@ -847,66 +771,17 @@ pub struct SelectCourseInitView {
     pub context: SelectCourseContextView,
 }
 
-/// Shell-prepared local profile catalog used by Manage Local Profiles.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ManageLocalProfilesView {
-    pub profiles: Vec<LocalProfileView>,
-    pub default_profile_ids: [Option<String>; 2],
-    pub dedicated_three_key_nav: bool,
+/// Presentation inputs applied to the resolved game catalog.
+#[derive(Clone, Debug, Default)]
+pub struct SelectCoursePresentationInitView {
+    pub translated_titles: bool,
+    pub last_course_path: Option<PathBuf>,
+    pub last_course_difficulty: Option<String>,
+    pub context: SelectCourseContextView,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalProfileView {
-    pub id: String,
-    pub display_name: String,
-}
-
-/// Shell-prepared profile-picker catalog shared by Select Profile and the
-/// Select Music profile overlay.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProfilePickerView {
-    pub game: deadsync_config::theme::GameFlag,
-    pub guest: ProfilePickerEntryView,
-    pub profiles: Vec<ProfilePickerEntryView>,
-    pub default_profiles: [deadsync_profile::ActiveProfile; 2],
-    pub three_key_navigation: bool,
-}
-
-impl Default for ProfilePickerView {
-    fn default() -> Self {
-        let options = deadsync_profile::PlayerOptionsData::default();
-        Self {
-            game: deadsync_config::theme::GameFlag::default(),
-            guest: ProfilePickerEntryView {
-                id: String::new(),
-                display_name: String::new(),
-                speed_mod: options.scroll_speed.to_string(),
-                avatar_key: None,
-                total_songs_played: 0,
-                scroll_option: options.scroll_option,
-                mini_indicator: options.mini_indicator,
-                noteskin: options.noteskin,
-                judgment: options.judgment_graphic,
-            },
-            profiles: Vec::new(),
-            default_profiles: std::array::from_fn(|_| deadsync_profile::ActiveProfile::Guest),
-            three_key_navigation: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProfilePickerEntryView {
-    pub id: String,
-    pub display_name: String,
-    pub speed_mod: String,
-    pub avatar_key: Option<String>,
-    pub total_songs_played: u32,
-    pub scroll_option: deadsync_profile::ScrollOption,
-    pub mini_indicator: deadsync_profile::MiniIndicator,
-    pub noteskin: deadsync_profile::NoteSkin,
-    pub judgment: deadsync_profile::JudgmentGraphic,
-}
+pub use deadsync_theme::profile_picker::{LocalProfileView, ManageLocalProfilesView};
+pub use deadsync_profile::picker::{ProfilePickerEntryView, ProfilePickerView};
 
 /// Live session routing used throughout Select Music without reading the
 /// process-global profile session from theme code.
@@ -1078,79 +953,11 @@ impl Default for SelectMusicRuntimeView {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SimplyLoveContentReloadPhase {
-    Songs,
-    Courses,
-    Artwork,
-    Noteskins,
-    ReplayGain,
-}
-
-/// Progress and completion data produced by the shell-owned content reload
-/// worker. The completed cache snapshot lets the theme rebuild without reading
-/// the process-global runtime cache.
-#[derive(Clone, Debug)]
-pub enum SimplyLoveContentReloadEvent {
-    Phase(SimplyLoveContentReloadPhase),
-    Song {
-        done: usize,
-        total: usize,
-        pack: String,
-        song: String,
-    },
-    Course {
-        done: usize,
-        total: usize,
-        group: String,
-        course: String,
-    },
-    Artwork {
-        done: usize,
-        total: usize,
-        line2: String,
-        line3: String,
-    },
-    Noteskins {
-        done: usize,
-        total: usize,
-        skin: String,
-        status: String,
-    },
-    ReplayGain {
-        done: usize,
-        total: usize,
-        line2: String,
-        line3: String,
-    },
-    Finished {
-        song_packs: Vec<deadsync_chart::SongPack>,
-    },
-}
-
-/// Progress and completion data produced by the shell-owned bulk `ReplayGain`
-/// analysis worker triggered from the Sound options "Apply `ReplayGain`" action.
-#[derive(Clone, Debug)]
-pub enum SimplyLoveApplyReplayGainEvent {
-    /// Emitted once when the worker has enumerated the library and is about to
-    /// begin analysis.
-    Started { total: usize },
-    /// Emitted after each song finishes. `line2`/`line3` carry the pack and
-    /// song labels for display.
-    Progress {
-        done: usize,
-        total: usize,
-        line2: String,
-        line3: String,
-    },
-    /// Emitted once when the worker stops, either because it finished the whole
-    /// library or because it was cancelled.
-    Finished {
-        done: usize,
-        total: usize,
-        cancelled: bool,
-    },
-}
+pub use deadsync_assets::progress::{
+    ApplyReplayGainEvent as SimplyLoveApplyReplayGainEvent,
+    ContentReloadEvent as SimplyLoveContentReloadEvent,
+    ContentReloadPhase as SimplyLoveContentReloadPhase,
+};
 
 /// One shell-prepared unlock download row rendered by Select Music.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1163,22 +970,7 @@ pub struct SelectMusicDownloadView {
 }
 
 /// Shell-prepared online lobby state consumed by Simply Love lobby-aware screens.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SimplyLoveLobbyRuntimeView {
-    pub snapshot: std::sync::Arc<deadsync_online::lobbies::Snapshot>,
-    pub reconnect_status_text: Option<String>,
-    pub disconnect_hold_seconds: f32,
-}
-
-impl Default for SimplyLoveLobbyRuntimeView {
-    fn default() -> Self {
-        Self {
-            snapshot: Arc::default(),
-            reconnect_status_text: None,
-            disconnect_hold_seconds: 5.0,
-        }
-    }
-}
+pub use deadsync_online::gameplay_lobby::LobbyRuntimeView as SimplyLoveLobbyRuntimeView;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SimplyLoveGrooveStatsService {
@@ -1280,6 +1072,10 @@ pub struct OptionsPackSyncView {
 #[derive(Clone, Debug)]
 pub struct OptionsInitView {
     pub config: deadsync_config::app_config::Config,
+    /// Mount basic and advanced pages over the same graphics settings.
+    pub split_graphics: bool,
+    pub service_order: &'static [deadsync_theme::views::SystemOptionsServiceRow],
+    pub page_timing: Option<deadsync_theme::views::SystemOptionsTiming>,
     pub judgment_palettes: deadsync_config::judgment_palettes::JudgmentPaletteCatalog,
     pub updater_capabilities: SimplyLoveUpdaterCapabilities,
     pub app_paths: deadsync_theme::views::AppPathsView,
@@ -1368,6 +1164,7 @@ impl Default for SelectMusicWheelPolicyView {
 pub struct SelectMusicInteractionPolicyView {
     pub wheel_switch_speed: u8,
     pub wheel_style: deadsync_config::theme::SelectMusicWheelStyle,
+    pub show_random_entries: bool,
     pub hide_inactive_series: bool,
     pub initial_sort: deadsync_config::theme::SelectMusicSort,
     pub remember_last_sort: bool,
@@ -1386,6 +1183,7 @@ impl Default for SelectMusicInteractionPolicyView {
         Self {
             wheel_switch_speed: deadsync_config::defaults::DEFAULT_MUSIC_WHEEL_SWITCH_SPEED,
             wheel_style: deadsync_config::theme::SelectMusicWheelStyle::Itg,
+            show_random_entries: false,
             hide_inactive_series: false,
             initial_sort: deadsync_config::theme::SelectMusicSort::Series,
             remember_last_sort: false,
@@ -1401,7 +1199,7 @@ impl Default for SelectMusicInteractionPolicyView {
     }
 }
 
-/// Shell-prepared visibility and layout policy for Select Music composition.
+/// Saved display preferences and available services for Select Music.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectMusicPresentationPolicyView {
     pub show_golf_pars: bool,
@@ -1410,7 +1208,7 @@ pub struct SelectMusicPresentationPolicyView {
     pub scorebox_in_step_pane: bool,
     pub show_stage_display: bool,
     pub show_gameplay_timer: bool,
-    pub step_artist_expanded: bool,
+    pub step_artist_box_mode: deadsync_config::theme::SelectMusicStepArtistBoxMode,
     pub breakdown_style: deadsync_config::theme::BreakdownStyle,
     pub pattern_info_mode: deadsync_config::theme::SelectMusicPatternInfoMode,
     pub chart_info_peak_nps: bool,
@@ -1446,7 +1244,7 @@ impl Default for SelectMusicPresentationPolicyView {
             show_stage_display: deadsync_config::defaults::DEFAULT_SHOW_SELECT_MUSIC_STAGE_DISPLAY,
             show_gameplay_timer:
                 deadsync_config::defaults::DEFAULT_SHOW_SELECT_MUSIC_GAMEPLAY_TIMER,
-            step_artist_expanded: false,
+            step_artist_box_mode: deadsync_config::theme::SelectMusicStepArtistBoxMode::Default,
             breakdown_style: deadsync_config::theme::BreakdownStyle::Sl,
             pattern_info_mode: deadsync_config::theme::SelectMusicPatternInfoMode::Tech,
             chart_info_peak_nps:
@@ -1480,15 +1278,8 @@ pub struct SelectMusicPolicyView {
     pub presentation: SelectMusicPresentationPolicyView,
 }
 
-/// Simply Love's two density-graph texture targets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SimplyLoveDensityGraphSlot {
-    SelectMusicP1,
-    SelectMusicP2,
-}
-
-/// Simply Love compatibility name used inside its concrete screen modules.
-pub(crate) type DensityGraphSlot = SimplyLoveDensityGraphSlot;
+pub use deadsync_theme::select_music::DensityGraphSlot as SimplyLoveDensityGraphSlot;
+pub(crate) use deadsync_theme::select_music::DensityGraphSlot;
 
 /// Runtime capabilities used to decide which concrete Simply Love options
 /// rows are available on the current host.
@@ -1498,103 +1289,14 @@ pub struct SimplyLoveUpdaterCapabilities {
     pub ffmpeg_install: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MainMenuGrooveError {
-    Disabled,
-    MachineOffline,
-    CannotConnect,
-    TimedOut,
-    InvalidResponse,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MainMenuGrooveStatus {
-    Pending {
-        boogie: bool,
-    },
-    Error {
-        boogie: bool,
-        kind: MainMenuGrooveError,
-    },
-    Connected {
-        boogie: bool,
-        get_scores: bool,
-        leaderboard: bool,
-        auto_submit: bool,
-    },
-}
-
-impl Default for MainMenuGrooveStatus {
-    fn default() -> Self {
-        Self::Pending { boogie: false }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MainMenuArrowCloudError {
-    Disabled,
-    TimedOut,
-    HostBlocked,
-    CannotConnect,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MainMenuArrowCloudStatus {
-    Pending,
-    Connected,
-    Error(MainMenuArrowCloudError),
-}
-
-impl Default for MainMenuArrowCloudStatus {
-    fn default() -> Self {
-        Self::Pending
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MainMenuSmxConflictView {
-    pub color_rgb: [f32; 3],
-}
-
-/// Shell-prepared runtime data consumed by Simply Love's concrete main menu.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MainMenuRuntimeView {
-    pub game: deadsync_config::theme::GameFlag,
-    pub coin_mode: deadsync_config::coin::CoinMode,
-    pub event_mode: bool,
-    pub credits: u32,
-    pub can_start: bool,
-    pub allow_shutdown_host: bool,
-    pub dedicated_three_key_nav: bool,
-    pub song_count: usize,
-    pub pack_count: usize,
-    pub course_count: usize,
-    pub local_ip: Option<Arc<str>>,
-    pub groovestats: MainMenuGrooveStatus,
-    pub arrowcloud: MainMenuArrowCloudStatus,
-    pub smx_conflict: Option<MainMenuSmxConflictView>,
-}
-
-impl Default for MainMenuRuntimeView {
-    fn default() -> Self {
-        Self {
-            game: deadsync_config::theme::GameFlag::default(),
-            coin_mode: deadsync_config::coin::CoinMode::Home,
-            event_mode: true,
-            credits: 0,
-            can_start: true,
-            allow_shutdown_host: false,
-            dedicated_three_key_nav: false,
-            song_count: 0,
-            pack_count: 0,
-            course_count: 0,
-            local_ip: None,
-            groovestats: MainMenuGrooveStatus::default(),
-            arrowcloud: MainMenuArrowCloudStatus::default(),
-            smx_conflict: None,
-        }
-    }
-}
+pub use deadsync_theme::main_menu::{
+    MainMenuArrowCloudError, MainMenuArrowCloudStatus, MainMenuGrooveError, MainMenuGrooveStatus,
+    MainMenuSmxConflictView,
+};
+pub type MainMenuRuntimeView = deadsync_theme::main_menu::MainMenuRuntimeView<
+    deadsync_config::theme::GameFlag,
+    deadsync_config::coin::CoinMode,
+>;
 
 /// Coarse updater failure category used by Simply Love's localized overlays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1629,6 +1331,7 @@ pub enum SimplyLoveUpdatePhase {
     Idle,
     Checking,
     ConfirmDownload {
+        current_tag: String,
         info: SimplyLoveReleaseView,
         asset: SimplyLoveReleaseAssetView,
     },
@@ -1637,6 +1340,7 @@ pub enum SimplyLoveUpdatePhase {
     },
     RollbackChecking,
     RollbackPick {
+        current_tag: String,
         candidates: Vec<SimplyLoveReleaseView>,
         selected: usize,
     },
@@ -1763,6 +1467,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gameplay_policy_carries_presentation_fields() {
+        let config = deadsync_config::app_config::Config {
+            machine_font: deadsync_config::theme::MachineFont::Mega,
+            bg_brightness: 0.42,
+            gameplay_bg_color: deadlib_present::color::Color::from_hex("#123456")
+                .expect("test color should parse"),
+            smx_input: true,
+            zmod_rating_box_text: true,
+            show_bpm_decimal: true,
+            gameplay_bpm_position: deadsync_config::theme::GameplayBpmPosition::NearField,
+            ..Default::default()
+        };
+        let policy = GameplayPolicyView::from_config(&config, Default::default());
+
+        assert_eq!(policy.machine_font, config.machine_font);
+        assert_eq!(policy.background_brightness, config.bg_brightness);
+        assert_eq!(policy.background_color, config.gameplay_bg_color);
+        assert_eq!(policy.smx_input, config.smx_input);
+        assert_eq!(policy.zmod_rating_box_text, config.zmod_rating_box_text);
+        assert_eq!(policy.show_bpm_decimal, config.show_bpm_decimal);
+        assert_eq!(policy.bpm_position, config.gameplay_bpm_position);
+    }
+
+    #[test]
     fn histogram_ignores_empty_samples_and_absorbs_overflow() {
         let samples = [
             FrameStatsSample::empty(),
@@ -1781,5 +1509,84 @@ mod tests {
         frame_histogram(&samples, &mut bins, 1_000);
         assert_eq!(bins[1], 1);
         assert_eq!(bins[HISTOGRAM_BINS - 1], 1);
+    }
+}
+
+#[cfg(test)]
+mod visual_policy_tests {
+    use super::*;
+    use crate::{color, visual_styles};
+
+    #[test]
+    fn visual_policy_resolves_runtime_style_and_bar_choices() {
+        let mut config = deadsync_config::app_config::Config {
+            visual_style: deadsync_config::theme::VisualStyle::Technique,
+            machine_bar_color: deadsync_config::theme::MachineBarColor::Transparent,
+            ..Default::default()
+        };
+        let technique = SimplyLoveVisualPolicyView::from_config(&config);
+        assert_eq!(technique.background, VisualBackgroundView::Technique);
+        assert_eq!(technique.screen_bar, ScreenBarBackgroundView::Transparent);
+        assert!(!technique.srpg10_tint);
+
+        config.visual_style = deadsync_config::theme::VisualStyle::Srpg9;
+        config.srpg_variant = deadsync_config::theme::SrpgVariant::Srpg10;
+        config.machine_bar_color = deadsync_config::theme::MachineBarColor::Colored;
+        config.theme_color = 4;
+        config.machine_font = deadsync_config::theme::MachineFont::Mega;
+        let srpg10 = SimplyLoveVisualPolicyView::from_config(&config);
+        assert_eq!(srpg10.background, VisualBackgroundView::Srpg);
+        assert_eq!(
+            srpg10.assets.shared_background,
+            visual_styles::for_style_and_variant(config.visual_style, config.srpg_variant)
+                .shared_background
+        );
+        assert_eq!(
+            srpg10.screen_bar,
+            ScreenBarBackgroundView::Colored(color::srpg10_rgba(4))
+        );
+        assert!(srpg10.srpg10_tint);
+        assert_eq!(srpg10.machine_font, deadsync_config::theme::MachineFont::Mega);
+        assert_eq!(
+            srpg10.title_logo_texture_key,
+            Some(visual_styles::SRPG10_TITLE_LOGO)
+        );
+    }
+
+    #[test]
+    fn ecs15_visual_policy_uses_curtains_logo_and_technique_defaults() {
+        let mut config = deadsync_config::app_config::Config {
+            visual_style: deadsync_config::theme::VisualStyle::Srpg9,
+            srpg_variant: deadsync_config::theme::SrpgVariant::Ecs15,
+            ..Default::default()
+        };
+        let policy = SimplyLoveVisualPolicyView::from_config(&config);
+        assert_eq!(policy.background, VisualBackgroundView::Ecs15);
+        assert_eq!(policy.assets, &visual_styles::ECS15_ASSETS);
+        assert_eq!(
+            policy.title_logo_texture_key,
+            Some(visual_styles::ECS15_TITLE_LOGO)
+        );
+        assert_eq!(
+            policy.screen_bar,
+            ScreenBarBackgroundView::Transparent
+        );
+        assert!(!policy.srpg10_tint);
+        assert!(policy.background_video(true).is_none());
+        config.machine_bar_color = deadsync_config::theme::MachineBarColor::Colored;
+        assert_eq!(
+            SimplyLoveVisualPolicyView::from_config(&config).screen_bar,
+            ScreenBarBackgroundView::Colored(color::decorative_rgba(config.theme_color))
+        );
+        config.visual_style = deadsync_config::theme::VisualStyle::Hearts;
+        assert_eq!(
+            SimplyLoveVisualPolicyView::from_config(&config).background,
+            VisualBackgroundView::Tiled
+        );
+        assert!(
+            SimplyLoveVisualPolicyView::from_config(&config)
+                .title_logo_texture_key
+                .is_none()
+        );
     }
 }

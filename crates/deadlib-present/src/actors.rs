@@ -2,8 +2,8 @@ use crate::anim;
 use deadlib_render_core::{
     BlendMode, CullMode, MeshVertex, TMeshCacheKey, TextureHandle, TexturedMeshVertex,
 };
-use glam::Mat4 as Matrix4;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use deadlib_math::Mat4 as Matrix4;
+use deadlib_hash::{FxBuildHasher, FxHashMap};
 use std::cell::{Cell, Ref, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -339,6 +339,18 @@ impl IntoTextureKey for &str {
     }
 }
 
+/// Encoding applied to final vertex colors after inherited actor tint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VertexColorEncoding {
+    #[default]
+    Float,
+    /// Native `RageVColor` conversion through clamped eight-bit RGBA channels.
+    RageVColor,
+    /// `ActorMultiVertex` packs authored colors before multiplying byte channels
+    /// by the final diffuse color; glow still uses ordinary `RageVColor`.
+    RageMultiVertex,
+}
+
 #[derive(Clone, Debug)]
 pub enum Actor {
     /// Unified Sprite
@@ -349,6 +361,7 @@ pub enum Actor {
         size: [SizeSpec; 2],
         source: SpriteSource,
         tint: [f32; 4],
+        vertex_color_encoding: VertexColorEncoding,
         glow: [f32; 4],
         z: i16,
         cell: Option<(u32, u32)>,
@@ -411,6 +424,9 @@ pub enum Actor {
         distortion: f32,
         /// Clip rect in parent TL space: [x, y, w, h].
         clip: Option<[f32; 4]>,
+        /// BitmapText crop: [left, right] fractions of the laid-out glyphs,
+        /// counted across lines, that are not drawn. Layout is unaffected.
+        glyph_crop: [f32; 2],
         mask_dest: bool,
         blend: BlendMode,
         shadow_len: [f32; 2],
@@ -424,6 +440,7 @@ pub enum Actor {
         offset: [f32; 2],
         size: [SizeSpec; 2],
         tint: [f32; 4],
+        vertex_color_encoding: VertexColorEncoding,
         vertices: Arc<[MeshVertex]>,
         visible: bool,
         blend: BlendMode,
@@ -437,7 +454,10 @@ pub enum Actor {
         offset: [f32; 2],
         size: [SizeSpec; 2],
         tint: [f32; 4],
+        vertex_color_encoding: VertexColorEncoding,
         vertices: Arc<Vec<MeshVertex>>,
+        /// Select a contiguous set of triangles from the shared buffer.
+        vertex_range: Option<std::ops::Range<usize>>,
         visible: bool,
         blend: BlendMode,
         z: i16,
@@ -453,6 +473,7 @@ pub enum Actor {
         local_transform: Matrix4,
         texture: MeshTexture,
         tint: [f32; 4],
+        vertex_color_encoding: VertexColorEncoding,
         glow: [f32; 4],
         vertices: Arc<[TexturedMeshVertex]>,
         geom_cache_key: TMeshCacheKey,
@@ -483,6 +504,7 @@ pub enum Actor {
         local_transform: Matrix4,
         texture: MeshTexture,
         tint: [f32; 4],
+        vertex_color_encoding: VertexColorEncoding,
         glow: [f32; 4],
         vertices: Arc<Vec<TexturedMeshVertex>>,
         geom_cache_key: TMeshCacheKey,
@@ -615,6 +637,7 @@ pub struct FlatSprite {
     pub size: [f32; 2],
     pub source: SpriteSource,
     pub tint: [f32; 4],
+    pub vertex_color_encoding: VertexColorEncoding,
     pub glow: [f32; 4],
     pub uv_rect: [f32; 4],
     pub flip_x: bool,
@@ -651,8 +674,12 @@ pub struct FlatTexturedMesh {
     pub offset: [f32; 2],
     pub world_z: f32,
     pub local_transform: Matrix4,
+    /// Set when `compose::flat_mesh_supports_affine_placement` validates the
+    /// local transform. Clear this after changing the matrix.
+    pub direct_affine_placement: bool,
     pub texture: MeshTexture,
     pub tint: [f32; 4],
+    pub vertex_color_encoding: VertexColorEncoding,
     pub glow: [f32; 4],
     pub vertices: FlatMeshVertices,
     pub geom_cache_key: TMeshCacheKey,
@@ -1110,24 +1137,39 @@ pub enum TextAttributes {
     Owned(Vec<TextAttribute>),
     Shared(Arc<[TextAttribute]>),
     Reusable(Arc<Vec<TextAttribute>>),
+    /// Reveal a fraction of the laid-out glyphs of a plain text actor in
+    /// reading order. The complete text still determines wrap and alignment.
+    GlyphReveal(f32),
 }
 
 impl TextAttributes {
+    /// The per-character color and glow spans, when present.
     #[inline(always)]
     #[must_use]
     pub fn as_slice(&self) -> &[TextAttribute] {
         match self {
-            Self::Empty => &[],
+            Self::Empty | Self::GlyphReveal(_) => &[],
             Self::Owned(attributes) => attributes,
             Self::Shared(attributes) => attributes,
             Self::Reusable(attributes) => attributes,
         }
     }
 
+    /// Whether there are no spans or other per-glyph effects.
     #[inline(always)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        !matches!(self, Self::GlyphReveal(_)) && self.as_slice().is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn visible_glyphs(&self, count: usize) -> usize {
+        match self {
+            Self::GlyphReveal(fraction) => {
+                ((fraction.clamp(0.0, 1.0) * count as f32).round() as usize).min(count)
+            }
+            _ => count,
+        }
     }
 }
 
@@ -1639,6 +1681,7 @@ mod tests {
             jitter: false,
             distortion: 0.0,
             clip: None,
+            glyph_crop: [0.0; 2],
             mask_dest: false,
             blend: BlendMode::Alpha,
             shadow_len: [0.0, 0.0],
@@ -1811,6 +1854,7 @@ mod tests {
             color: [1.0, 1.0, 1.0, 0.8],
         }]);
         let mut actor = Actor::Mesh {
+            vertex_color_encoding: Default::default(),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
             size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],

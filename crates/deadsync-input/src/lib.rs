@@ -8,9 +8,13 @@ use deadsync_core::input::{InputSource, Lane};
 use deadsync_core::song_time::SongTimeNs;
 
 pub mod bindings;
+mod callback_input;
 pub mod debounce;
+pub mod devices;
 pub mod fsr;
 pub mod keymap;
+mod menu_lr_chord;
+pub mod practice;
 
 pub use bindings::{
     DEFAULT_KEYMAP_INI_LINES, binding_to_token, cleared_keymap, default_binding_for_action,
@@ -21,11 +25,19 @@ pub use bindings::{
     updated_keymap_unique_gamepad, updated_keymap_unique_keyboard,
     write_default_keymap_ini_section, write_keymap_ini_section,
 };
+pub use callback_input::{CallbackInputState, HeldCallbackInputs, song_lua_device_names};
 pub use keymap::{
     InputBinding, Keymap, PhysicalInput, any_player_has_dedicated_menu_buttons_for_mode,
     any_player_has_four_way_menu_buttons, any_player_has_three_key_menu_buttons, get_keymap,
     set_keymap, with_keymap,
 };
+pub use menu_lr_chord::MenuLrChord;
+
+/// Dedicated RE:Flex player slots follow the native device namespace.
+/// These IDs are persisted in DeadSync's bindings and must remain stable.
+pub const REFLEX_PAD_ID_BASE: usize = deadlib_platform::input::NATIVE_PAD_ID_COUNT_CAP;
+/// DeadSync preallocates input state for native devices and two RE:Flex players.
+pub const PAD_ID_COUNT_CAP: usize = REFLEX_PAD_ID_BASE + 2;
 
 pub const INPUT_SLOT_INVALID: u32 = u32::MAX;
 pub const INPUT_DEBOUNCE_MIN_SECONDS: f32 = 0.0;
@@ -122,20 +134,7 @@ pub fn gamepad_code_binding_to_token(binding: GamepadCodeBinding) -> String {
 
 fn write_gamepad_code_binding_token(s: &mut String, binding: GamepadCodeBinding) {
     use std::fmt::Write;
-    const CODE_HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut hex = [0u8; 8];
-    for (pair, byte) in hex
-        .as_chunks_mut::<2>()
-        .0
-        .iter_mut()
-        .zip(binding.code_u32.to_be_bytes())
-    {
-        pair[0] = CODE_HEX[usize::from(byte >> 4)];
-        pair[1] = CODE_HEX[usize::from(byte & 15)];
-    }
-    s.push_str("PadCode[0x");
-    s.push_str(std::str::from_utf8(&hex).expect("hex digits are ASCII"));
-    s.push(']');
+    let _ = write!(s, "PadCode[0x{:08X}]", binding.code_u32);
     if let Some(device) = binding.device {
         let _ = write!(s, "@{device}");
     }
@@ -626,8 +625,9 @@ pub struct InputEvent {
     pub source: InputSource,
     // Timestamp of the raw input edge before debounce filtering.
     pub timestamp: Instant,
-    // Host/QPC clock for `timestamp` when the backend can provide one; 0 means
-    // the event only has a local `Instant` anchor.
+    // Raw edge time in the shared native host clock, before debounce or queuing.
+    // Live gameplay requires a nonzero timestamp; 0 means no host stamp exists.
+    // `timestamp` remains the corresponding Instant for UI and debounce timing.
     pub timestamp_host_nanos: u64,
     // Timestamp at which the edge entered the debounce store on the main input path.
     pub stored_at: Instant,

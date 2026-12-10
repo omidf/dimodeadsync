@@ -1,4 +1,4 @@
-use crate::entropy::{Bits, Huffman};
+use crate::entropy::{Bits, Huffman, LOOK_BITS};
 use crate::{Error, Result, ZIGZAG};
 
 #[derive(Clone, Copy)]
@@ -69,33 +69,56 @@ impl ProgressiveScan {
             return Ok(());
         }
         if self.ah == 0 {
-            self.ac_initial(
+            self.ac_initial::<false>(
                 block,
                 bits,
                 ac.unwrap(),
                 eob,
                 precision + u8::from(differential),
+                0,
             )
+            .map(|_| ())
         } else {
             self.ac_refine(block, bits, ac.unwrap(), eob)
         }
     }
 
-    fn ac_initial(
+    pub(crate) fn ac_initial<const TRACK: bool>(
         self,
         block: &mut [i16; 64],
         bits: &mut Bits<'_>,
         table: &Huffman,
         eob: &mut u32,
         precision: u8,
-    ) -> Result<()> {
+        mut occupied: u64,
+    ) -> Result<u64> {
         if *eob > 0 {
             *eob -= 1;
-            return Ok(());
+            return Ok(occupied);
         }
         let mut k = self.ss;
         while k <= self.se {
-            let rs = table.decode(bits)?;
+            let prefix = bits.peek(LOOK_BITS)?;
+            if let Some(prefix) = prefix {
+                let fast = table.ac[prefix as usize];
+                if fast != 0 {
+                    k += (fast >> 4 & 15) as usize;
+                    if k > self.se {
+                        return Err(Error::Invalid("progressive AC run or magnitude"));
+                    }
+                    bits.drop((fast & 15) as u8);
+                    // Combined entries have at most seven magnitude bits;
+                    // DCT frame precision is always eight or twelve.
+                    block[ZIGZAG[k]] = i16::try_from(i32::from(fast >> 8) << self.al)
+                        .map_err(|_| Error::Invalid("progressive AC range"))?;
+                    if TRACK {
+                        occupied |= 1 << k;
+                    }
+                    k += 1;
+                    continue;
+                }
+            }
+            let rs = table.decode_prefix(bits, prefix)?;
             let run = (rs >> 4) as usize;
             let size = rs & 15;
             if size == 0 {
@@ -115,22 +138,119 @@ impl ProgressiveScan {
                 }
                 block[ZIGZAG[k]] = i16::try_from(bits.receive(size)? << self.al)
                     .map_err(|_| Error::Invalid("progressive AC range"))?;
+                if TRACK {
+                    occupied |= 1 << k;
+                }
                 k += 1;
             }
+        }
+        Ok(occupied)
+    }
+
+    fn correction(self, value: &mut i16, bits: &mut Bits<'_>) -> Result<()> {
+        if bits.read(1)? != 0 {
+            self.increment(value)?;
         }
         Ok(())
     }
 
-    fn correction(self, value: &mut i16, bits: &mut Bits<'_>) -> Result<()> {
+    #[inline(always)]
+    fn increment(self, value: &mut i16) -> Result<()> {
         let bit = 1i32 << self.al;
-        if bits.read(1)? != 0 {
-            let old = i32::from(*value);
-            // A coefficient has exactly one correction at this bit position.
-            if old.abs() & bit != 0 {
-                return Err(Error::Invalid("duplicate AC correction"));
+        let old = i32::from(*value);
+        // A coefficient has exactly one correction at this bit position.
+        if old.abs() & bit != 0 {
+            return Err(Error::Invalid("duplicate AC correction"));
+        }
+        *value = i16::try_from(old + if old > 0 { bit } else { -bit })
+            .map_err(|_| Error::Invalid("refined AC range"))?;
+        Ok(())
+    }
+
+    pub(crate) fn ac_refine_occupied(
+        self,
+        block: &mut [i16; 64],
+        bits: &mut Bits<'_>,
+        table: &Huffman,
+        eob: &mut u32,
+        occupied: &mut u64,
+        band: u64,
+    ) -> Result<()> {
+        let mut old = *occupied & band;
+        if *eob == 0 {
+            let mut zeros = band & !old;
+            while old | zeros != 0 {
+                let rs = table.decode(bits)?;
+                let run = rs >> 4;
+                let size = rs & 15;
+                let new = match size {
+                    0 if run != 15 => {
+                        *eob = (1 << run) + bits.read(run)?;
+                        break;
+                    }
+                    0 => 0,
+                    1 => bits.receive(1)? as i16 * (1 << self.al),
+                    _ => return Err(Error::Invalid("AC refinement magnitude")),
+                };
+                for _ in 0..run {
+                    zeros &= zeros.wrapping_sub(1);
+                }
+                let target = zeros.isolate_lowest_one();
+                // With no target left, visit all remaining corrections
+                // before reporting the bad run, in the original wire order.
+                self.correct_occupied(block, bits, old & target.wrapping_sub(1))?;
+                if target == 0 {
+                    return Err(Error::Invalid("AC refinement run exceeds band"));
+                }
+                old &= !(target - 1);
+                zeros ^= target;
+                if new != 0 {
+                    block[ZIGZAG[target.trailing_zeros() as usize]] = new;
+                    *occupied |= target;
+                }
             }
-            *value = i16::try_from(old + if old > 0 { bit } else { -bit })
-                .map_err(|_| Error::Invalid("refined AC range"))?;
+        }
+        if *eob > 0 {
+            self.correct_occupied(block, bits, old)?;
+            *eob -= 1;
+        }
+        Ok(())
+    }
+
+    fn correct_occupied(
+        self,
+        block: &mut [i16; 64],
+        bits: &mut Bits<'_>,
+        mut positions: u64,
+    ) -> Result<()> {
+        if positions == 0 {
+            return Ok(());
+        }
+        let count = positions.count_ones() as u8;
+        if count <= 32
+            && let Ok(Some(corrections)) = bits.peek(count)
+        {
+            bits.drop(count);
+            let mut pending = corrections << (32 - count);
+            while pending != 0 {
+                let zeros = pending.leading_zeros();
+                for _ in 0..zeros {
+                    positions &= positions - 1;
+                }
+                self.increment(&mut block[ZIGZAG[positions.trailing_zeros() as usize]])?;
+                positions &= positions - 1;
+                pending = (pending << zeros) << 1;
+            }
+            return Ok(());
+        }
+        // On incomplete data, consume corrections in order so an earlier
+        // coefficient error still takes precedence over later truncation.
+        while positions != 0 {
+            self.correction(
+                &mut block[ZIGZAG[positions.trailing_zeros() as usize]],
+                bits,
+            )?;
+            positions &= positions - 1;
         }
         Ok(())
     }
@@ -199,5 +319,27 @@ impl ProgressiveScan {
             *eob -= 1;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Limits, decode_coefficients};
+
+    #[test]
+    fn refinement_matches_under_a_tight_coefficient_budget() {
+        let input = include_bytes!("../tests/fixtures/progressive/12-420.jpg");
+        let normal = decode_coefficients(input, Limits::default()).unwrap();
+        let tight = decode_coefficients(
+            input,
+            Limits {
+                max_memory_bytes: normal.memory_bytes,
+                ..Limits::default()
+            },
+        )
+        .unwrap();
+        for (a, b) in normal.components.iter().zip(&tight.components) {
+            assert_eq!(a.blocks, b.blocks);
+        }
     }
 }

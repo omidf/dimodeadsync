@@ -6,9 +6,10 @@ use crate::{
     compiled::{CompiledActorFile, CompiledLoaderEntry, CompiledNoteskinBundle},
     itg as noteskin_itg,
 };
+use deadlib_hash::Xxh64;
 use deadlib_lua::{Error, HostCall, HostFunction, Root, Value as LuaValue, Vm};
-use log::{info, warn};
-use smallvec::SmallVec;
+use deadlib_log::{info, warn};
+use deadlib_collection::SmallVec;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
@@ -17,7 +18,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::{LazyLock, Mutex};
-use twox_hash::XxHash64;
 
 const COMPILER_VERSION: u32 = 30;
 static COMPILED_HASH_CACHE: LazyLock<Mutex<HashMap<String, String>>> =
@@ -237,7 +237,7 @@ fn compiled_hash_cache_key(game: &str, skin: &str) -> String {
 
 fn source_hash(game: &str, data: &noteskin_itg::NoteskinData) -> Result<String, String> {
     let sources = labeled_source_paths(data, source_paths(data));
-    let mut hasher = XxHash64::default();
+    let mut hasher = Xxh64::default();
     hasher.write_u32(noteskin_compiled::CACHE_SCHEMA_VERSION);
     hasher.write_u32(COMPILER_VERSION);
     hasher.write(game.as_bytes());

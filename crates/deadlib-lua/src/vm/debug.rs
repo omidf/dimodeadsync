@@ -33,11 +33,124 @@ pub(super) enum LocalName {
 fn c_bytes(bytes: &[u8]) -> &[u8] {
     &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
 }
+
+const INFO_FUNC: u8 = 1 << 0;
+const INFO_LINE: u8 = 1 << 1;
+const INFO_NAME: u8 = 1 << 2;
+const INFO_SOURCE: u8 = 1 << 3;
+const INFO_UPVALUES: u8 = 1 << 4;
+const INFO_ACTIVE_LINES: u8 = 1 << 5;
+const INFO_INVALID: u8 = 1 << 6;
+const INFO_DEFAULT: u8 = INFO_FUNC | INFO_LINE | INFO_NAME | INFO_SOURCE | INFO_UPVALUES;
+static NAME_FIELD: &[u8] = b"name";
+static NAME_KIND_FIELD: &[u8] = b"namewhat";
+
+fn info_flags(bytes: &[u8]) -> u8 {
+    let mut flags = 0;
+    for &byte in bytes {
+        flags |= match byte {
+            0 => break,
+            b'f' => INFO_FUNC,
+            b'l' => INFO_LINE,
+            b'n' => INFO_NAME,
+            b'S' => INFO_SOURCE,
+            b'u' => INFO_UPVALUES,
+            b'L' => INFO_ACTIVE_LINES,
+            _ => INFO_INVALID,
+        };
+    }
+    flags
+}
+
+fn frame_name<'a>(
+    frames: &[Frame],
+    functions: &Arena<Closure>,
+    programs: &'a Arena<LoadedProgram>,
+    index: usize,
+) -> Option<(&'a [u8], &'static [u8])> {
+    if matches!(frames[index].function(), FrameKind::Lua(_)) && frames[index].tail_calls != 0 {
+        return None;
+    }
+    let caller = frames.get(index.checked_sub(1)?)?;
+    let FrameKind::Lua(id) = caller.function() else {
+        return None;
+    };
+    let closure = &functions[slot_index(id.0)];
+    let proto = &programs[closure.program].data.prototypes[closure.prototype];
+    let pc = caller.pc.saturating_sub(1);
+    let call = proto
+        .debug
+        .calls()
+        .binary_search_by_key(&pc, |c| c.pc)
+        .ok()
+        .map(|i| &proto.debug.calls()[i])?;
+    if call.kind.bytes().is_empty() {
+        return None;
+    }
+    Some((c_bytes(proto.call_name(call)), call.kind.bytes()))
+}
+
 pub(super) fn integer(value: f64) -> i32 {
     lua_integer(value) as i32
 }
 
 impl Vm {
+    /// Read an immediately consumed field of a name-only stack query.
+    /// The caller proves that the lookup overwrites the fresh result table.
+    #[cold]
+    pub(super) fn try_debug_name_field(&mut self, call: usize, frame: usize, key: Value) -> bool {
+        let (Value::Number(1.0), Value::String(options), Value::String(key)) =
+            (self.registers[call + 1], self.registers[call + 2], key)
+        else {
+            return false;
+        };
+        let key = self.strings.bytes[slot_index(key.0)].as_ref();
+        if !matches!(key, b"name" | b"namewhat")
+            || self.strings.bytes[slot_index(options.0)].as_ref() != b"n"
+            || !self.has_numeric_call_space(0)
+            || !self.registers.memory().uses_global_allocator()
+            || !self.sort_fast_context()
+            || !self.can_skip_gc_checkpoint()
+            // Keep the ordinary checkpoint when its two-field result table
+            // could cross the threshold or grow the arena.
+            || !self.tables.has_insertion_space()
+            || self.dense_array_gc_growth().is_none_or(|growth| growth < 4096)
+        {
+            return false;
+        }
+        // Warm keys and values leave only the bounded table storage as a
+        // possible allocation in the ordinary name query.
+        let frame_name = self.debug_name_ref(self.thread, frame);
+        if self.static_strings.find(NAME_KIND_FIELD).is_none()
+            || frame_name.is_some() && self.static_strings.find(NAME_FIELD).is_none()
+        {
+            return false;
+        }
+        let (name, kind) = match frame_name {
+            Some((name, kind)) => {
+                let Some(name) = self.strings.find(name) else {
+                    return false;
+                };
+                (Some(name), kind)
+            }
+            None => (None, b"".as_slice()),
+        };
+        let Some(kind) = self.strings.find(kind) else {
+            return false;
+        };
+        let id = if key == b"name" { name } else { Some(kind) };
+        let value = if let Some(id) = id {
+            self.strings.bytes.preserve_new_reference(id.0);
+            Value::String(id)
+        } else {
+            Value::Nil
+        };
+        self.registers[call] = value;
+        self.top = call + 1;
+        self.gc.pending = false;
+        true
+    }
+
     pub(super) fn debug_frames(&self, thread: ThreadId) -> &[Frame] {
         if thread == self.thread {
             &self.frames
@@ -52,7 +165,7 @@ impl Vm {
             return Some(StackEntry::Tail);
         }
         for (i, frame) in self.debug_frames(thread).iter().enumerate().rev() {
-            if matches!(frame.function, FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
+            if matches!(frame.function(), FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
             {
                 continue;
             }
@@ -80,27 +193,12 @@ impl Vm {
         thread: ThreadId,
         index: usize,
     ) -> Option<(&[u8], &'static [u8])> {
-        let frames = self.debug_frames(thread);
-        if matches!(frames[index].function, FrameKind::Lua(_)) && frames[index].tail_calls != 0 {
-            return None;
-        }
-        let caller = frames.get(index.checked_sub(1)?)?;
-        let FrameKind::Lua(id) = caller.function else {
-            return None;
-        };
-        let closure = &self.functions[slot_index(id.0)];
-        let proto = &self.programs[closure.program].data.prototypes[closure.prototype];
-        let pc = caller.pc.saturating_sub(1);
-        let call = proto
-            .debug
-            .calls
-            .binary_search_by_key(&pc, |c| c.pc)
-            .ok()
-            .map(|i| &proto.debug.calls[i])?;
-        if call.kind.bytes().is_empty() {
-            return None;
-        }
-        Some((c_bytes(&call.name), call.kind.bytes()))
+        frame_name(
+            self.debug_frames(thread),
+            &self.functions,
+            &self.programs,
+            index,
+        )
     }
     pub(super) fn debug_nups(&self, id: u64) -> usize {
         match id {
@@ -110,14 +208,67 @@ impl Vm {
             _ => 0,
         }
     }
-    fn debug_field(&mut self, table: TableId, name: &[u8], value: Value) -> Result<(), Error> {
-        let key = self.intern(name);
+    fn debug_field(
+        &mut self,
+        table: TableId,
+        name: &'static [u8],
+        value: Value,
+    ) -> Result<(), Error> {
+        let key = self.intern_static(name)?;
         self.raw_set(table, key, value)
     }
-    fn debug_string(&mut self, table: TableId, name: &[u8], bytes: &[u8]) -> Result<(), Error> {
+    fn debug_string(
+        &mut self,
+        table: TableId,
+        name: &'static [u8],
+        bytes: &[u8],
+    ) -> Result<(), Error> {
         let value = self.intern(bytes);
         self.debug_field(table, name, value)
     }
+    // Source-only queries have five known distinct fields. Populate the
+    // result before publishing it, so the collector can trace one new
+    // object instead of processing a barrier for each field assignment.
+    fn debug_source_table(
+        &mut self,
+        source: &[u8],
+        what: &[u8],
+        defined: [i64; 2],
+    ) -> Result<TableId, Error> {
+        let mut short_source = [0; 60];
+        let length = crate::bytecode::chunk_id_into(source, &mut short_source);
+        let values = [
+            self.try_intern(source)?,
+            self.try_intern(&short_source[..length])?,
+            self.try_intern(what)?,
+            Value::Number(defined[0] as f64),
+            Value::Number(defined[1] as f64),
+        ];
+        let names: [&'static [u8]; 5] = [
+            b"source",
+            b"short_src",
+            b"what",
+            b"linedefined",
+            b"lastlinedefined",
+        ];
+        let mut fields = [(StringId(0), Value::Nil); 5];
+        for (index, name) in names.into_iter().enumerate() {
+            let Value::String(key) = self.intern_static(name)? else {
+                unreachable!()
+            };
+            fields[index] = (key, values[index]);
+        }
+        let table = Table::with_string_fields(
+            &fields,
+            self.tables.memory().clone(),
+            &mut self.recycled_hashes,
+        )
+        .map_err(|_| self.memory_failure())?;
+        self.try_insert_table(table, true)
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn debug_native(
         &mut self,
         id: u64,
@@ -136,10 +287,10 @@ impl Vm {
         };
         // The options are checked before looking up a level or checking a target.
         let options = match self.argument(base, count, arg + 1) {
-            Value::Nil => b"flnSu".to_vec(),
+            Value::Nil => INFO_DEFAULT,
             _ => {
                 let id = self.string_argument(base, count, arg + 1)?;
-                c_bytes(&self.strings.bytes[slot_index(id.0)]).to_vec()
+                info_flags(&self.strings.bytes[slot_index(id.0)])
             }
         };
         let target = self.argument(base, count, arg);
@@ -151,7 +302,7 @@ impl Vm {
                 }
                 Some(StackEntry::Tail) => (Value::Nil, None, true),
                 Some(StackEntry::Frame(i)) => {
-                    let function = match self.debug_frames(thread)[i].function {
+                    let function = match self.debug_frames(thread)[i].function() {
                         FrameKind::Lua(id) => Value::Function(id),
                         FrameKind::Native(id) => Value::Native(id),
                     };
@@ -163,10 +314,12 @@ impl Vm {
         } else {
             return Err(self.argument_error(arg, b"function or level expected"));
         };
-        if !tail && options.iter().any(|b| !b"flnSuL".contains(b)) {
+        if !tail && options & INFO_INVALID != 0 {
             return Err(self.argument_error(arg + 1, b"invalid option"));
         }
-        let code = if let Value::Function(id) = function {
+        let code = if options & (INFO_SOURCE | INFO_LINE | INFO_ACTIVE_LINES) != 0
+            && let Value::Function(id) = function
+        {
             let closure = &self.functions[slot_index(id.0)];
             Some((
                 self.programs[closure.program].data.clone(),
@@ -175,45 +328,71 @@ impl Vm {
         } else {
             None
         };
-        let table = self.new_table();
-        if options.contains(&b'S') {
-            let (source, what, defined) = if let Some((data, p)) = &code {
+        let source_info = || {
+            if let Some((data, p)) = &code {
                 let proto = &data.prototypes[*p];
                 (
                     c_bytes(data.source(proto)),
-                    if proto.debug.defined[0] == 0 {
+                    if proto.defined[0] == 0 {
                         b"main".as_slice()
                     } else {
-                        b"Lua"
+                        b"Lua".as_slice()
                     },
-                    proto.debug.defined.map(i64::from),
+                    proto.defined.map(i64::from),
                 )
             } else if tail {
                 (b"=(tail call)".as_slice(), b"tail".as_slice(), [-1, -1])
             } else {
                 (b"=[C]".as_slice(), b"C".as_slice(), [-1, -1])
-            };
+            }
+        };
+        if options == INFO_SOURCE
+            && !self.lua51_table_order
+            && self.tables.memory().uses_global_allocator()
+        {
+            let (source, what, defined) = source_info();
+            let table = self.debug_source_table(source, what, defined)?;
+            self.registers[base] = Value::Table(table);
+            return Ok(1);
+        }
+        // Single-option queries fit inline unless they request source fields.
+        let table = if self.lua51_table_order
+            || (options & INFO_SOURCE == 0 && options.count_ones() <= 1)
+        {
+            self.new_table()
+        } else {
+            let records = (options & (INFO_LINE | INFO_NAME | INFO_UPVALUES)).count_ones() as usize
+                + 5 * usize::from(options & INFO_SOURCE != 0)
+                + usize::from(options & INFO_NAME != 0 && (frame.is_some() || tail))
+                + usize::from(options & INFO_FUNC != 0 && !tail)
+                + usize::from(options & INFO_ACTIVE_LINES != 0 && code.is_some());
+            self.new_record_table(records)?
+        };
+        if options & INFO_SOURCE != 0 {
+            let (source, what, defined) = source_info();
             self.debug_string(table, b"source", source)?;
-            self.debug_string(table, b"short_src", &crate::bytecode::chunk_id(source))?;
+            let mut short_source = [0; 60];
+            let length = crate::bytecode::chunk_id_into(source, &mut short_source);
+            self.debug_string(table, b"short_src", &short_source[..length])?;
             self.debug_string(table, b"what", what)?;
             self.debug_field(table, b"linedefined", Value::Number(defined[0] as f64))?;
             self.debug_field(table, b"lastlinedefined", Value::Number(defined[1] as f64))?;
         }
-        if options.contains(&b'l') {
+        if options & INFO_LINE != 0 {
             let line = match (&code, frame) {
                 (Some((data, p)), Some(i)) => {
                     let proto = &data.prototypes[*p];
                     let pc = self.debug_frames(thread)[i]
                         .pc()
                         .saturating_sub(1)
-                        .min(proto.lines.len() - 1);
+                        .min(proto.metadata().len() - 1);
                     proto.debug_line(pc)
                 }
                 _ => -1,
             };
             self.debug_field(table, b"currentline", Value::Number(line as f64))?;
         }
-        if options.contains(&b'u') {
+        if options & INFO_UPVALUES != 0 {
             let n = match function {
                 Value::Function(id) => self.functions[slot_index(id.0)].upvalues.len(),
                 Value::Native(id) => self.debug_nups(id),
@@ -221,26 +400,39 @@ impl Vm {
             };
             self.debug_field(table, b"nups", Value::Number(n as f64))?;
         }
-        if options.contains(&b'n') {
-            let name = frame.and_then(|i| self.debug_name(thread, i));
+        if options & INFO_NAME != 0 {
+            let name = frame.and_then(|i| {
+                let frames = if thread == self.thread {
+                    &self.frames
+                } else {
+                    &self.threads[slot_index(thread.0)].frames
+                };
+                frame_name(frames, &self.functions, &self.programs, i)
+            });
             if let Some((name, kind)) = name {
-                self.debug_string(table, b"name", &name)?;
-                self.debug_string(table, b"namewhat", kind)?;
+                let name = self
+                    .strings
+                    .try_intern(name)
+                    .map_err(|_| self.memory_failure())?;
+                self.debug_field(table, NAME_FIELD, Value::String(name))?;
+                self.debug_string(table, NAME_KIND_FIELD, kind)?;
             } else {
                 if tail {
-                    self.debug_string(table, b"name", b"")?;
+                    self.debug_string(table, NAME_FIELD, b"")?;
                 }
-                self.debug_string(table, b"namewhat", b"")?;
+                self.debug_string(table, NAME_KIND_FIELD, b"")?;
             }
         }
-        if options.contains(&b'f') {
+        if options & INFO_FUNC != 0 {
             self.debug_field(table, b"func", function)?;
         }
-        if options.contains(&b'L')
+        if options & INFO_ACTIVE_LINES != 0
             && let Some((data, p)) = &code
         {
             let lines = self.new_table();
-            for &line in &data.prototypes[*p].debug.active_lines {
+            let prototype = &data.prototypes[*p];
+            for &raw in prototype.debug.active_lines() {
+                let line = prototype.adjust_line(raw);
                 self.raw_set(lines, Value::Number(f64::from(line)), Value::Boolean(true))?;
             }
             self.debug_field(table, b"activelines", Value::Table(lines))?;
@@ -267,10 +459,7 @@ impl Vm {
         let debug = &self.programs[closure.program].data.prototypes[closure.prototype].debug;
         // Native chunks may omit debug names while retaining executable cells.
         // Lua 5.1 exposes only the names present in the imported prototype.
-        let named = debug
-            .native
-            .as_ref()
-            .map_or(debug.upvalues.len(), |native| native.wire.names);
+        let named = debug.upvalue_names().len();
         let Some(&cell) = n
             .checked_sub(1)
             .and_then(|n| usize::try_from(n).ok())
@@ -280,7 +469,8 @@ impl Vm {
             return Ok(0);
         };
         let data = self.programs[closure.program].data.clone();
-        let name = c_bytes(&data.prototypes[closure.prototype].debug.upvalues[n as usize - 1]);
+        let debug = &data.prototypes[closure.prototype].debug;
+        let name = c_bytes(debug.name(&debug.upvalues()[n as usize - 1]));
         if id == SET_UPVALUE {
             // lua_setupvalue consumes the actual top, including extra arguments.
             self.set_cell(cell as usize, self.argument(base, count, count - 1))?;
@@ -389,13 +579,13 @@ impl Vm {
             .running
             .filter(|_| hooks.host_owner == Some(index))
             .and_then(|i| frames.get(usize::from(i)));
-        match frame.function {
+        match frame.function() {
             FrameKind::Lua(id) => {
                 let closure = &self.functions[slot_index(id.0)];
                 let proto = &self.programs[closure.program].data.prototypes[closure.prototype];
                 let pc = frame.pc.saturating_sub(1);
                 let hook = frames[index + 1..].iter().find(|f| {
-                    matches!(f.function, FrameKind::Native(CONT_HOOK)) && f.vararg_start == index
+                    matches!(f.function(), FrameKind::Native(CONT_HOOK)) && f.vararg_start == index
                 });
                 let window = native_hook
                     .map(|f| f.vararg_start + f.argc())
@@ -413,7 +603,7 @@ impl Vm {
                 };
                 let mut active = [0u64; 4];
                 let mut named = 0;
-                for (local_index, local) in proto.debug.locals.iter().enumerate() {
+                for (local_index, local) in proto.debug.locals().iter().enumerate() {
                     if local.start <= pc && pc < local.end {
                         if named == n {
                             return Some((
@@ -447,7 +637,7 @@ impl Vm {
                     return None;
                 }
                 let limit = if proto.debug.native.is_some() {
-                    let instruction = proto.code[(pc as usize).min(proto.code.len() - 1)];
+                    let instruction = proto.code()[(pc as usize).min(proto.code().len() - 1)];
                     if frames.get(index + 1).is_some()
                         && matches!(instruction.op, Op::Call | Op::CallIter | Op::TailCall)
                     {
@@ -463,14 +653,14 @@ impl Vm {
                         })
                         .min(proto.debug_registers())
                 };
-                let pc = (pc as usize).min(proto.gc_live.len() - 1);
+                let pc = (pc as usize).min(proto.metadata().len() - 1);
                 if let Ok(i) = proto
                     .debug
-                    .calls
+                    .calls()
                     .binary_search_by_key(&(pc as u32), |c| c.pc)
                 {
-                    let range = &proto.debug.calls[i].temporaries;
-                    let register = *proto.debug.temporaries
+                    let range = proto.debug.calls()[i].temporary_range()?;
+                    let register = *proto.debug.temporaries()
                         [range.start as usize..range.end as usize]
                         .get(n.checked_sub(named)?)?;
                     return Some((
@@ -478,7 +668,9 @@ impl Vm {
                         LocalSlot::Register(frame.base + usize::from(register)),
                     ));
                 }
-                let live = &proto.gc_maps[proto.gc_live[pc] as u16 as usize];
+                let live = proto
+                    .gc_maps
+                    .mask(proto.instructions.live_at(pc) as u16 as usize);
                 let mut wanted = n.checked_sub(named)?;
                 for r in 0..limit {
                     if live[r / 64] & !active[r / 64] & (1u64 << (r % 64)) != 0 {
@@ -503,7 +695,7 @@ impl Vm {
                 }
                 if frames
                     .get(index + 1)
-                    .is_some_and(|f| matches!(f.function, FrameKind::Native(CONT_RETURN)))
+                    .is_some_and(|f| matches!(f.function(), FrameKind::Native(CONT_RETURN)))
                 {
                     if n < frame.argc() {
                         return Some((
@@ -512,7 +704,7 @@ impl Vm {
                         ));
                     }
                     let hook = frames[index + 1..].iter().find(|f| {
-                        matches!(f.function, FrameKind::Native(CONT_HOOK))
+                        matches!(f.function(), FrameKind::Native(CONT_HOOK))
                             && f.vararg_start == index
                     })?;
                     return (n == frame.argc())
@@ -537,7 +729,7 @@ impl Vm {
                     && n == frame.argc()
                 {
                     let hook = frames[index + 1..].iter().find(|f| {
-                        matches!(f.function, FrameKind::Native(CONT_HOOK))
+                        matches!(f.function(), FrameKind::Native(CONT_HOOK))
                             && f.vararg_start == index
                     })?;
                     return Some((LocalName::Temporary, LocalSlot::Register(hook.base)));
@@ -656,7 +848,7 @@ impl Vm {
                         == threads::NativeThreadStatus::Yielded
                     && usize::try_from(n)
                         == Ok(self.threads[slot_index(thread.0)].api_stack.len() + 1)
-                    && (matches!(frames[i].function, FrameKind::Native(threads::CO_YIELD))
+                    && (matches!(frames[i].function(), FrameKind::Native(threads::CO_YIELD))
                         || frames[i].pc == threads::HOST_YIELDED)
                 {
                     Some((
@@ -688,10 +880,8 @@ impl Vm {
         }
         let name = match name {
             LocalName::Named(program, prototype, local) => {
-                let bytes = &self.programs[program].data.prototypes[prototype]
-                    .debug
-                    .locals[local]
-                    .name;
+                let debug = &self.programs[program].data.prototypes[prototype].debug;
+                let bytes = debug.name(&debug.locals()[local].name);
                 Value::String(
                     self.strings
                         .try_intern(c_bytes(bytes))

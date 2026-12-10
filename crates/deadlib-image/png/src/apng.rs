@@ -1,5 +1,6 @@
-use crate::codec::{Header, be16, be32, write_chunk};
-use crate::{ColorType, EncodeOptions, Error, Image, Limits, Png, Samples, scanline, zlib};
+use crate::codec::{Header, be16, be32, reserve_chunk_run, write_chunk};
+use crate::{ColorType, EncodeOptions, Error, Image, Limits, Png, Samples, scanline};
+use deadlib_compress::zlib;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -116,7 +117,7 @@ pub struct Animation {
     pub frames: Vec<Frame>,
 }
 
-pub(crate) struct Decoder {
+pub(crate) struct Decoder<'a> {
     h: Header,
     limits: Limits,
     palette_policy: crate::PalettePolicy,
@@ -124,13 +125,19 @@ pub(crate) struct Decoder {
     sequence: u32,
     default: bool,
     frames: Vec<Frame>,
-    pending: Option<(FrameControl, Vec<u8>)>,
+    pending: Option<PendingFrame<'a>>,
     remaining: usize,
+}
+struct PendingFrame<'a> {
+    control: FrameControl,
+    start: &'a [u8],
+    wire_len: usize,
+    payload_len: usize,
 }
 fn image_bytes(h: Header) -> Result<usize, Error> {
     h.sample_bytes()
 }
-impl Decoder {
+impl<'a> Decoder<'a> {
     pub(crate) fn new(h: Header, options: crate::DecodeOptions) -> Result<Self, Error> {
         let limits = options.limits;
         let remaining = limits
@@ -158,7 +165,8 @@ impl Decoder {
         Ok(())
     }
     fn flush(&mut self, palette: usize) -> Result<(), Error> {
-        if let Some((control, compressed)) = self.pending.take() {
+        if let Some(frame) = self.pending.take() {
+            let control = frame.control;
             let h = Header {
                 width: control.width,
                 height: control.height,
@@ -174,11 +182,18 @@ impl Decoder {
             if expected > self.limits.max_output_bytes {
                 return Err(Error::LimitExceeded);
             }
-            let (raw, _) = zlib::decompress_prefix(&compressed, expected).map_err(|error| {
-                if error == Error::LimitExceeded {
+            let wire = &frame.start[..frame.wire_len];
+            let raw = if wire.len() == frame.payload_len + 16 {
+                zlib::decompress_prefix_sized(&wire[12..wire.len() - 4], expected)
+                    .map(|(raw, _)| raw)
+            } else {
+                zlib::decompress_png_chunks(wire, frame.payload_len, expected)
+            }
+            .map_err(|error| {
+                if error == deadlib_compress::Error::LimitExceeded {
                     Error::Invalid("APNG frame data length")
                 } else {
-                    error
+                    error.into()
                 }
             })?;
             if raw.len() != expected {
@@ -193,7 +208,7 @@ impl Decoder {
                 h.interlaced,
                 self.limits.max_output_bytes,
             )?;
-            validate_image(&image, self.h, palette, self.palette_policy)?;
+            validate_palette(&image, palette, self.palette_policy)?;
             self.frames.push(Frame {
                 control,
                 image: Some(image),
@@ -204,7 +219,8 @@ impl Decoder {
     pub(crate) fn chunk(
         &mut self,
         kind: &[u8; 4],
-        data: &[u8],
+        data: &'a [u8],
+        wire: &'a [u8],
         seen_data: bool,
         palette: usize,
     ) -> Result<(), Error> {
@@ -252,7 +268,12 @@ impl Decoder {
                         image: None,
                     });
                 } else {
-                    self.pending = Some((control, Vec::new()));
+                    self.pending = Some(PendingFrame {
+                        control,
+                        start: &[],
+                        wire_len: 0,
+                        payload_len: 0,
+                    });
                 }
             }
             b"fdAT" => {
@@ -260,12 +281,17 @@ impl Decoder {
                     return Err(Error::Invalid("fdAT length or order"));
                 }
                 self.sequence(data)?;
-                let (_, bytes) = self
+                let frame = self
                     .pending
                     .as_mut()
                     .ok_or(Error::Invalid("fdAT without frame control"))?;
-                crate::reserve(bytes, data.len() - 4)?;
-                bytes.extend_from_slice(&data[4..]);
+                if data.len() > 4 {
+                    if frame.payload_len == 0 {
+                        frame.start = wire;
+                    }
+                    frame.wire_len = frame.start.len() - wire.len() + data.len() + 12;
+                    frame.payload_len += data.len() - 4;
+                }
             }
             _ => unreachable!(),
         }
@@ -295,23 +321,18 @@ impl Decoder {
     }
 }
 
-fn validate_image(
+fn validate_palette(
     image: &Image,
-    h: Header,
     palette: usize,
     policy: crate::PalettePolicy,
 ) -> Result<(), Error> {
-    image
-        .validate()
-        .map_err(|_| Error::Invalid("APNG frame samples"))?;
-    if image.color_type != h.color || image.bit_depth != h.depth {
-        return Err(Error::Invalid("APNG frame format"));
-    }
-    if h.color == ColorType::Indexed {
+    if image.color_type == ColorType::Indexed {
         let Samples::U8(values) = &image.samples else {
             return Err(Error::Invalid("indexed APNG storage"));
         };
-        if policy == crate::PalettePolicy::Strict && values.iter().any(|&v| v as usize >= palette) {
+        if policy == crate::PalettePolicy::Strict
+            && crate::codec::indices_outside_palette(values, palette, image.bit_depth)
+        {
             return Err(Error::Invalid("APNG palette index"));
         }
     }
@@ -334,7 +355,13 @@ pub(crate) fn validate(png: &Png, h: Header, policy: crate::PalettePolicy) -> Re
                     .image
                     .as_ref()
                     .ok_or(Error::Invalid("missing APNG frame image"))?;
-                validate_image(image, h, png.palette.len(), policy)?;
+                image
+                    .validate()
+                    .map_err(|_| Error::Invalid("APNG frame samples"))?;
+                if image.color_type != h.color || image.bit_depth != h.depth {
+                    return Err(Error::Invalid("APNG frame format"));
+                }
+                validate_palette(image, png.palette.len(), policy)?;
                 if image.width != f.control.width || image.height != f.control.height {
                     return Err(Error::Invalid("APNG image/control dimensions"));
                 }
@@ -349,17 +376,19 @@ pub(crate) fn write_control(out: &mut Vec<u8>, png: &Png) -> Result<(), Error> {
         let mut data = [0; 8];
         data[..4].copy_from_slice(&(a.frames.len() as u32).to_be_bytes());
         data[4..].copy_from_slice(&a.plays.to_be_bytes());
-        write_chunk(out, b"acTL", &data)?;
+        write_chunk(out, b"acTL", [&data])?;
         if a.default_is_frame {
-            write_chunk(out, b"fcTL", &a.frames[0].control.wire(0))?;
+            write_chunk(out, b"fcTL", [&a.frames[0].control.wire(0)])?;
         }
     }
     Ok(())
 }
-pub(crate) fn write_frames(
+pub(crate) fn write_frames<'a>(
     out: &mut Vec<u8>,
-    png: &Png,
+    png: &'a Png,
     options: &EncodeOptions,
+    compressor: &mut zlib::Compressor,
+    rows: &mut crate::stream::Rows<'a>,
 ) -> Result<(), Error> {
     if let Some(a) = &png.animation {
         let mut sequence = u32::from(a.default_is_frame);
@@ -367,25 +396,24 @@ pub(crate) fn write_frames(
             if sequence > 0x7fff_ffff {
                 return Err(Error::LimitExceeded);
             }
-            write_chunk(out, b"fcTL", &f.control.wire(sequence))?;
+            write_chunk(out, b"fcTL", [&f.control.wire(sequence)])?;
             sequence += 1;
             let image = f
                 .image
                 .as_ref()
                 .ok_or(Error::Invalid("missing APNG frame"))?;
-            let raw = scanline::encode(image, options.interlaced, options.filter)?;
-            let compressed = zlib::compress(&raw, options.compression)?;
-            let chunk_size = options.idat_chunk_size.min(0x7fff_fffb);
-            let mut payload = Vec::new();
-            for part in compressed.chunks(chunk_size) {
+            let compressed = crate::stream::compress_image(image, options, compressor, rows)?;
+            let chunks = compressed.chunks(options.idat_chunk_size.min(0x7fff_fffb));
+            let count = chunks.len();
+            if count <= (0x8000_0000 - sequence) as usize {
+                // Each fdAT carries a four-byte sequence number in its payload.
+                reserve_chunk_run(out, compressed.len(), count, 16)?;
+            }
+            for part in chunks {
                 if sequence > 0x7fff_ffff {
                     return Err(Error::LimitExceeded);
                 }
-                payload.clear();
-                crate::reserve(&mut payload, part.len() + 4)?;
-                payload.extend_from_slice(&sequence.to_be_bytes());
-                payload.extend_from_slice(part);
-                write_chunk(out, b"fdAT", &payload)?;
+                write_chunk(out, b"fdAT", [&sequence.to_be_bytes(), part])?;
                 sequence += 1;
             }
         }

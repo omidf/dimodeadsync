@@ -151,29 +151,6 @@ pub fn closest_lane_note_ns<I: Copy + Into<usize>>(
 
 #[inline(always)]
 #[must_use]
-pub fn crossed_mine_bounds_ns(
-    mine_times_ns: &[SongTimeNs],
-    prev_time_ns: SongTimeNs,
-    current_time_ns: SongTimeNs,
-) -> (usize, usize) {
-    (
-        mine_times_ns.partition_point(|&t| t <= prev_time_ns),
-        mine_times_ns.partition_point(|&t| t <= current_time_ns),
-    )
-}
-
-#[inline(always)]
-#[must_use]
-pub const fn crossed_held_mine_can_hit(note: &Note, column: usize) -> bool {
-    matches!(note.note_type, NoteType::Mine)
-        && note.can_be_judged
-        && note.mine_result.is_none()
-        && !note.is_fake
-        && note.column == column
-}
-
-#[inline(always)]
-#[must_use]
 pub fn mine_hit_offset_in_window(
     time_error_music_ns: SongTimeNs,
     mine_window_music_ns: SongTimeNs,
@@ -307,52 +284,6 @@ pub fn collect_pending_mine_hit_events<I: Copy + Into<usize>>(
         event_count,
         stopped: false,
     }
-}
-
-pub fn mark_crossed_held_mine_candidates<I: Copy + Into<usize>>(
-    notes: &mut [Note],
-    mine_note_ix: &[I],
-    mine_note_time_ns: &[SongTimeNs],
-    column: usize,
-    prev_time_ns: SongTimeNs,
-    current_time_ns: SongTimeNs,
-    mine_window_music_ns: SongTimeNs,
-    music_rate: f32,
-    mut on_mark: impl FnMut(usize, MineHitMark),
-) -> bool {
-    if song_time_ns_invalid(prev_time_ns)
-        || song_time_ns_invalid(current_time_ns)
-        || current_time_ns <= prev_time_ns
-    {
-        return false;
-    }
-
-    let (start_idx, end_idx) =
-        crossed_mine_bounds_ns(mine_note_time_ns, prev_time_ns, current_time_ns);
-    let mut hit_any = false;
-    for i in start_idx..end_idx {
-        let Some(&note_index) = mine_note_ix.get(i) else {
-            continue;
-        };
-        let note_index = note_index.into();
-        let Some(note) = notes.get_mut(note_index) else {
-            continue;
-        };
-        if !crossed_held_mine_can_hit(note, column) {
-            continue;
-        }
-        let Some(&note_time_ns) = mine_note_time_ns.get(i) else {
-            continue;
-        };
-        let Some(mark) =
-            mark_mine_hit_candidate(note, note_time_ns, 0, mine_window_music_ns, music_rate)
-        else {
-            continue;
-        };
-        on_mark(note_index, mark);
-        hit_any = true;
-    }
-    hit_any
 }
 
 #[inline(always)]
@@ -568,53 +499,78 @@ pub fn finalize_completed_mine_avoidance_for_players(
 
 #[inline(always)]
 #[must_use]
-pub fn crossed_mine_held_start_time(
-    now_down: bool,
-    was_down: bool,
-    pressed_since_ns: Option<SongTimeNs>,
-    previous_music_time_ns: SongTimeNs,
-    current_music_time_ns: SongTimeNs,
-) -> Option<SongTimeNs> {
-    if !now_down
-        || song_time_ns_invalid(previous_music_time_ns)
-        || song_time_ns_invalid(current_music_time_ns)
-        || current_music_time_ns <= previous_music_time_ns
-    {
-        return None;
-    }
-    if was_down {
-        return Some(previous_music_time_ns);
-    }
-    let pressed_since_ns = pressed_since_ns?;
-    if song_time_ns_invalid(pressed_since_ns) || pressed_since_ns >= current_music_time_ns {
-        return None;
-    }
-    Some(pressed_since_ns.max(previous_music_time_ns))
-}
-
-#[inline(always)]
-#[must_use]
 pub const fn note_tracks_held_miss(note_type: NoteType) -> bool {
     matches!(note_type, NoteType::Tap | NoteType::Hold | NoteType::Roll)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HeldMissCursor {
+    next_note: usize,
+    next_note_time_ns: SongTimeNs,
+    checked_through_ns: SongTimeNs,
+}
+
+impl Default for HeldMissCursor {
+    fn default() -> Self {
+        Self {
+            next_note: 0,
+            next_note_time_ns: INVALID_SONG_TIME_NS,
+            checked_through_ns: INVALID_SONG_TIME_NS,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct HeldMissTracking {
+    cursors: [HeldMissCursor; MAX_PLAYERS],
+    pressed_lanes: LaneMask,
+}
+
+impl HeldMissTracking {
+    #[inline]
+    fn update_pressed_lanes(
+        &mut self,
+        pressed_lanes: LaneMask,
+        press_changes: LaneMask,
+        pressed_since_ns: &[Option<SongTimeNs>; MAX_COLS],
+        num_players: usize,
+        cols_per_player: usize,
+    ) {
+        let mut expanded_lanes = pressed_lanes & (!self.pressed_lanes | press_changes);
+        self.pressed_lanes = pressed_lanes;
+        while expanded_lanes != 0 {
+            let column = expanded_lanes.trailing_zeros() as usize;
+            expanded_lanes &= expanded_lanes - 1;
+            let player = player_index_for_column(num_players, cols_per_player, column);
+            let cursor = &mut self.cursors[player];
+            // A late edge or a newly effective physical input can cover
+            // notes we already passed. Rescan from the pending miss cursor.
+            if pressed_since_ns[column].is_some_and(|time| time <= cursor.checked_through_ns) {
+                *cursor = HeldMissCursor::default();
+            }
+        }
+    }
+}
+
+/// Latches held misses through the current time and returns the first unvisited index.
+#[inline]
 pub fn track_held_misses_at_note_time_for_player(
     notes: &[Note],
     note_times_ns: &[SongTimeNs],
     tap_miss_held_at_note: &mut [bool],
     note_range: (usize, usize),
     col_range: (usize, usize),
-    next_tap_miss_cursor: usize,
+    start_cursor: usize,
     inputs: &[bool; MAX_COLS],
     pressed_since_ns: &[Option<SongTimeNs>; MAX_COLS],
     music_time_ns: SongTimeNs,
-) {
+) -> usize {
     let note_end = note_range
         .1
         .min(notes.len())
         .min(note_times_ns.len())
         .min(tap_miss_held_at_note.len());
-    let mut cursor = next_tap_miss_cursor.max(note_range.0.min(note_end));
+    let mut cursor = start_cursor.max(note_range.0.min(note_end));
     let col_start = col_range.0.min(MAX_COLS);
     let col_end = col_range.1.min(MAX_COLS).max(col_start);
 
@@ -643,6 +599,7 @@ pub fn track_held_misses_at_note_time_for_player(
         }
         cursor += 1;
     }
+    cursor
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

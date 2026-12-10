@@ -98,7 +98,7 @@ impl Capture {
         self.steps.len()
     }
 
-    fn scheduled(&self) -> bool {
+    pub(super) fn scheduled(&self) -> bool {
         self.cursor.max(0.) > f32::EPSILON
             || self
                 .current
@@ -305,12 +305,21 @@ pub(super) fn write(call: &mut HostCall<'_>, id: TableId, delta: Delta, immediat
     let guard = call.store();
     let scope = guard.capture_scope;
     let fallback = song_pose::mode(&guard, id);
+    let pose_targets = crate::tween_pose::update_mask(&delta);
     if let Some(actor) = guard.actors.get_mut(&id) {
-        record(actor, &delta, immediate, scope, fallback);
+        retain_authored_transform(actor, &delta);
+        record(actor, &delta, immediate, scope, fallback, pose_targets);
     }
+    song_immediate::record_pose_step(guard, id, pose_targets, fallback);
     #[cfg(feature = "test-support")]
     song_messages::pose_write(call, id, &delta);
-    if !song_pose::record(call, id, &delta) {
+    #[cfg(feature = "test-support")]
+    let fallback = song_pose::mode(call.store(), id);
+    if fallback {
+        if pose_targets != 0 {
+            song_pose::record(call, id, &delta);
+        }
+    } else {
         song_messages::record(call, id, &delta);
     }
     song_immediate::delta(call, id, &delta, immediate);
@@ -328,9 +337,6 @@ pub(super) fn retain_render_update(
 ) {
     use crate::{SongLuaOverlayUpdateTarget as Target, SongLuaOverlayUpdateValue as Update};
     let guard = &mut *store;
-    if !guard.preparing || guard.replay_frame.is_some() {
-        return;
-    }
     let mut delta = Delta::default();
     match (target, value) {
         (Target::Visible, Update::Bool(value)) => delta.visible = Some(*value),
@@ -376,30 +382,74 @@ pub(super) fn retain_render_update(
         (Target::TextureFiltering, Update::Bool(value)) => delta.texture_filtering = Some(*value),
         _ => return,
     }
+    let retain_command = guard.preparing && guard.replay_frame.is_none();
     let scope = guard.capture_scope;
     let fallback = song_pose::mode(&guard, id);
     if let Some(actor) = guard.actors.get_mut(&id) {
-        record(actor, &delta, immediate, scope, fallback);
+        retain_authored_transform(actor, &delta);
+        if retain_command {
+            let pose_targets = crate::tween_pose::update_mask(&delta);
+            record(actor, &delta, immediate, scope, fallback, pose_targets);
+        }
     }
 }
 
-fn record(actor: &mut Actor, delta: &Delta, immediate: bool, scope: Option<f32>, fallback: bool) {
-    if let Some(replay) = &mut actor.replay {
-        for target in crate::tween_pose::TARGETS {
-            if delta.has_update_target(target) {
-                replay.targets |= 1u128 << target as usize;
-            }
-        }
+fn retain_authored_transform(actor: &mut Actor, delta: &Delta) {
+    if actor.authored_transform {
+        return;
     }
-    if let Some(pose) = actor
-        .replay
-        .as_mut()
-        .and_then(|replay| replay.getters.as_mut())
-    {
-        let mut state = crate::SongLuaOverlayState::default();
-        pose.write_to(&mut state);
-        crate::apply_overlay_delta(&mut state, delta);
-        *pose = state.into();
+    // A native Player also writes its HUD roots every frame. Only Lua setter
+    // calls opt those roots into the captured transform path, including writes
+    // equal to their defaults; otherwise the theme owns profile-aware placement.
+    actor.authored_transform = delta.x.is_some()
+        || delta.y.is_some()
+        || delta.z.is_some()
+        || delta.zoom.is_some()
+        || delta.zoom_x.is_some()
+        || delta.zoom_y.is_some()
+        || delta.zoom_z.is_some()
+        || delta.rot_x_deg.is_some()
+        || delta.rot_y_deg.is_some()
+        || delta.rot_z_deg.is_some()
+        || delta.quaternion.is_some()
+        || delta.skew_x.is_some()
+        || delta.skew_y.is_some()
+        || delta.basezoom.is_some()
+        || delta.basezoom_x.is_some()
+        || delta.basezoom_y.is_some()
+        || delta.basezoom_z.is_some()
+        || delta.base_rotation.is_some()
+        || delta.diffuse.is_some()
+        || delta.base_alpha.is_some()
+        || delta.vibrate.is_some()
+        || delta.rainbow.is_some()
+        || delta.effect_mode.is_some()
+        || delta.effect_period.is_some()
+        || delta.effect_timing.is_some()
+        || delta.effect_magnitude.is_some()
+        || delta.effect_color1.is_some()
+        || delta.effect_color2.is_some()
+        || delta.effect_offset.is_some()
+        || delta.effect_clock.is_some()
+        || delta.effect_no_offset.is_some()
+        || delta.effect_timer.is_some();
+}
+
+fn record(
+    actor: &mut Actor,
+    delta: &Delta,
+    immediate: bool,
+    scope: Option<f32>,
+    fallback: bool,
+    pose_targets: u128,
+) {
+    if let Some(replay) = &mut actor.replay {
+        replay.targets |= pose_targets;
+        if pose_targets != 0
+            && let Some(pose) = replay.getters.as_mut()
+        {
+            pose.apply_delta(delta);
+        }
     }
     if actor.replay.is_some() && !fallback {
         let current = actor.current;
@@ -611,7 +661,7 @@ pub(super) fn property(call: &mut HostCall<'_>, id: TableId, name: &str) {
     ) {
         actor.pose_exported = true;
     }
-    if actor.capture.is_none() && actor.replay.is_none() {
+    if actor.authored_transform && actor.capture.is_none() && actor.replay.is_none() {
         return;
     }
     let pose = actor.destination();
@@ -729,27 +779,52 @@ pub(super) fn property(call: &mut HostCall<'_>, id: TableId, name: &str) {
         "fov" => delta.fov = render.fov,
         _ => return,
     }
-    record(actor, &delta, immediate, scope, fallback);
+    retain_authored_transform(actor, &delta);
+    if actor.capture.is_none() && actor.replay.is_none() {
+        return;
+    }
+    let pose_targets = crate::tween_pose::update_mask(&delta);
+    record(actor, &delta, immediate, scope, fallback, pose_targets);
+    song_immediate::record_pose_step(guard, id, pose_targets, fallback);
     #[cfg(feature = "test-support")]
     song_messages::pose_write(call, id, &delta);
-    if !song_pose::record(call, id, &delta) {
+    #[cfg(feature = "test-support")]
+    let fallback = song_pose::mode(call.store(), id);
+    if fallback {
+        if pose_targets != 0 {
+            song_pose::record(call, id, &delta);
+        }
+    } else {
         song_messages::record(call, id, &delta);
     }
-    song_immediate::delta(call, id, &delta, immediate);
-    song_media::delta(call, id, &delta);
+    // This setter group only publishes pose and immediate properties.
+    if let Some(visible) = delta.visible {
+        if immediate {
+            song_immediate::record_frame(
+                call,
+                id,
+                crate::SongLuaOverlayUpdateTarget::Visible,
+                crate::SongLuaOverlayUpdateValue::Bool(visible),
+            );
+        }
+    } else {
+        song_immediate::delta(call, id, &delta, immediate);
+    }
 }
 
 // Once a fallback actor queues during an update, that queue belongs to frame
 // advancement. Captured commands outside the update instead drain synchronously.
 pub(super) fn enter_replay_queue(store: &mut Store, actor: TableId) {
     let guard = &mut *store;
-    // Full-timeline preparation retains its fallback capture and command queue.
-    // Streamed preparation continues to use the ordinary queue below.
-    if guard.replay_clock.is_some() {
+    // Full-timeline preparation retains capture for sampled actors. An omitted
+    // control actor has no sampled pose to publish back to its getters, so its
+    // frame-created tweens must use the ordinary native queue instead.
+    if guard.replay_clock.is_some() && song_immediate::context(guard, actor).is_some() {
         return;
     }
     if guard.replay_frame.is_some() && guard.replay_advancing {
-        let actor = guard.actors.get_mut(&actor).unwrap();
+        let id = actor;
+        let actor = guard.actors.get_mut(&id).unwrap();
         if actor
             .capture
             .as_ref()
@@ -762,6 +837,9 @@ pub(super) fn enter_replay_queue(store: &mut Store, actor: TableId) {
             // The first update-created queue starts its own clock; those old
             // durations must not postpone commands queued by this callback.
             actor.queue.clear();
+            if let Some(clock) = &mut guard.replay_clock {
+                clock.promote(id);
+            }
         }
     }
 }
@@ -847,7 +925,13 @@ pub(super) fn queue(call: &mut HostCall<'_>, actor: TableId, name: Vec<u8>) -> R
 pub(super) fn advance_ready(call: &mut HostCall<'_>, actor: TableId) -> Result<(), Error> {
     let ready = {
         let guard = call.store();
-        guard.actors[&actor].registered
+        guard.actors.get(&actor).is_some_and(|actor| {
+            actor.registered
+                && actor
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| !capture.pending.is_empty())
+        })
             && guard
                 .replay_clock
                 .as_ref()
@@ -1007,13 +1091,8 @@ pub(super) fn drain_commands(call: &mut HostCall<'_>, actor: TableId) -> Result<
                     .active_commands
                     .remove(&field);
                 let result = dispatch(call, actor, &name);
-                if previous {
-                    call.store()
-                        .actors
-                        .get_mut(&actor)
-                        .unwrap()
-                        .active_commands
-                        .insert(field);
+                if previous && let Some(instance) = call.store().actors.get_mut(&actor) {
+                    instance.active_commands.insert(field);
                 }
                 result
             }
@@ -1031,18 +1110,31 @@ pub(super) fn drain_commands(call: &mut HostCall<'_>, actor: TableId) -> Result<
             }
         }
         result?;
+        if !call.store_ref().actors.contains_key(&actor) {
+            return Ok(());
+        }
         song_pose::advance_position(call, actor)?;
-        let recurring = call
-            .store()
-            .actors
-            .get(&actor)
-            .and_then(|a| a.capture.as_ref())
-            .is_some_and(|c| c.recurring.command.is_some());
+        // A drain nested inside the command that just became recurring
+        // (Update -> Update2 -> Update) must not spend the frame remainder:
+        // the command is still on the stack, so invoking it again is a no-op
+        // that reads as "did not requeue" and ends the loop. Whoever runs
+        // that command, an outer drain or the recurring scheduler, owns the
+        // remainder once it returns.
+        let recurring = call.store().actors.get(&actor).is_some_and(|a| {
+            a.capture
+                .as_ref()
+                .and_then(|c| c.recurring.command.as_ref())
+                .is_some_and(|command| {
+                    let mut field = command.clone();
+                    field.extend_from_slice(b"Command");
+                    !a.active_commands.contains(&field)
+                })
+        });
         if !was_recurring
             && recurring
             && let Some(remainder) = remainder
         {
-            recurring::advance(call, actor, remainder)?;
+            recurring::advance_after_dispatch(call, actor, remainder)?;
             if let Some(clock) = &mut call.store().replay_clock {
                 clock.mark_recurring(actor);
             }

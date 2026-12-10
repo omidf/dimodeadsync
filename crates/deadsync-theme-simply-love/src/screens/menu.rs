@@ -3,8 +3,9 @@ use crate::fonts::machine_font_key;
 use crate::i18n;
 use crate::i18n::{tr, tr_fmt};
 use deadsync_theme::FontRole;
-// Screen navigation is handled in app
-use crate::SimplyLoveEffect as ThemeEffect;
+use deadsync_theme::{ThemeInputResult, TransitionState, UiCue};
+use deadsync_theme::main_menu::{MainMenuFrame, MainMenuItem, MainMenuPhase, ThemeMainMenu, main_menu_items};
+
 use crate::color;
 use crate::screens::Screen;
 use crate::screens::components::menu::logo::{self, LogoParams};
@@ -21,7 +22,9 @@ use deadsync_input::{InputEvent, VirtualAction};
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use deadlib_present::space::{screen_center_x, screen_height, screen_width};
+use deadlib_present::space::{screen_center_x, screen_center_y, screen_height, screen_width};
+
+type ThemeEffect<R> = deadsync_theme::ThemeEffect<Screen, R>;
 
 /* ---------------------------- transitions ---------------------------- */
 const TRANSITION_IN_DURATION: f32 = 0.5;
@@ -39,6 +42,7 @@ const FOCUS_GLOW_IN: f32 = 0.1;
 const FOCUS_GLOW_OUT: f32 = 0.05;
 const FOCUS_GLOW_ALPHA: f32 = 0.5;
 const ATTRACT_TIMEOUT: f32 = 30.0;
+const HAT_DROP_DURATION: f32 = 1.333;
 const MENU_TEXT_SHADOW: f32 = 0.5;
 const SRPG10_TEXT_SHADOW: f32 = 0.4;
 
@@ -49,31 +53,15 @@ const MAX_OPTION_COUNT: usize = OPTION_COUNT + 1;
 
 #[inline]
 const fn option_count(state: &State) -> usize {
-    if !matches!(
-        state.runtime_view.coin_mode,
-        deadsync_config::coin::CoinMode::Home
-    ) {
-        return 1;
-    }
-    if state.runtime_view.allow_shutdown_host {
-        OPTION_COUNT + 1
-    } else {
-        OPTION_COUNT
-    }
+    menu_items(state).len()
 }
 
 #[inline]
-fn shutdown_index(state: &State) -> Option<usize> {
-    if !matches!(
-        state.runtime_view.coin_mode,
-        deadsync_config::coin::CoinMode::Home
-    ) {
-        return None;
-    }
-    state
-        .runtime_view
-        .allow_shutdown_host
-        .then_some(OPTION_COUNT)
+const fn menu_items(state: &State) -> &'static [MainMenuItem] {
+    main_menu_items(
+        matches!(state.runtime_view.coin_mode, deadsync_config::coin::CoinMode::Home),
+        state.runtime_view.allow_shutdown_host,
+    )
 }
 
 // --- CONSTANTS UPDATED FOR NEW ANIMATION-DRIVEN LAYOUT ---
@@ -225,6 +213,87 @@ pub struct State {
     menu_lr_undo: [i8; 2],
     row_anims: [RowAnim; MAX_OPTION_COUNT],
     idle_elapsed: f32,
+    hat_drop_elapsed: f32,
+}
+
+impl ThemeMainMenu for crate::SimplyLoveTheme {
+    type MenuState = State;
+    type MenuRuntimeView = MainMenuRuntimeView;
+    type MenuInput = InputEvent;
+    type MenuRawKey = RawKeyboardEvent;
+    type MenuVisualPolicy = crate::views::SimplyLoveVisualPolicyView;
+
+    fn init_menu(color_index: i32) -> State {
+        let mut state = init();
+        state.active_color_index = color_index;
+        state
+    }
+
+    fn menu_color_index(state: &State) -> i32 {
+        state.active_color_index
+    }
+
+    fn set_menu_color_index(state: &mut State, color_index: i32) {
+        state.active_color_index = color_index;
+    }
+
+    fn sync_menu_runtime(state: &mut State, view: MainMenuRuntimeView) {
+        sync_runtime_view(state, view);
+    }
+
+    fn update_menu<R>(state: &mut State, delta_time: f32, phase: MainMenuPhase) -> ThemeEffect<R> {
+        match phase {
+            MainMenuPhase::Active => update(state, delta_time),
+            MainMenuPhase::Entering => update_attract(state, delta_time),
+        }
+    }
+
+    fn handle_menu_input<R>(state: &mut State, input: &InputEvent) -> ThemeEffect<R> {
+        handle_input(state, input)
+    }
+
+    fn handle_menu_raw_key<R>(
+        state: &mut State,
+        key: &RawKeyboardEvent,
+    ) -> ThemeInputResult<Self::Screen, R> {
+        match handle_raw_key_event(state, key) {
+            ThemeEffect::None => ThemeInputResult::ignored(),
+            effect => ThemeInputResult::consumed(effect),
+        }
+    }
+
+    fn push_menu_actors(
+        actors: &mut Vec<Actor>,
+        state: &State,
+        frame: MainMenuFrame<'_, Self::Screen, Self::MenuVisualPolicy>,
+    ) {
+        let fade = super::transitions::screen_fade_view(Screen::Menu, frame.transition);
+        push_actors(
+            actors,
+            state,
+            frame.update_banner_tag,
+            frame.alpha_multiplier,
+            fade.menu_entry_elapsed,
+            fade.menu_exit_elapsed,
+            frame.visual_policy,
+        );
+    }
+
+    fn push_menu_exit_overlay(
+        actors: &mut Vec<Actor>,
+        state: &State,
+        transition: &TransitionState<Self::Screen>,
+        visual_policy: Self::MenuVisualPolicy,
+    ) {
+        let fade = super::transitions::screen_fade_view(Screen::Menu, transition);
+        if let Some(elapsed) = fade.menu_exit_elapsed {
+            actors.extend(crate::screens::components::menu::menu_splash::build(
+                state.active_color_index,
+                &visual_policy.assets.effects,
+                elapsed,
+            ));
+        }
+    }
 }
 
 #[must_use]
@@ -253,6 +322,7 @@ pub fn init() -> State {
             ROW_UNFOCUSED,
         ],
         idle_elapsed: 0.0,
+        hat_drop_elapsed: 0.0,
     }
 }
 
@@ -265,6 +335,9 @@ pub fn reset_for_entry(state: &mut State) {
 pub fn sync_runtime_view(state: &mut State, view: MainMenuRuntimeView) {
     if state.runtime_view.credits != view.credits {
         state.credit_text_cache.get_mut().take();
+    }
+    if state.runtime_view.installed_version != view.installed_version {
+        state.info_text_cache.get_mut().take();
     }
     state.runtime_view = view;
     let selected_index = state
@@ -362,7 +435,7 @@ fn update_row_anim(row: &mut RowAnim, dt: f32) {
     }
 }
 
-pub fn update(state: &mut State, dt: f32) -> ThemeEffect {
+pub fn update<R>(state: &mut State, dt: f32) -> ThemeEffect<R> {
     if !dt.is_finite() || dt <= 0.0 {
         return ThemeEffect::None;
     }
@@ -372,8 +445,12 @@ pub fn update(state: &mut State, dt: f32) -> ThemeEffect {
     update_attract(state, dt)
 }
 
-pub fn update_attract(state: &mut State, dt: f32) -> ThemeEffect {
-    if !dt.is_finite() || dt <= 0.0 || state.idle_elapsed >= ATTRACT_TIMEOUT {
+pub fn update_attract<R>(state: &mut State, dt: f32) -> ThemeEffect<R> {
+    if !dt.is_finite() || dt <= 0.0 {
+        return ThemeEffect::None;
+    }
+    state.hat_drop_elapsed = (state.hat_drop_elapsed + dt).min(HAT_DROP_DURATION);
+    if state.idle_elapsed >= ATTRACT_TIMEOUT {
         return ThemeEffect::None;
     }
     state.idle_elapsed = (state.idle_elapsed + dt).min(ATTRACT_TIMEOUT);
@@ -391,7 +468,7 @@ const fn reset_idle(state: &mut State) {
 
 // Keyboard input is handled centrally via the virtual dispatcher in app
 // Screen-specific raw keyboard handling for Menu (e.g., F4 to Sandbox)
-pub const fn handle_raw_key_event(state: &mut State, key: &RawKeyboardEvent) -> ThemeEffect {
+pub const fn handle_raw_key_event<R>(state: &mut State, key: &RawKeyboardEvent) -> ThemeEffect<R> {
     reset_idle(state);
     if !key.pressed {
         return ThemeEffect::None;
@@ -515,8 +592,12 @@ fn menu_info_text(state: &State, update_banner_tag: Option<&str>) -> Arc<str> {
         course_count,
     };
 
-    let version = deadsync_version::current().to_string();
-    let mut version_line = tr_fmt("Menu", "VersionLine", &[("version", &version)]).to_string();
+    let mut version_line = tr_fmt(
+        "Menu",
+        "VersionLine",
+        &[("version", &state.runtime_view.installed_version)],
+    )
+    .to_string();
     if let Some(tag) = key.banner_tag.as_deref() {
         let suffix = tr_fmt("Menu", "UpdateAvailableSuffix", &[("version", tag)]);
         version_line.push(' ');
@@ -771,6 +852,18 @@ pub fn push_actors(
         actors.push(actor);
     }
 
+    if visual_policy.holiday_cheer {
+        // The reference drops the hat to eight pixels above the logo's top.
+        // Keep that offset on DeadSync's own logo and event-logo layouts.
+        let progress = decelerate((state.hat_drop_elapsed / HAT_DROP_DURATION).clamp(0.0, 1.0));
+        let y = mix(screen_center_y() - 636.0 / 2.0, lp.top_margin - 8.0, progress);
+        actors.push(act!(sprite_static(crate::holiday::HAT_TEXTURE):
+            align(0.5, 0.5): xy(screen_center_x() + 130.0, y):
+            setsize(748.0 * 0.225, 636.0 * 0.225): rotationz(-15.0):
+            diffuse(1.0, 1.0, 1.0, brand_alpha)
+        ));
+    }
+
     let mut info_color = [1.0, 1.0, 1.0, 1.0];
     info_color[3] *= brand_alpha * secondary_alpha;
 
@@ -1013,20 +1106,17 @@ const fn set_selected(state: &mut State, selected_index: usize) {
 }
 
 #[inline(always)]
-fn start_selected(state: &mut State, started_by_p2: bool) -> ThemeEffect {
+fn start_selected<R>(state: &mut State, started_by_p2: bool) -> ThemeEffect<R> {
     state.started_by_p2 = started_by_p2;
-    let effect = if Some(state.selected_index) == shutdown_index(state) {
-        ThemeEffect::Shutdown
-    } else {
-        match state.selected_index {
-            0 => ThemeEffect::Navigate(Screen::SelectProfile),
-            1 => ThemeEffect::Navigate(Screen::Options),
-            2 => ThemeEffect::Navigate(Screen::ContentBrowser),
-            3 => ThemeEffect::Exit,
-            _ => ThemeEffect::None,
-        }
+    let effect = match menu_items(state).get(state.selected_index) {
+        Some(MainMenuItem::Play) => ThemeEffect::Navigate(Screen::SelectProfile),
+        Some(MainMenuItem::Options) => ThemeEffect::Navigate(Screen::Options),
+        Some(MainMenuItem::Content) => ThemeEffect::Navigate(Screen::ContentBrowser),
+        Some(MainMenuItem::Exit) => ThemeEffect::Exit,
+        Some(MainMenuItem::Shutdown) => ThemeEffect::Shutdown,
+        None => ThemeEffect::None,
     };
-    crate::effects::sfx_then("assets/sounds/start.ogg", effect)
+    ThemeEffect::sequence(ThemeEffect::UiCue(UiCue::Confirm), effect)
 }
 
 #[inline(always)]
@@ -1053,7 +1143,7 @@ const fn menu_nav_delta(action: VirtualAction) -> Option<isize> {
 }
 
 // Event-driven virtual input handler
-pub fn handle_input(state: &mut State, ev: &InputEvent) -> ThemeEffect {
+pub fn handle_input<R>(state: &mut State, ev: &InputEvent) -> ThemeEffect<R> {
     reset_idle(state);
     if let Some(side) = screen_input::menu_lr_side(ev.action)
         && !ev.pressed
@@ -1070,12 +1160,12 @@ pub fn handle_input(state: &mut State, ev: &InputEvent) -> ThemeEffect {
             screen_input::ThreeKeyMenuAction::Prev => {
                 move_selection(state, -1);
                 state.menu_lr_undo[side_ix] = 1;
-                crate::effects::sfx("assets/sounds/change.ogg")
+                ThemeEffect::UiCue(UiCue::Change)
             }
             screen_input::ThreeKeyMenuAction::Next => {
                 move_selection(state, 1);
                 state.menu_lr_undo[side_ix] = -1;
-                crate::effects::sfx("assets/sounds/change.ogg")
+                ThemeEffect::UiCue(UiCue::Change)
             }
             screen_input::ThreeKeyMenuAction::Confirm => {
                 state.menu_lr_undo[side_ix] = 0;
@@ -1086,8 +1176,8 @@ pub fn handle_input(state: &mut State, ev: &InputEvent) -> ThemeEffect {
                 if undo != 0 {
                     move_selection(state, undo as isize);
                     state.menu_lr_undo[side_ix] = 0;
-                    crate::effects::sfx_then(
-                        "assets/sounds/change.ogg",
+                    ThemeEffect::sequence(
+                        ThemeEffect::UiCue(UiCue::Change),
                         ThemeEffect::Navigate(Screen::Init),
                     )
                 } else {
@@ -1101,7 +1191,7 @@ pub fn handle_input(state: &mut State, ev: &InputEvent) -> ThemeEffect {
     }
     if let Some(delta) = menu_nav_delta(ev.action) {
         move_selection(state, delta);
-        return crate::effects::sfx("assets/sounds/change.ogg");
+        return ThemeEffect::UiCue(UiCue::Change);
     }
     match ev.action {
         VirtualAction::p1_start | VirtualAction::p2_start => {
@@ -1179,6 +1269,46 @@ mod tests {
             .expect("expected ordinary title logo");
         approx(shadow_len[0], 0.375);
         approx(shadow_len[1], -0.375);
+    }
+
+    #[test]
+    fn christmas_hat_drops_on_entry_and_fades_with_title_brand() {
+        let mut state = init();
+        let policy = crate::views::SimplyLoveVisualPolicyView {
+            holiday_cheer: true,
+            ..Default::default()
+        };
+        let hat = |state: &State, policy, exit_elapsed| {
+            let mut actors = Vec::new();
+            push_actors(&mut actors, state, None, 1.0, None, exit_elapsed, policy);
+            actors.iter().find_map(|actor| match actor {
+                Actor::Sprite {
+                    source,
+                    offset,
+                    tint,
+                    rot_z_deg,
+                    ..
+                } if source.texture_key() == Some(crate::holiday::HAT_TEXTURE) => {
+                    Some((*offset, *tint, *rot_z_deg))
+                }
+                _ => None,
+            })
+        };
+        let (start, _, rotation) = hat(&state, policy, None).unwrap();
+        approx(start[0], screen_center_x() + 130.0);
+        approx(start[1], screen_center_y() - 318.0);
+        approx(rotation, -15.0);
+        let _ = update_attract::<()>(&mut state, HAT_DROP_DURATION);
+        let (end, tint, _) = hat(&state, policy, None).unwrap();
+        approx(end[1], LogoParams::default().top_margin - 8.0);
+        approx(tint[3], 1.0);
+        let (_, tint, _) = hat(&state, policy, Some(BRAND_EXIT_DURATION)).unwrap();
+        approx(tint[3], 0.0);
+        assert!(
+            hat(&state, crate::views::SimplyLoveVisualPolicyView::default(), None).is_none()
+        );
+        reset_for_entry(&mut state);
+        approx(hat(&state, policy, None).unwrap().0[1], start[1]);
     }
 
     #[test]
@@ -1268,6 +1398,21 @@ mod tests {
     }
 
     #[test]
+    fn title_info_refreshes_when_the_supplied_version_changes() {
+        let mut state = init();
+        for installed_version in ["0.1.0", "0.2.0"] {
+            sync_runtime_view(
+                &mut state,
+                MainMenuRuntimeView {
+                    installed_version: Arc::from(installed_version),
+                    ..Default::default()
+                },
+            );
+            assert!(menu_info_text(&state, None).contains(installed_version));
+        }
+    }
+
+    #[test]
     fn title_secondary_text_waits_then_fades_in_linearly() {
         approx(secondary_entry_alpha(None), 1.0);
         approx(secondary_entry_alpha(Some(0.0)), 0.0);
@@ -1353,27 +1498,27 @@ mod tests {
         let mut state = init();
 
         assert!(matches!(
-            update_attract(&mut state, ATTRACT_TIMEOUT - 1.0),
+            update_attract::<()>(&mut state, ATTRACT_TIMEOUT - 1.0),
             ThemeEffect::None
         ));
         assert!(matches!(
-            update_attract(&mut state, 1.0),
+            update_attract::<()>(&mut state, 1.0),
             ThemeEffect::Navigate(Screen::Init)
         ));
-        assert!(matches!(update_attract(&mut state, 1.0), ThemeEffect::None));
+        assert!(matches!(update_attract::<()>(&mut state, 1.0), ThemeEffect::None));
     }
 
     #[test]
     fn title_menu_input_restarts_attract_timeout() {
         let mut state = init();
         assert!(matches!(
-            update_attract(&mut state, ATTRACT_TIMEOUT - 1.0),
+            update_attract::<()>(&mut state, ATTRACT_TIMEOUT - 1.0),
             ThemeEffect::None
         ));
 
-        let _ = handle_input(&mut state, &input(VirtualAction::p1_right));
+        let _ = handle_input::<()>(&mut state, &input(VirtualAction::p1_right));
 
-        assert!(matches!(update_attract(&mut state, 1.0), ThemeEffect::None));
+        assert!(matches!(update_attract::<()>(&mut state, 1.0), ThemeEffect::None));
         approx(state.idle_elapsed, 1.0);
     }
 
@@ -1382,21 +1527,21 @@ mod tests {
         let mut state = init();
         move_selection(&mut state, 1);
 
-        update(&mut state, FOCUS_GLOW_IN * 0.5);
+        update::<()>(&mut state, FOCUS_GLOW_IN * 0.5);
         approx(state.row_anims[0].focus, 0.75);
         approx(state.row_anims[1].focus, 0.0);
         approx(state.row_anims[1].glow_alpha, 0.125);
 
-        update(&mut state, FOCUS_GLOW_IN * 0.5);
+        update::<()>(&mut state, FOCUS_GLOW_IN * 0.5);
         approx(state.row_anims[0].focus, 0.0);
         approx(state.row_anims[1].focus, 0.0);
         approx(state.row_anims[1].glow_alpha, FOCUS_GLOW_ALPHA);
 
-        update(&mut state, FOCUS_GLOW_OUT * 0.5);
+        update::<()>(&mut state, FOCUS_GLOW_OUT * 0.5);
         approx(state.row_anims[1].focus, 0.75);
         approx(state.row_anims[1].glow_alpha, 0.125);
 
-        update(&mut state, FOCUS_GLOW_OUT * 0.5);
+        update::<()>(&mut state, FOCUS_GLOW_OUT * 0.5);
         approx(state.row_anims[1].focus, 1.0);
         approx(state.row_anims[1].glow_alpha, 0.0);
     }
@@ -1428,21 +1573,19 @@ mod tests {
     #[test]
     fn movement_emits_change_sfx() {
         let mut state = init();
-        let effect = handle_input(&mut state, &input(VirtualAction::p1_right));
+        let effect = handle_input::<()>(&mut state, &input(VirtualAction::p1_right));
 
         assert_eq!(state.selected_index, 1);
         assert!(matches!(
             effect,
-            ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Audio(
-                deadsync_theme::AudioRequest::PlaySfx(path)
-            )) if path == "assets/sounds/change.ogg"
+            ThemeEffect::UiCue(UiCue::Change)
         ));
     }
 
     #[test]
     fn start_emits_audio_before_navigation() {
         let mut state = init();
-        let effect = handle_input(&mut state, &input(VirtualAction::p2_start));
+        let effect = handle_input::<()>(&mut state, &input(VirtualAction::p2_start));
         let ThemeEffect::Batch(effects) = effect else {
             panic!("expected batched start effect");
         };
@@ -1450,9 +1593,7 @@ mod tests {
         assert!(state.started_by_p2);
         assert!(matches!(
             &effects[0],
-            ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Audio(
-                deadsync_theme::AudioRequest::PlaySfx(path)
-            )) if *path == "assets/sounds/start.ogg"
+            ThemeEffect::UiCue(UiCue::Confirm)
         ));
         assert!(matches!(
             effects[1],
@@ -1472,7 +1613,7 @@ mod tests {
         );
         state.selected_index = OPTION_COUNT;
 
-        let ThemeEffect::Batch(effects) = handle_input(&mut state, &input(VirtualAction::p1_start))
+        let ThemeEffect::Batch(effects) = handle_input::<()>(&mut state, &input(VirtualAction::p1_start))
         else {
             panic!("expected batched shutdown effect");
         };
@@ -1625,7 +1766,7 @@ mod tests {
     fn title_menu_back_replays_intro_without_changing_exit_item() {
         let mut state = init();
         assert!(matches!(
-            handle_raw_key_event(
+            handle_raw_key_event::<()>(
                 &mut state,
                 &RawKeyboardEvent {
                     code: KeyCode::Escape,
@@ -1638,21 +1779,21 @@ mod tests {
             ThemeEffect::Navigate(Screen::Init)
         ));
         assert!(matches!(
-            handle_input(&mut state, &input(VirtualAction::p1_back)),
+            handle_input::<()>(&mut state, &input(VirtualAction::p1_back)),
             ThemeEffect::Navigate(Screen::Init)
         ));
 
         state.runtime_view.dedicated_three_key_nav = true;
-        let _ = handle_input(&mut state, &input(VirtualAction::p1_menu_left));
+        let _ = handle_input::<()>(&mut state, &input(VirtualAction::p1_menu_left));
         let ThemeEffect::Batch(effects) =
-            handle_input(&mut state, &input(VirtualAction::p1_menu_right))
+            handle_input::<()>(&mut state, &input(VirtualAction::p1_menu_right))
         else {
             panic!("expected three-key cancel batch");
         };
         assert!(matches!(effects[1], ThemeEffect::Navigate(Screen::Init)));
 
         state.selected_index = 3;
-        let ThemeEffect::Batch(effects) = handle_input(&mut state, &input(VirtualAction::p1_start))
+        let ThemeEffect::Batch(effects) = handle_input::<()>(&mut state, &input(VirtualAction::p1_start))
         else {
             panic!("expected batched exit effect");
         };
@@ -1668,7 +1809,7 @@ mod tests {
         let mut state = init();
 
         state.selected_index = 2;
-        let ThemeEffect::Batch(effects) = handle_input(&mut state, &input(VirtualAction::p1_start))
+        let ThemeEffect::Batch(effects) = handle_input::<()>(&mut state, &input(VirtualAction::p1_start))
         else {
             panic!("expected batched find-content effect");
         };
@@ -1679,7 +1820,7 @@ mod tests {
 
         let mut state = init();
         state.selected_index = 3;
-        let ThemeEffect::Batch(effects) = handle_input(&mut state, &input(VirtualAction::p1_start))
+        let ThemeEffect::Batch(effects) = handle_input::<()>(&mut state, &input(VirtualAction::p1_start))
         else {
             panic!("expected batched exit effect");
         };

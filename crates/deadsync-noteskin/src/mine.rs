@@ -1,9 +1,10 @@
+use deadlib_hash::Xxh64;
 #[cfg(test)]
-use image::Rgba;
-use image::RgbaImage;
-use smallvec::SmallVec;
-use std::{hash::Hasher, sync::LazyLock};
-use twox_hash::XxHash64;
+use deadlib_image::Rgba;
+use deadlib_image::RgbaImage;
+use deadlib_collection::SmallVec;
+use std::hash::Hasher;
+use std::sync::LazyLock;
 
 pub const MINE_GRADIENT_SAMPLES: usize = 64;
 pub const MINE_GRADIENT_FRAME_SIZE: u32 = 64;
@@ -148,15 +149,19 @@ fn mine_gradient_pixel(color: MineGradientColor, edge_alpha: f32) -> [u8; 4] {
 
 #[must_use]
 pub fn mine_gradient_texture_key(colors: &[[f32; 4]]) -> String {
-    let mut hasher = XxHash64::default();
-    hasher.write_u32(MINE_FILL_LAYERS as u32);
-    hasher.write_u32(MINE_GRADIENT_FRAME_SIZE);
-    hasher.write_u32(colors.len() as u32);
-    for color in colors {
-        for channel in color {
-            hasher.write_u32(channel.to_bits());
-        }
-    }
+    let mut hasher = Xxh64::default();
+    let header = [
+        MINE_FILL_LAYERS as u32,
+        MINE_GRADIENT_FRAME_SIZE,
+        colors.len() as u32,
+    ];
+    hasher.write(header.map(u32::to_ne_bytes).as_flattened());
+    // SAFETY: Arrays of f32 contain contiguous, fully initialized bytes. Their
+    // memory order is exactly the native-endian float bits used in the key.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(colors.as_ptr().cast::<u8>(), std::mem::size_of_val(colors))
+    };
+    hasher.write(bytes);
     format!("{MINE_GRADIENT_KEY_PREFIX}/{:016x}.png", hasher.finish())
 }
 
@@ -528,7 +533,7 @@ mod tests {
             MINE_GRADIENT_FRAME_SIZE * colors.len() as u32
         );
         assert_eq!(image.height(), MINE_GRADIENT_FRAME_SIZE);
-        assert_eq!(image.get_pixel(0, 0), &Rgba([0, 0, 0, 0]));
+        assert_eq!(image.get_pixel(0, 0), Rgba([0, 0, 0, 0]));
     }
 
     #[test]

@@ -84,6 +84,7 @@ pub(crate) struct ReceptorDrawRequest<'a, S> {
     pub reverse: bool,
     pub bop_zoom: f32,
     pub effect_zoom: f32,
+    pub spline_zoom: [f32; 3],
     pub confusion_rotation_deg: f32,
     pub elapsed: f32,
     pub beat: f32,
@@ -170,7 +171,10 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
         let size = [base_size[0] * draw.zoom[0], base_size[1] * draw.zoom[1]];
         let color = request.pulse_color;
         let alpha = color[3] * draw.tint[3] * request.receptor_alpha;
-        if draw.visible && alpha > f32::EPSILON && size[0] > f32::EPSILON && size[1] > f32::EPSILON
+        if draw.visible
+            && alpha > f32::EPSILON
+            && size[0] * request.field_zoom.signum() > f32::EPSILON
+            && size[1] * request.field_zoom.signum() > f32::EPSILON
         {
             let frame = slot.frame_index(request.elapsed, request.beat);
             let uv = slot.uv_for_frame_at(frame, request.elapsed);
@@ -179,6 +183,7 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
                 request.center,
                 draw.pos,
                 request.field_zoom * request.effect_zoom,
+                request.spline_zoom,
             );
             append_receptor_sprite(
                 draws,
@@ -191,6 +196,7 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
                     zoom: mirrored_zoom(
                         slot,
                         request.bop_zoom * idle_press_zoom * request.effect_zoom.signum(),
+                        request.spline_zoom,
                     ),
                     tint: [
                         color[0] * draw.tint[0],
@@ -237,7 +243,7 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
             base_size[0] * draw.zoom[0].max(0.0),
             base_size[1] * draw.zoom[1].max(0.0),
         ];
-        if size[0] <= f32::EPSILON || size[1] <= f32::EPSILON {
+        if size[0].abs() <= f32::EPSILON || size[1].abs() <= f32::EPSILON {
             return;
         }
         let frame = slot.frame_index(request.elapsed, request.beat);
@@ -256,9 +262,13 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
         } else {
             BlendMode::Alpha
         };
+        let mut model_draw = draw;
+        for (zoom, spline) in model_draw.zoom.iter_mut().zip(request.spline_zoom) {
+            *zoom *= spline;
+        }
         if let Some(mut mesh) = noteskin_model_flat_draw_cached(
             slot,
-            draw,
+            model_draw,
             request.center,
             size,
             uv,
@@ -267,6 +277,8 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
             blend,
             crate::style::HOLD_EXPLOSION_Z,
             model_cache,
+            None,
+            false,
         ) {
             if let Some(glow) = glow {
                 draws.push(FlatDraw::TexturedMesh(mesh.clone()));
@@ -282,7 +294,7 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
                     align: [0.5, 0.5],
                     center: request.center,
                     size,
-                    zoom: [1.0, 1.0],
+                    zoom: [request.spline_zoom[0], request.spline_zoom[1]],
                     tint: color,
                     rotation_x_deg: request.rotation_x_deg,
                     rotation_y_deg: request.rotation_y_deg,
@@ -319,7 +331,10 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
                 base_size[0] * zoom * draw.zoom[0],
                 base_size[1] * zoom * draw.zoom[1],
             ];
-            if draw.visible && size[0] > f32::EPSILON && size[1] > f32::EPSILON {
+            if draw.visible
+                && size[0] * request.field_zoom.signum() > f32::EPSILON
+                && size[1] * request.field_zoom.signum() > f32::EPSILON
+            {
                 let frame = slot.frame_index(request.elapsed, request.beat);
                 let uv = slot.uv_for_frame_at(frame, request.elapsed);
                 let center = draw_center(
@@ -327,6 +342,7 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
                     request.center,
                     draw.pos,
                     request.field_zoom * request.effect_zoom,
+                    request.spline_zoom,
                 );
                 append_receptor_sprite(
                     draws,
@@ -336,7 +352,8 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
                         align: [0.5, reverse.vert_align.unwrap_or(draw.vert_align)],
                         center,
                         size,
-                        zoom: mirrored_zoom(slot, request.bop_zoom * request.effect_zoom.signum()),
+                        zoom: mirrored_zoom(slot, request.bop_zoom * request.effect_zoom.signum(),
+                            request.spline_zoom),
                         tint: [
                             draw.tint[0],
                             draw.tint[1],
@@ -405,7 +422,11 @@ fn compose_receptor_overlay<S, F>(
     let base_size = effect_size(slot, request.field_zoom, request.effect_zoom);
     let size = [base_size[0] * draw.zoom[0], base_size[1] * draw.zoom[1]];
     let alpha = opacity * draw.tint[3] * request.receptor_alpha;
-    if draw.visible && alpha > f32::EPSILON && size[0] > f32::EPSILON && size[1] > f32::EPSILON {
+    if draw.visible
+        && alpha > f32::EPSILON
+        && size[0] * request.field_zoom.signum() > f32::EPSILON
+        && size[1] * request.field_zoom.signum() > f32::EPSILON
+    {
         let frame = slot.frame_index(request.elapsed, request.beat);
         let uv = slot.uv_for_frame_at(frame, request.elapsed);
         let center = draw_center(
@@ -413,6 +434,7 @@ fn compose_receptor_overlay<S, F>(
             request.center,
             draw.pos,
             request.field_zoom * request.effect_zoom,
+            request.spline_zoom,
         );
         append_receptor_sprite(
             draws,
@@ -425,6 +447,7 @@ fn compose_receptor_overlay<S, F>(
                 zoom: mirrored_zoom(
                     slot,
                     request.bop_zoom * press_zoom * request.effect_zoom.signum(),
+                    request.spline_zoom,
                 ),
                 tint: [draw.tint[0], draw.tint[1], draw.tint[2], alpha],
                 rotation_x_deg: request.rotation_x_deg,
@@ -444,9 +467,11 @@ fn compose_receptor_overlay<S, F>(
 
 fn effect_size<S: NoteskinSlot>(slot: &S, field_zoom: f32, effect_zoom: f32) -> [f32; 2] {
     let size = slot.logical_size();
+    // Effect inversion has its own rotation/UV handling below. Mini is the
+    // parent scale and must retain its sign in the geometry, including Models.
     [
-        (size[0] * field_zoom * effect_zoom).abs(),
-        (size[1] * field_zoom * effect_zoom).abs(),
+        (size[0] * field_zoom * effect_zoom).abs() * field_zoom.signum(),
+        (size[1] * field_zoom * effect_zoom).abs() * field_zoom.signum(),
     ]
 }
 
@@ -455,27 +480,22 @@ fn draw_center<S: NoteskinSlot>(
     center: [f32; 2],
     position: [f32; 3],
     scale: f32,
+    spline_zoom: [f32; 3],
 ) -> [f32; 2] {
     let [sin_r, cos_r] = slot.base_rot_sin_cos();
+    let x = position[0] * scale * spline_zoom[0];
+    let y = position[1] * scale * spline_zoom[1];
     let offset = [
-        (position[1] * scale).mul_add(-sin_r, position[0] * scale * cos_r),
-        (position[1] * scale).mul_add(cos_r, position[0] * scale * sin_r),
+        y.mul_add(-sin_r, x * cos_r),
+        y.mul_add(cos_r, x * sin_r),
     ];
     [center[0] + offset[0], center[1] + offset[1]]
 }
 
-fn mirrored_zoom<S: NoteskinSlot>(slot: &S, zoom: f32) -> [f32; 2] {
+fn mirrored_zoom<S: NoteskinSlot>(slot: &S, zoom: f32, spline_zoom: [f32; 3]) -> [f32; 2] {
     [
-        if slot.sprite_def().mirror_h {
-            -zoom
-        } else {
-            zoom
-        },
-        if slot.sprite_def().mirror_v {
-            -zoom
-        } else {
-            zoom
-        },
+        spline_zoom[0] * if slot.sprite_def().mirror_h { -zoom } else { zoom },
+        spline_zoom[1] * if slot.sprite_def().mirror_v { -zoom } else { zoom },
     ]
 }
 
@@ -488,16 +508,18 @@ fn append_receptor_sprite<S, F>(
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
-    let size = [
+    let signed_size = [
         draw.size[0] * draw.zoom[0].abs(),
         draw.size[1] * draw.zoom[1].abs(),
     ];
+    let size = signed_size.map(f32::abs);
     let offset = [
-        (0.5 - draw.align[0]) * size[0],
-        (0.5 - draw.align[1]) * size[1],
+        (0.5 - draw.align[0]) * signed_size[0],
+        (0.5 - draw.align[1]) * signed_size[1],
     ];
     let (sin, cos) = draw.rotation_z_deg.to_radians().sin_cos();
     draws.push(FlatDraw::Sprite(FlatSprite {
+        vertex_color_encoding: Default::default(),
         center: [
             draw.center[0] + cos * offset[0] - sin * offset[1],
             draw.center[1] + sin * offset[0] + cos * offset[1],
@@ -508,8 +530,8 @@ fn append_receptor_sprite<S, F>(
         tint: draw.tint,
         glow: [1.0, 1.0, 1.0, 0.0],
         uv_rect: draw.uv,
-        flip_x: draw.zoom[0] < 0.0,
-        flip_y: draw.zoom[1] < 0.0,
+        flip_x: (draw.zoom[0] < 0.0) ^ (signed_size[0] < 0.0),
+        flip_y: (draw.zoom[1] < 0.0) ^ (signed_size[1] < 0.0),
         fade: [0.0; 4],
         blend: draw.blend,
         rot_x_deg: draw.rotation_x_deg,
@@ -665,6 +687,7 @@ mod tests {
             reverse: false,
             bop_zoom: 1.0,
             effect_zoom: 1.0,
+            spline_zoom: [1.0; 3],
             confusion_rotation_deg: 0.0,
             elapsed: 2.0,
             beat: 3.0,
@@ -999,8 +1022,8 @@ mod tests {
                 let FlatDraw::Sprite(sprite) = draw else {
                     panic!("receptor sprite");
                 };
-                let tip = glam::Mat2::from_angle(sprite.rot_z_deg.to_radians()) * glam::Vec2::NEG_Y;
-                assert!((tip - glam::Vec2::from(expected)).length() < 1e-6);
+                let tip = deadlib_math::Mat2::from_angle(sprite.rot_z_deg.to_radians()) * deadlib_math::Vec2::NEG_Y;
+                assert!((tip - deadlib_math::Vec2::from(expected)).length() < 1e-6);
             }
         }
     }
@@ -1138,6 +1161,38 @@ mod tests {
         assert_eq!(*blend, BlendMode::Alpha);
         assert_eq!(*rot_y_deg, 7.0);
         assert_eq!(*rot_z_deg, -102.0);
+    }
+
+    #[test]
+    fn receptor_and_hold_geometry_preserve_small_signed_mini_scale() {
+        let target = TestSlot::sprite("target");
+        let hold = TestSlot::model("hold");
+        let pulse = pulse();
+        for zoom in [0.0, 0.005, -0.005] {
+            let mut request = request(Some(&target), Some(&hold), &pulse);
+            request.field_zoom = zoom;
+            let mut draws = Vec::new();
+            compose_receptor_draws(
+                &mut draws,
+                &mut ModelMeshCache::default(),
+                request,
+                || None,
+                &texture_source,
+            );
+            if zoom == 0.0 {
+                assert!(draws.is_empty(), "collapsed feedback keeps zero-area culling");
+                continue;
+            }
+            let [FlatDraw::Sprite(receptor), FlatDraw::TexturedMesh(held)] = draws.as_slice() else {
+                panic!("one receptor and one retained hold Model expected: {draws:?}")
+            };
+            assert_eq!(receptor.center, [10.0, 20.0]);
+            assert_eq!(receptor.size, [64.0 * zoom.abs(); 2]);
+            assert_eq!((receptor.flip_x, receptor.flip_y), (zoom < 0.0, zoom < 0.0));
+            let basis = held.local_transform.transform_vector3(deadlib_math::Vec3::new(1.0, 2.0, 3.0));
+            let expected = deadlib_math::Vec3::new(zoom, -2.0 * zoom, 3.0 * zoom);
+            assert!((basis - expected).abs().max_element() < 0.000001);
+        }
     }
 
     #[test]

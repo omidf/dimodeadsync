@@ -1,14 +1,17 @@
 //! Shell policy and adapters for cabinet and `StepManiaX` lighting.
 
+pub(crate) mod cabinet_chart;
+
 use std::sync::Arc;
 
+use self::cabinet_chart::{CabinetLightPlan, cabinet_light_chart_from_loaded};
 use crate::smx_config::smx_options_light_preview_active;
+use crate::song_loading;
 use deadsync_config::options::SmxPackName;
-use deadsync_gameplay::{GameplayProfileData, GameplayRuntimeState};
+use deadsync_core::note::NoteType;
+use deadsync_gameplay::{GameplayProfileData, GameplayRuntimeState, active_hold_is_engaged};
 use deadsync_input::VirtualAction;
-use deadsync_lights::cabinet_chart::{
-    CabinetLightEvent, CabinetLightPlan, GameplayLightChartKey, cabinet_light_chart_from_loaded,
-};
+use deadsync_lights::cabinet_chart::{CabinetLightEvent, GameplayLightChartKey};
 use deadsync_lights::{
     ButtonLight, CabinetLight, DriverKind, HideFlags, Mode, Player, ScreenLightContext,
     State as LightState,
@@ -16,15 +19,18 @@ use deadsync_lights::{
 use deadsync_profile::{
     HideLightType, PlayStyle, PlayerSide, physical_player_slot_for_chart_pad, player_side_index,
 };
+use deadsync_profile_gameplay::results::EvaluationStage;
+use deadsync_rules::judgment::JudgeGrade;
+use deadsync_rules::note::{HoldResult, Note};
 use deadsync_score::Grade;
-use deadsync_simfile::app_runtime as song_loading;
 use deadsync_smx::gameplay_driver as smx_driver;
-use deadsync_smx::gifs::FullPadAnim;
-use deadsync_smx::panel_fx::JudgementGifs;
+use deadsync_smx::gifs::{FullPadAnim, difficulty_tag};
+use deadsync_smx::panel_fx::{
+    HoldLightEffect, HoldLightJudgment, JudgementGifs, TapLightEffect, TapLightJudgment,
+};
 use deadsync_smx::panels::{Clock, PADS};
 use deadsync_theme::views::LightsTestView;
-use deadsync_theme_simply_love::screens::SimplyLoveScreen as Screen;
-use deadsync_theme_simply_love::views::ScoreInfo;
+use deadsync_theme::Screen as Screen;
 
 pub fn lights_test_view(state: LightState, mode: Mode) -> LightsTestView {
     let cabinet = [
@@ -70,6 +76,13 @@ pub fn load_cabinet_light_chart(
         global_offset_seconds,
         pack_sync_offset_seconds,
     ))
+}
+
+pub(crate) fn gameplay_pad_light_column(note: &Note) -> Option<usize> {
+    (note.can_be_judged
+        && !note.is_fake
+        && matches!(note.note_type, NoteType::Tap | NoteType::Hold | NoteType::Roll))
+    .then_some(note.column)
 }
 
 /// Translate screen identity into the lighting mode understood by the hardware layer.
@@ -162,23 +175,21 @@ impl SmxResultContext {
     }
 }
 
-pub fn smx_result_context(screen: Screen, score_info: &[Option<ScoreInfo>; 2]) -> SmxResultContext {
+pub fn smx_result_context(screen: Screen, stage: Option<&EvaluationStage>) -> SmxResultContext {
     if !matches!(
         screen,
         Screen::Evaluation | Screen::EvaluationSummary | Screen::Initials
     ) {
         return SmxResultContext::default();
     }
-    score_info
-        .iter()
-        .flatten()
-        .map(|score| SmxResultContext {
-            grade: Some(score.grade),
-            difficulty: Some(deadsync_theme_simply_love::color::difficulty_gif_tag(
-                &score.chart.difficulty,
-            )),
+    stage
+        .into_iter()
+        .flat_map(EvaluationStage::players)
+        .min_by_key(|player| player.grade.to_sprite_state())
+        .map(|player| SmxResultContext {
+            grade: Some(player.grade),
+            difficulty: Some(difficulty_tag(&player.chart.difficulty)),
         })
-        .min_by_key(|context| context.grade_sprite_state())
         .unwrap_or_default()
 }
 
@@ -254,7 +265,7 @@ pub fn smx_pad_gif_frame_plan(
     enabled: bool,
     smx_input: bool,
     smx_config_view: bool,
-    score_info: &[Option<ScoreInfo>; 2],
+    stage: Option<&EvaluationStage>,
 ) -> SmxPadGifFramePlan {
     let assignment_preview = smx_options_light_preview_active(screen, smx_input, smx_config_view);
     let role = smx_background_role(screen, enabled, assignment_preview);
@@ -262,7 +273,7 @@ pub fn smx_pad_gif_frame_plan(
         assignment_preview,
         role,
         current_song_needed: role.is_some(),
-        result_context: smx_result_context(screen, score_info),
+        result_context: smx_result_context(screen, stage),
         beat_locked: enabled && matches!(screen, Screen::SelectMusic),
     }
 }
@@ -279,7 +290,9 @@ pub const fn operator_menu_button_route(
     pressed: bool,
     action: VirtualAction,
 ) -> OperatorMenuButtonRoute {
-    if !pressed || !deadsync_lights::operator_menu_action(action) {
+    if !pressed
+        || !matches!(action, VirtualAction::p1_operator | VirtualAction::p2_operator)
+    {
         return OperatorMenuButtonRoute::Ignore;
     }
     if deadsync_lights::screen_allows_operator_menu_button(screen_light_context(screen)) {
@@ -304,14 +317,47 @@ pub enum LightInputRoute {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ButtonSource {
+    Pad(Player, ButtonLight),
+    Menu(Player, ButtonLight),
+}
+
+#[must_use]
+const fn button_source_from_action(action: VirtualAction) -> Option<ButtonSource> {
+    match action {
+        VirtualAction::p1_left => Some(ButtonSource::Pad(Player::P1, ButtonLight::Left)),
+        VirtualAction::p1_down => Some(ButtonSource::Pad(Player::P1, ButtonLight::Down)),
+        VirtualAction::p1_up => Some(ButtonSource::Pad(Player::P1, ButtonLight::Up)),
+        VirtualAction::p1_right => Some(ButtonSource::Pad(Player::P1, ButtonLight::Right)),
+        VirtualAction::p1_menu_left => Some(ButtonSource::Menu(Player::P1, ButtonLight::Left)),
+        VirtualAction::p1_menu_down => Some(ButtonSource::Menu(Player::P1, ButtonLight::Down)),
+        VirtualAction::p1_menu_up => Some(ButtonSource::Menu(Player::P1, ButtonLight::Up)),
+        VirtualAction::p1_menu_right => Some(ButtonSource::Menu(Player::P1, ButtonLight::Right)),
+        VirtualAction::p1_start => Some(ButtonSource::Menu(Player::P1, ButtonLight::Start)),
+        VirtualAction::p1_select => Some(ButtonSource::Menu(Player::P1, ButtonLight::Select)),
+        VirtualAction::p2_left => Some(ButtonSource::Pad(Player::P2, ButtonLight::Left)),
+        VirtualAction::p2_down => Some(ButtonSource::Pad(Player::P2, ButtonLight::Down)),
+        VirtualAction::p2_up => Some(ButtonSource::Pad(Player::P2, ButtonLight::Up)),
+        VirtualAction::p2_right => Some(ButtonSource::Pad(Player::P2, ButtonLight::Right)),
+        VirtualAction::p2_menu_left => Some(ButtonSource::Menu(Player::P2, ButtonLight::Left)),
+        VirtualAction::p2_menu_down => Some(ButtonSource::Menu(Player::P2, ButtonLight::Down)),
+        VirtualAction::p2_menu_up => Some(ButtonSource::Menu(Player::P2, ButtonLight::Up)),
+        VirtualAction::p2_menu_right => Some(ButtonSource::Menu(Player::P2, ButtonLight::Right)),
+        VirtualAction::p2_start => Some(ButtonSource::Menu(Player::P2, ButtonLight::Start)),
+        VirtualAction::p2_select => Some(ButtonSource::Menu(Player::P2, ButtonLight::Select)),
+        _ => None,
+    }
+}
+
 pub const fn light_input_route(action: VirtualAction, pressed: bool) -> LightInputRoute {
-    match deadsync_lights::button_source_from_action(action) {
-        Some(deadsync_lights::ButtonSource::Pad(player, button)) => LightInputRoute::Pad {
+    match button_source_from_action(action) {
+        Some(ButtonSource::Pad(player, button)) => LightInputRoute::Pad {
             player,
             button,
             pressed,
         },
-        Some(deadsync_lights::ButtonSource::Menu(player, button)) => LightInputRoute::Menu {
+        Some(ButtonSource::Menu(player, button)) => LightInputRoute::Menu {
             player,
             button,
             pressed,
@@ -407,8 +453,28 @@ impl SmxPanelDriver {
     ) where
         Profile: GameplayProfileData,
     {
-        self.inner
-            .update(state, smx_slot_for_gameplay(state, play_style, player_side));
+        self.inner.update(
+            state.notes().as_ptr() as usize,
+            state.cols_per_player(),
+            state.num_players(),
+            smx_slot_for_gameplay(state, play_style, player_side),
+            |col| smx_driver::LaneLightState {
+                pressed: state.lane_is_pressed(col),
+                tap_judgment: state.last_tap_judgment(col).map(|judged| TapLightJudgment {
+                    effect: smx_tap_light_effect(judged.grade, judged.blue_fantastic),
+                    at_screen_s: judged.at_screen_s,
+                }),
+                engaged_hold: state
+                    .active_hold(col)
+                    .filter(|hold| active_hold_is_engaged(hold))
+                    .map(|hold| hold.note_type),
+                hold_judgment: state.hold_judgment(col).map(|judged| HoldLightJudgment {
+                    effect: smx_hold_light_effect(judged.result),
+                    at_screen_s: judged.started_at_screen_s,
+                }),
+                mine_at_screen_s: state.mine_started_at_screen_s(col),
+            },
+        );
     }
 
     pub fn deactivate(&mut self) {
@@ -444,6 +510,26 @@ impl SmxPanelDriver {
     }
 }
 
+const fn smx_tap_light_effect(grade: JudgeGrade, blue_fantastic: bool) -> TapLightEffect {
+    match grade {
+        JudgeGrade::Fantastic if blue_fantastic => TapLightEffect::FantasticBlue,
+        JudgeGrade::Fantastic => TapLightEffect::FantasticWhite,
+        JudgeGrade::Excellent => TapLightEffect::Excellent,
+        JudgeGrade::Great => TapLightEffect::Great,
+        JudgeGrade::Decent => TapLightEffect::Decent,
+        JudgeGrade::WayOff => TapLightEffect::WayOff,
+        JudgeGrade::Miss => TapLightEffect::Miss,
+    }
+}
+
+const fn smx_hold_light_effect(result: HoldResult) -> Option<HoldLightEffect> {
+    match result {
+        HoldResult::Held => Some(HoldLightEffect::Ok),
+        HoldResult::LetGo => Some(HoldLightEffect::Bad),
+        HoldResult::Missed => None,
+    }
+}
+
 fn smx_slot_for_gameplay<Profile, OverlayActor, CapturedActor, StateDelta>(
     state: &GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta>,
     play_style: PlayStyle,
@@ -461,6 +547,58 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gameplay_judgments_select_smx_light_effects() {
+        for (grade, blue, expected) in [
+            (JudgeGrade::Fantastic, true, TapLightEffect::FantasticBlue),
+            (JudgeGrade::Fantastic, false, TapLightEffect::FantasticWhite),
+            (JudgeGrade::Excellent, true, TapLightEffect::Excellent),
+            (JudgeGrade::Great, false, TapLightEffect::Great),
+            (JudgeGrade::Decent, false, TapLightEffect::Decent),
+            (JudgeGrade::WayOff, false, TapLightEffect::WayOff),
+            (JudgeGrade::Miss, false, TapLightEffect::Miss),
+        ] {
+            assert_eq!(smx_tap_light_effect(grade, blue), expected);
+        }
+        assert_eq!(
+            smx_hold_light_effect(HoldResult::Held),
+            Some(HoldLightEffect::Ok),
+        );
+        assert_eq!(
+            smx_hold_light_effect(HoldResult::LetGo),
+            Some(HoldLightEffect::Bad),
+        );
+        assert_eq!(smx_hold_light_effect(HoldResult::Missed), None);
+    }
+
+    #[test]
+    fn pad_lights_use_judged_visible_step_notes() {
+        for (note_type, can_be_judged, is_fake, expected) in [
+            (NoteType::Tap, true, false, Some(5)),
+            (NoteType::Hold, true, false, Some(5)),
+            (NoteType::Roll, true, false, Some(5)),
+            (NoteType::Mine, true, false, None),
+            (NoteType::Tap, false, false, None),
+            (NoteType::Tap, true, true, None),
+        ] {
+            let note = Note {
+                participant: None,
+                beat: 0.0,
+                quantization_idx: 0,
+                column: 5,
+                note_type,
+                row_index: 0,
+                result: None,
+                early_result: None,
+                hold: None,
+                mine_result: None,
+                is_fake,
+                can_be_judged,
+            };
+            assert_eq!(gameplay_pad_light_column(&note), expected);
+        }
+    }
 
     #[test]
     fn screen_policy_covers_gameplay_results_and_operator_modes() {
@@ -572,13 +710,12 @@ mod tests {
 
     #[test]
     fn smx_pad_gif_plan_suppresses_assignment_preview_backgrounds() {
-        let score_info = [None, None];
-        let select = smx_pad_gif_frame_plan(Screen::SelectMusic, true, true, false, &score_info);
+        let select = smx_pad_gif_frame_plan(Screen::SelectMusic, true, true, false, None);
         assert_eq!(select.role, Some("song_select"));
         assert!(select.current_song_needed);
         assert!(select.beat_locked);
 
-        let options = smx_pad_gif_frame_plan(Screen::Options, true, true, true, &score_info);
+        let options = smx_pad_gif_frame_plan(Screen::Options, true, true, true, None);
         assert!(options.assignment_preview);
         assert_eq!(options.role, None);
         assert!(!options.current_song_needed);
@@ -589,6 +726,10 @@ mod tests {
     fn operator_menu_button_policy_consumes_locked_screens() {
         assert_eq!(
             operator_menu_button_route(Screen::Menu, true, VirtualAction::p1_operator),
+            OperatorMenuButtonRoute::NavigateOptions,
+        );
+        assert_eq!(
+            operator_menu_button_route(Screen::Menu, true, VirtualAction::p2_operator),
             OperatorMenuButtonRoute::NavigateOptions,
         );
         assert_eq!(
@@ -616,12 +757,24 @@ mod tests {
             },
         );
         assert_eq!(
+            light_input_route(VirtualAction::p1_start, true),
+            LightInputRoute::Menu {
+                player: Player::P1,
+                button: ButtonLight::Start,
+                pressed: true,
+            },
+        );
+        assert_eq!(
             light_input_route(VirtualAction::p2_menu_right, false),
             LightInputRoute::Menu {
                 player: Player::P2,
                 button: ButtonLight::Right,
                 pressed: false,
             },
+        );
+        assert_eq!(
+            light_input_route(VirtualAction::p1_operator, true),
+            LightInputRoute::Ignore,
         );
         assert_eq!(
             light_input_route(VirtualAction::system_fast_forward, true),
@@ -652,11 +805,11 @@ mod tests {
     #[test]
     fn empty_result_context_has_no_grade_or_difficulty() {
         assert_eq!(
-            smx_result_context(Screen::Evaluation, &[None, None]),
+            smx_result_context(Screen::Evaluation, None),
             SmxResultContext::default(),
         );
         assert_eq!(
-            smx_result_context(Screen::Gameplay, &[None, None]),
+            smx_result_context(Screen::Gameplay, None),
             SmxResultContext::default(),
         );
     }

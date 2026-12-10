@@ -8,8 +8,7 @@
 //! without re-downloading the (~14 KB) JSON payload, and it returns a typed
 //! [`FetchOutcome`] that distinguishes a fresh response from a 304.
 
-use semver::Version;
-use serde::Deserialize;
+use deadsync_version::Version;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
@@ -34,7 +33,9 @@ pub mod cli;
 pub mod download;
 pub mod ffmpeg;
 pub mod state;
-pub mod workshop;
+
+mod wire;
+pub use wire::{ReleaseAsset, ReleaseInfo, parse_release_json, parse_releases_json};
 
 #[cfg(windows)]
 pub mod apply_windows;
@@ -145,27 +146,6 @@ pub fn download_agent() -> ureq::Agent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReleaseAsset {
-    pub name: String,
-    pub browser_download_url: String,
-    pub size: u64,
-    /// Optional GitHub-supplied digest (e.g. `"sha256:abcdef..."`) captured
-    /// from the release API.  Surfaced in the confirm overlay so users can
-    /// see what the binary will be verified against.
-    pub digest: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReleaseInfo {
-    pub tag: String,
-    pub version: Version,
-    pub html_url: String,
-    pub body: String,
-    pub published_at: Option<String>,
-    pub assets: Vec<ReleaseAsset>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateState {
     /// The build is on or ahead of the latest published release.
     UpToDate,
@@ -260,92 +240,6 @@ pub fn sync_dir(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 pub const fn sync_dir(_path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
-}
-
-/* ---------- raw JSON shape ---------- */
-
-#[derive(Deserialize)]
-struct RawRelease {
-    tag_name: String,
-    html_url: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    published_at: Option<String>,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<RawAsset>,
-}
-
-#[derive(Deserialize)]
-struct RawAsset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
-    #[serde(default)]
-    digest: Option<String>,
-}
-
-/// Convert a deserialized [`RawRelease`] into a [`ReleaseInfo`],
-/// returning `None` when the tag is not valid semver.  Shared by the
-/// single-release and list parsers so they agree on field mapping.
-fn release_info_from_raw(raw: RawRelease) -> Option<ReleaseInfo> {
-    let version = deadsync_version::parse_release_tag(&raw.tag_name)?;
-    let assets = raw
-        .assets
-        .into_iter()
-        .map(|a| ReleaseAsset {
-            name: a.name,
-            browser_download_url: a.browser_download_url,
-            size: a.size,
-            digest: a.digest,
-        })
-        .collect();
-    Some(ReleaseInfo {
-        tag: raw.tag_name,
-        version,
-        html_url: raw.html_url,
-        body: raw.body,
-        published_at: raw.published_at,
-        assets,
-    })
-}
-
-/// Parse a GitHub Releases JSON payload into [`ReleaseInfo`].
-///
-/// Unknown tags (those that don't parse as semver) cause this to return
-/// `Err(UpdaterError::Parse(..))` rather than silently dropping the result,
-/// because the alternative (treating an unparseable tag as "up to date")
-/// would mask CI mistakes.
-pub fn parse_release_json(bytes: &[u8]) -> Result<ReleaseInfo, UpdaterError> {
-    let raw: RawRelease =
-        serde_json::from_slice(bytes).map_err(|err| UpdaterError::Parse(err.to_string()))?;
-    let tag = raw.tag_name.clone();
-    release_info_from_raw(raw)
-        .ok_or_else(|| UpdaterError::Parse(format!("tag '{tag}' is not valid semver")))
-}
-
-/// Parse a GitHub *list* releases JSON payload (a JSON array) into
-/// [`ReleaseInfo`]s.
-///
-/// Unlike [`parse_release_json`], this is lenient: draft releases,
-/// prereleases, and entries whose tag isn't valid semver are silently
-/// dropped rather than failing the whole parse.  The rollback picker
-/// only ever offers stable, parseable versions, so a single odd tag in
-/// the feed must not break the list.  The returned order matches the
-/// server's (newest first); callers sort/filter as needed.
-pub fn parse_releases_json(bytes: &[u8]) -> Result<Vec<ReleaseInfo>, UpdaterError> {
-    let raw: Vec<RawRelease> =
-        serde_json::from_slice(bytes).map_err(|err| UpdaterError::Parse(err.to_string()))?;
-    let infos = raw
-        .into_iter()
-        .filter(|r| !r.draft && !r.prerelease)
-        .filter_map(release_info_from_raw)
-        .collect();
-    Ok(infos)
 }
 
 /// From a list of releases, pick the rollback candidates for `target`
@@ -547,9 +441,8 @@ pub const fn apply_supported_for_host() -> bool {
 
 /// Fetch the latest release from GitHub.
 ///
-/// `agent` is taken by reference so callers can plug in a configured ureq
-/// agent (we use the shared one from `deadsync-net` in production but
-/// tests can construct a no-network agent if needed).
+/// Callers can pass the updater's shared check agent or supply a configured
+/// ureq agent for tests.
 ///
 /// Pass `etag = Some(prev)` to enable conditional requests; the server
 /// returns 304 when the release hasn't changed and we avoid re-parsing.
@@ -765,6 +658,23 @@ mod tests {
         // must surface a parse error rather than panicking.
         assert!(matches!(
             parse_releases_json(FIXTURE),
+            Err(UpdaterError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn parse_releases_preserves_invalid_asset_diagnostics() {
+        let payload = br#"[{"tag_name":"1.2.3","html_url":"https://example.com","assets":[null]}]"#;
+        let Err(UpdaterError::Parse(reason)) = parse_releases_json(payload) else {
+            panic!("expected a release parsing error");
+        };
+        assert_eq!(
+            reason,
+            "invalid type: null, expected struct RawAsset at line 1 column 68"
+        );
+        let discarded = br#"[{"tag_name":"1.2.3","html_url":"https://example.com","draft":true,"assets":[{}]}]"#;
+        assert!(matches!(
+            parse_releases_json(discarded),
             Err(UpdaterError::Parse(_))
         ));
     }

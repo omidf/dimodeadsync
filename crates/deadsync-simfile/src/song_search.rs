@@ -120,7 +120,7 @@ fn parse_song_search_filter(input: &str) -> SongSearchFilter {
     let bytes = input.as_bytes();
     let mut scan = 0;
     let mut start = 0;
-    while let Some(relative) = memchr::memchr(b'[', &bytes[scan..]) {
+    while let Some(relative) = deadlib_text::bytes::find(b'[', &bytes[scan..]) {
         let open = scan + relative;
         let tail = &bytes[open + 1..];
         let digits = tail
@@ -240,48 +240,7 @@ pub fn song_passes_search_filters(
 
 #[inline]
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
-    let needle = needle.as_bytes();
-    if needle.is_empty() {
-        return true;
-    }
-    if haystack.len() < 32 {
-        return haystack
-            .as_bytes()
-            .windows(needle.len())
-            .any(|window| window.eq_ignore_ascii_case(needle));
-    }
-    let Some(prefix) = haystack.as_bytes().get(..needle.len()) else {
-        return false;
-    };
-    if prefix.eq_ignore_ascii_case(needle) {
-        return true;
-    }
-    contains_ignore_ascii_case_long(haystack.as_bytes(), needle)
-}
-// Sparse candidates use vectorized byte searches. Dense candidates retain
-// the scalar scan after four misses; keep this loop out of small callers.
-#[inline(never)]
-fn contains_ignore_ascii_case_long(haystack: &[u8], needle: &[u8]) -> bool {
-    let last_start = haystack.len() - needle.len();
-    let lower = needle[0].to_ascii_lowercase();
-    let upper = needle[0].to_ascii_uppercase();
-    let mut start = 1;
-    for _ in 0..4 {
-        if start > last_start {
-            return false;
-        }
-        let Some(offset) = memchr::memchr2(lower, upper, &haystack[start..=last_start]) else {
-            return false;
-        };
-        start += offset;
-        if haystack[start + 1..start + needle.len()].eq_ignore_ascii_case(&needle[1..]) {
-            return true;
-        }
-        start += 1;
-    }
-    haystack[start..]
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    deadlib_text::contains_ignore_ascii_case(haystack.as_bytes(), needle.as_bytes())
 }
 
 #[inline]
@@ -505,7 +464,6 @@ pub fn build_song_search_candidates<'a>(
 #[cfg(test)]
 mod tests {
 
-
     #[test]
     fn title_search_preserves_partial_and_whitespace_transliteration_fallbacks() {
         for (left, right, needle, matches) in [
@@ -661,6 +619,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: Vec::new(),
@@ -669,6 +628,7 @@ mod tests {
 
     fn test_chart(chart_type: &str) -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: chart_type.to_string(),
             difficulty: "Challenge".to_string(),
             description: String::new(),

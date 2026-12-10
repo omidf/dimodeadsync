@@ -15,6 +15,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+#[path = "../support/song_lua_broadcast_json.rs"]
+mod broadcast_json;
+use broadcast_json::params as legacy_params;
+
+#[path = "../support/native_json_reference.rs"]
+mod native_json_reference;
+
 #[path = "interactive.rs"]
 mod interactive;
 
@@ -124,53 +131,61 @@ thread_local! {
     };
 }
 
-impl log::Log for CallLog {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        (metadata.target() == "deadsync_song_lua::trace"
-            || metadata.level() == log::Level::Warn
-                && metadata.target().starts_with("deadsync_song_lua::"))
+impl deadlib_log::Log for CallLog {
+    fn enabled(&self, level: deadlib_log::Level, target: &str) -> bool {
+        (target == "deadsync_song_lua::trace"
+            || level == deadlib_log::Level::Warn
+                && target.starts_with("deadsync_song_lua::"))
             && CALL_EVENTS.try_with(|capture| capture.borrow().limit > 0).unwrap_or(false)
     }
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
+    fn log(&self, record: deadlib_log::Record<'_>) {
+        if !self.enabled(record.level, record.target) {
             return;
         }
         // Keep the real preparation error visible when the shared-session
         // fallback cannot retain a scene. Warnings are diagnostic output,
         // never command observations or new comparison requirements.
-        if record.level() == log::Level::Warn {
-            eprintln!("{}: {}", record.target(), record.args());
+        if record.level == deadlib_log::Level::Warn {
+            eprintln!("{}: {}", record.target, record.args);
             return;
         }
-        record_call_event(serde_json::from_str(&record.args().to_string())
+        record_call_event(serde_json::from_str(&record.args.to_string())
             .unwrap_or_else(|error| json!({"kind":"trace-error","error":error.to_string()})));
     }
     fn flush(&self) {}
 }
 
-fn record_call_event(event: Value) {
+fn record_event_with(event: impl FnOnce() -> Value) {
     CALL_EVENTS.with_borrow_mut(|capture| {
         if capture.events.len() >= capture.limit {
             capture.dropped += 1;
         } else {
-            capture.events.push(event);
+            capture.events.push(event());
         }
     });
+}
+
+fn record_call_event(event: Value) {
+    record_event_with(|| event);
+}
+
+fn record_native_call_event(event: deadlib_serialize::json::OrderedValue<'static>) {
+    record_event_with(|| native_json_reference::reference_json(event));
 }
 
 fn start_call_log(limit: usize) -> Result<(), String> {
     if limit == 0 { return Err("call trace capacity must be positive".into()); }
     static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
     INSTALLED
-        .get_or_init(|| log::set_logger(&CALL_LOG).map_err(|error| error.to_string()))
+        .get_or_init(|| deadlib_log::set_logger(&CALL_LOG).map_err(|error| error.to_string()))
         .clone()?;
     CALL_EVENTS.with_borrow_mut(|capture| {
         capture.events.clear();
         capture.dropped = 0;
         capture.limit = limit;
     });
-    log::set_max_level(log::LevelFilter::Trace);
-    deadsync_song_lua::trace_capture::set_sink(Some(record_call_event));
+    deadlib_log::set_max_level(deadlib_log::LevelFilter::Trace);
+    deadsync_song_lua::trace_capture::set_sink(Some(record_native_call_event));
     Ok(())
 }
 
@@ -502,6 +517,25 @@ fn coverage(trace: &Value, scope: Scope, calls: &Value, replayed: usize, total: 
     if trace["capabilities"]["native_constructor_queries"] != true {
         pending.push("native constructor query results are not captured".to_owned());
     }
+    if trace["capabilities"]["native_gameplay_clock_inputs"] != true {
+        pending.push("gameplay/alive/steps clock comparisons require independent native gameplay timer inputs".to_owned());
+    }
+    let mut missing_stage_getters = BTreeSet::new();
+    for sample in trace["stage_samples"].as_array().into_iter().flatten().filter(|sample|
+        matches!(sample["phase"].as_str(), Some("screen-active" | "progress" | "screen-end" | "gameplay-exit")))
+    {
+        if sample.get("gameplay_seconds").is_none() { missing_stage_getters.insert("gameplay_seconds"); }
+        if sample.get("steps_seconds").is_none() { missing_stage_getters.insert("steps_seconds"); }
+        for player in sample["players"].as_array().into_iter().flatten() {
+            for field in ["player", "score", "current_max_score", "alive_seconds", "life_begin", "life_latest", "autoplay"] {
+                if player.get(field).is_none() { missing_stage_getters.insert(field); }
+            }
+        }
+    }
+    if !missing_stage_getters.is_empty() {
+        pending.push(format!("native stage getter observations missing: {}",
+            missing_stage_getters.into_iter().collect::<Vec<_>>().join(", ")));
+    }
     let uncovered: Vec<_> = observed
         .iter()
         .filter(|operation| !compared.contains(*operation))
@@ -533,12 +567,34 @@ fn coverage(trace: &Value, scope: Scope, calls: &Value, replayed: usize, total: 
     }
     json!({"scope":"captured-song-lua-context", "observed_song_operations":observed,
         "uncompared_song_operations":uncovered, "nested_theme_operations":theme, "pending":pending,
-        "global_pending":["full theme stage commitment and history", "unqueried score/alive-time observer fields",
+        "global_pending":["complete stage finalization, aggregate/evaluation history and public STATSMAN:Reset",
+            "saved statistics getter functions explicitly invoked with another stage's player receiver",
+            "stage statistics outside captured observation phases",
             "additional game/style/input/course contexts", "production live mode activation"]})
+}
+
+fn load_gameplay_charts(
+    song: &deadsync_chart::SongData,
+    chart_indices: &[usize],
+    global_offset_seconds: f32,
+) -> Result<Vec<deadsync_chart::GameplayChartData>, String> {
+    let cfg = deadsync_config::runtime::get();
+    deadsync_simfile::app_runtime::load_gameplay_charts(
+        song,
+        chart_indices,
+        deadsync_simfile::runtime::RuntimeSongConfig::new(
+            cfg.fastload,
+            cfg.cachesongs,
+            global_offset_seconds,
+        ),
+        deadsync_config::runtime::group_is_never_cached,
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use deadsync_assets::song_lua::MEDIA_PROBES;
+    use super::{legacy_params, load_gameplay_charts};
     #[test]
     fn external_clock_input_bridge_keeps_call_sites_and_legacy_capture_support() {
         use serde_json::json;
@@ -671,11 +727,12 @@ return Def.ActorFrame {{
 
     #[test]
     fn call_trace_capacity_keeps_overflow_visible() {
-        use log::Log;
+        use deadlib_log::Log;
         super::start_call_log(2).expect("local call trace");
-        let record = log::Record::builder().args(format_args!("{{}}"))
-            .target("deadsync_song_lua::trace").level(log::Level::Trace).build();
-        for _ in 0..3 { super::CALL_LOG.log(&record); }
+        let record = deadlib_log::Record::new(
+            deadlib_log::Level::Trace, "deadsync_song_lua::trace", format_args!("{{}}"),
+        );
+        for _ in 0..3 { super::CALL_LOG.log(record); }
         super::CALL_EVENTS.with_borrow(|capture| {
             assert_eq!(capture.events.len(), 2);
             assert_eq!(capture.dropped, 1);
@@ -692,7 +749,7 @@ return Def.ActorFrame {{
                 super::start_call_log(3).expect("worker call trace");
                 barrier.wait();
                 for _ in 0..owner + 2 {
-                    log::trace!(target: "deadsync_song_lua::trace", "{{\"owner\":{owner}}}");
+                    deadlib_log::trace!(target: "deadsync_song_lua::trace", "{{\"owner\":{owner}}}");
                 }
                 barrier.wait();
                 super::CALL_EVENTS.with_borrow(|capture| {
@@ -1090,6 +1147,325 @@ return Def.ActorFrame {
     }
 
     #[test]
+    fn stage_getter_comparison_rejects_unobserved_scores_clocks_and_player_rosters() {
+        use serde_json::json;
+        let native = json!({"phase":"progress","gameplay_seconds":12.5,"steps_seconds":8.0,"players":[{
+            "player":"PlayerNumber_P1","score":123,"current_max_score":456,
+            "alive_seconds":10.25,"life_begin":0.5,"life_latest":0.375,"autoplay":0.25,
+        }]});
+        let actual = json!({"gameplay_seconds":12.5,"steps_seconds":8.0,"players":[{
+            "player":"PlayerNumber_P1","score":123.0,"current_max_score":456.0,
+            "alive_seconds":10.25,"life_begin":0.5,"life_latest_getter":0.375,"autoplay":0.25,
+        }]});
+        let mut mismatches = Vec::new();
+        assert_eq!(super::compare_stage_getter_fields(&native, &actual, 8.0, 1, true, &mut mismatches), 10);
+        assert!(mismatches.is_empty());
+        for (path, replacement, field) in [
+            ("/gameplay_seconds", json!(12.0), "gameplay_seconds"),
+            ("/steps_seconds", json!(7.5), "steps_seconds"),
+            ("/players/0/player", json!("PlayerNumber_P2"), "player"),
+            ("/players/0/score", json!(0), "score"),
+            ("/players/0/current_max_score", json!(0), "current_max_score"),
+            ("/players/0/alive_seconds", json!(0), "alive_seconds"),
+            ("/players/0/life_begin", json!(0.0), "life_begin"),
+            ("/players/0/life_latest_getter", json!(0.5), "life_latest_getter"),
+            ("/players/0/autoplay", json!(1.0), "autoplay"),
+            ("/players", json!([]), "enabled_player_count"),
+        ] {
+            let mut changed = actual.clone();
+            *changed.pointer_mut(path).unwrap() = replacement;
+            let mut mismatches = Vec::new();
+            super::compare_stage_getter_fields(&native, &changed, 8.0, 1, true, &mut mismatches);
+            assert!(mismatches.iter().any(|mismatch| mismatch["field"] == field), "accepted {path}");
+        }
+        let legacy = json!({"phase":"progress","players":[{}]});
+        let mut mismatches = Vec::new();
+        assert_eq!(super::compare_stage_getter_fields(&legacy, &actual, 8.0, 1, false, &mut mismatches), 1);
+        assert!(mismatches.is_empty(), "absent legacy fields remain outside comparison");
+        let mut independent_clock_missing = actual.clone();
+        independent_clock_missing["gameplay_seconds"] = json!(999.0);
+        independent_clock_missing["steps_seconds"] = json!(999.0);
+        independent_clock_missing["players"][0]["alive_seconds"] = json!(999.0);
+        assert_eq!(super::compare_stage_getter_fields(&native, &independent_clock_missing,
+            8.0, 1, false, &mut mismatches), 7);
+        assert!(mismatches.is_empty(), "legacy timer results cannot supply missing independent inputs");
+    }
+
+    #[test]
+    fn stage_getter_observer_retains_public_results_before_foreground_updates() {
+        let mut state = owned_judgment_control("stage-getter-phase", "1000\n0000\n0000\n0000", r#"
+local stage = STATSMAN:GetCurStageStats()
+local stats = stage:GetPlayerStageStats(PLAYER_1)
+stats:SetScore(7)
+stats:SetCurMaxScore(11)
+stage.GetGameplaySeconds = function() return 7.25 end
+stats.GetAliveSeconds = function() return 2.5 end
+stats.GetLifeRecord = function(self, seconds, count)
+    assert(seconds == 7.25 and count == 2)
+    return {0.125, 0.375}
+end
+GAMESTATE:GetPlayerState(PLAYER_1):GetPlayerOptions('ModsLevel_Current').PlayerAutoPlay = function() return 0.25 end
+return Def.ActorFrame { OnCommand=function(self)
+    self:SetUpdateFunction(function()
+        stats:SetScore(stats:GetScore() + 1)
+        stats:SetCurMaxScore(stats:GetCurMaxScore() + 2)
+    end)
+end }
+"#, 0.0);
+        let scene = state.song_lua.as_ref().unwrap();
+        scene.enable_overlay_stage_observer().unwrap();
+        scene.runtime().set_stage_getter_observation(true).unwrap();
+        let before = scene.runtime().observe_stage_statistics().unwrap();
+        update_judgment_control(&mut state, 1_000_000_000, 2_000_000_000);
+        let scene = state.song_lua.as_ref().unwrap();
+        let overlay = scene.take_overlay_stage_observation().expect("overlay probe ran");
+        let after = scene.runtime().observe_stage_statistics().unwrap();
+        let statistics = overlay.statistics.expect("getter probe was requested");
+        assert_eq!(statistics.gameplay_seconds, 7.25);
+        assert_eq!(statistics.players.len(), 1);
+        let observed = &statistics.players[0];
+        assert_eq!(observed.player, "PlayerNumber_P1");
+        assert_eq!(observed.score, before.players[0].score);
+        assert_eq!(observed.current_max_score, before.players[0].current_max_score);
+        assert!(after.players[0].score > observed.score, "foreground getter writes follow the probe");
+        assert!(after.players[0].current_max_score > observed.current_max_score);
+        assert_eq!(observed.alive_seconds, 2.5);
+        assert_eq!([observed.life_begin, observed.life_latest], [0.125, 0.375]);
+        assert_eq!(observed.autoplay, 0.25, "retain the actual getter, not the controller bool");
+    }
+
+    #[test]
+    fn stage_clock_uses_owned_transitions_pause_rate_failure_and_observation_phase() {
+        let notes = std::iter::repeat_n("1000\n0000\n0000\n0000\n", 32).collect::<Vec<_>>().join(",\n");
+        let mut state = owned_judgment_control("stage-clock-phases", &notes, r#"
+local screen = SCREENMAN:GetTopScreen()
+local stats = STATSMAN:GetCurStageStats():GetPlayerStageStats(PLAYER_1)
+local updates = 0
+return Def.ActorFrame { OnCommand=function(self)
+    screen:GetChild('In'):finishtweening()
+    self:sleep(30)
+    GAMESTATE:GetPlayerState(PLAYER_1):GetPlayerOptions('ModsLevel_Song'):FailSetting('FailType_Off')
+    GAMESTATE:GetPlayerState(PLAYER_1):GetPlayerOptions('ModsLevel_Current'):FailSetting('FailType_Off')
+    self:SetUpdateFunction(function()
+        updates = updates + 1
+        if updates == 3 then
+            GAMESTATE:GetSongOptionsObject('ModsLevel_Song'):MusicRate(2)
+            GAMESTATE:GetSongOptionsObject('ModsLevel_Current'):MusicRate(2)
+        end
+        if updates == 4 then screen:PauseGame(true) end
+        if updates == 6 then screen:PauseGame(false) end
+        if updates == 7 then stats:FailPlayer() end
+    end)
+end }
+"#, 0.0);
+        let scene = state.song_lua.as_ref().unwrap();
+        scene.enable_overlay_stage_observer().unwrap();
+        scene.runtime().set_stage_getter_observation(true).unwrap();
+        let rows = [
+            (None, 0.0, 0.0),
+            (Some(1.25), 1.25, 1.25),
+            (Some(0.25), 1.5, 1.75),
+            (None, 1.5, 1.75),
+            (None, 1.5, 1.75),
+            (Some(0.75), 2.25, 3.25),
+            (Some(0.125), 2.375, 3.25),
+            (Some(0.125), 2.5, 3.25),
+        ];
+        let mut previous_gameplay = 0.0;
+        for (index, (delta, expected_gameplay, expected_alive)) in rows.into_iter().enumerate() {
+            state.song_lua.as_mut().unwrap().set_gameplay_clock_input(delta);
+            update_judgment_control(&mut state, 1_000_000_000 + index as i64 * 2_000_000,
+                2_000_000_000 + index as u64 * 2_000_000);
+            let scene = state.song_lua.as_ref().unwrap();
+            let overlay = scene.take_overlay_stage_observation().unwrap().statistics.unwrap();
+            assert_eq!(overlay.gameplay_seconds, previous_gameplay, "frame {index}: overlay precedes the timer read");
+            let actual = scene.runtime().observe_stage_statistics().unwrap();
+            assert_eq!(actual.gameplay_seconds, expected_gameplay, "frame {index}: gameplay clock");
+            assert_eq!(actual.steps_seconds, expected_gameplay, "frame {index}: active steps clock");
+            assert_eq!(actual.players[0].alive_seconds, expected_alive, "frame {index}: alive clock");
+            assert_eq!(state.gameplay.players()[0].stage_life_record.steps_seconds,
+                expected_gameplay as f32, "life records use the same steps clock");
+            previous_gameplay = expected_gameplay;
+        }
+    }
+
+    #[test]
+    fn stage_failure_commits_after_actor_callbacks_and_allows_a_later_actor_rescue() {
+        for rescue in [false, true] {
+            let script = r#"
+local rescue = RESCUE
+local screen = SCREENMAN:GetTopScreen()
+local player = screen:GetChild('PlayerP1')
+local meter = screen:GetChild('LifeP1')
+local stats = STATSMAN:GetCurStageStats():GetPlayerStageStats(PLAYER_1)
+local updates, before, after, failed = 0, 0, 0, 0
+return Def.ActorFrame {
+    OnCommand=function(self)
+        screen:GetChild('In'):finishtweening()
+        self:sleep(30)
+        self:SetUpdateFunction(function()
+            updates = updates + 1
+            if updates == 2 then
+                player:SetLife(0)
+                if rescue then player:SetLife(0.25) end
+            end
+            if updates == 3 then
+                assert(before == (rescue and 2 or 1))
+                assert(after == (rescue and 0 or 1))
+                assert(failed == (rescue and 0 or 1))
+            end
+        end)
+    end,
+    LifeChangedMessageCommand=function()
+        if updates < 2 then return end
+        if stats:GetFailed() then
+            after = after + 1
+            assert(not rescue and before == 1 and failed == 0)
+            assert(meter:GetLife() == 0)
+        else
+            before = before + 1
+            assert(after == 0 and failed == 0)
+        end
+    end,
+    PlayerFailedMessageCommand=function()
+        failed = failed + 1
+        assert(not rescue and before == 1 and after == 1 and failed == 1)
+        assert(stats:GetFailed())
+    end,
+}
+"#.replace("RESCUE", if rescue { "true" } else { "false" });
+            let mut state = owned_judgment_control("stage-failure-commit",
+                "0000\n0000\n0000\n0000\n,\n1000\n0000\n0000\n1000\n", &script, 0.0);
+            for index in 0..3 {
+                state.song_lua.as_mut().unwrap().set_gameplay_clock_input((index > 0).then_some(0.25));
+                update_judgment_control(&mut state, 1_000_000_000 + index * 2_000_000,
+                    2_000_000_000 + index as u64 * 2_000_000);
+            }
+            let player = &state.gameplay.players()[0];
+            assert_eq!(player.stage_failed, !rescue);
+            assert_eq!(player.life, if rescue { 0.25 } else { 0.0 });
+            assert_eq!(player.alive_seconds, if rescue { 0.5 } else { 0.0 });
+            if rescue { assert!(!player.is_failing && player.fail_time.is_none()); }
+        }
+    }
+
+    #[test]
+    fn stage_rate_bridge_preserves_external_changes_and_defers_paused_audio() {
+        use deadsync_gameplay::GameplayAudioCommand;
+        let notes = std::iter::repeat_n("1000\n0000\n0000\n0000\n", 32).collect::<Vec<_>>().join(",\n");
+        let mut state = owned_judgment_control("stage-rate-bridge", &notes, r#"
+local updates = 0
+local screen = SCREENMAN:GetTopScreen()
+local function rate(value)
+    GAMESTATE:GetSongOptionsObject('ModsLevel_Song'):MusicRate(value)
+    GAMESTATE:GetSongOptionsObject('ModsLevel_Current'):MusicRate(value)
+end
+return Def.ActorFrame { OnCommand=function(self)
+    screen:GetChild('In'):finishtweening()
+    self:sleep(30)
+    self:SetUpdateFunction(function()
+        updates = updates + 1
+        if updates == 2 then rate(1.5) end
+        if updates == 3 then rate(1.505) end
+        if updates == 4 then rate(2); screen:PauseGame(true) end
+        if updates == 5 then screen:PauseGame(false) end
+    end)
+end }
+"#, 0.0);
+        // Practice hotkeys update the core and audio directly. Preparing an
+        // unchanged Lua option must preserve this externally requested rate.
+        assert!(state.gameplay.set_music_rate(1.75));
+        state.gameplay.drain_audio_commands().for_each(drop);
+        for (index, (rate, audio)) in [
+            (1.75, None), (1.5, Some(1.5)), (1.505, None), (2.0, None), (2.0, Some(2.0)),
+        ].into_iter().enumerate() {
+            update_judgment_control(&mut state, 1_000_000_000 + index as i64 * 2_000_000,
+                2_000_000_000 + index as u64 * 2_000_000);
+            assert_eq!(state.gameplay.music_rate(), rate, "frame {index}: owned core rate");
+            let rates = state.gameplay.drain_audio_commands().filter_map(|command| match command {
+                GameplayAudioCommand::SetMusicRate(rate) => Some(rate), _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(rates, audio.into_iter().collect::<Vec<_>>(), "frame {index}: native audio phase/threshold");
+        }
+    }
+
+    #[test]
+    fn stage_clock_waits_for_the_complete_native_intro() {
+        let mut state = owned_judgment_control("stage-clock-intro", "1000\n0000\n0000\n1000\n",
+            "return Def.ActorFrame { OnCommand=function(self) self:sleep(30) end }", 0.0);
+        // Native control: 30 Hz actor updates, first update zeroed, two-second
+        // In tween, then its completion and the Ready transition. Dancing first
+        // reads the independent timer on native update 64.
+        for index in 0..65 {
+            state.song_lua.as_mut().unwrap().set_gameplay_clock_input((index >= 63).then_some(0.25));
+            let host = 2_000_000_000 + index as u64 * 16_666_667;
+            gameplay::update(&mut state, if index == 0 { 0.0 } else { 1.0 / 30.0 },
+                GameplayAudioSnapshot { stream_clock: GameplayStreamClockSnapshot {
+                    music_nanos: -6_000_000_000 + index as i64 * 16_666_667,
+                    has_music_mapping: true, valid_at_host_nanos: host, ..Default::default()
+                }, ..Default::default() }, host as f64 / 1e9, || host, &mut Vec::new());
+            let output = state.stage.take_output();
+            assert!(output.errors.is_empty(), "native update {}: {:?}", index + 1, output.errors);
+        }
+        let actual = state.song_lua.as_ref().unwrap().runtime().observe_stage_statistics().unwrap();
+        assert_eq!(actual.gameplay_seconds, 0.5);
+        assert_eq!(actual.players[0].alive_seconds, 0.5);
+    }
+
+    #[test]
+    fn stage_clock_counts_the_update_that_queues_notes_ended() {
+        let mut state = owned_judgment_control("stage-clock-outro", "1000\n0000\n0000\n0000\n,\n0100\n0000\n0000\n0000\n", r#"
+return Def.ActorFrame { OnCommand=function(self)
+    SCREENMAN:GetTopScreen():GetChild('In'):finishtweening()
+    self:sleep(30)
+end }
+"#, 0.0);
+        let end = state.gameplay.music_end_time_ns();
+        // Native ScreenGameplay reads its timer on the update that queues
+        // SM_NotesEnded; the following update handles LeaveGameplay and stops it.
+        for (index, (music, delta, seconds)) in [
+            (1_000_000_000, None, 0.0),
+            (1_002_000_000, Some(0.25), 0.25),
+            (end, Some(0.125), 0.375),
+            (end + 2_000_000, None, 0.375),
+        ].into_iter().enumerate() {
+            state.song_lua.as_mut().unwrap().set_gameplay_clock_input(delta);
+            update_judgment_control(&mut state, music, 2_000_000_000 + index as u64 * 2_000_000);
+            let actual = state.song_lua.as_ref().unwrap().runtime().observe_stage_statistics().unwrap();
+            assert_eq!(actual.gameplay_seconds, seconds, "frame {index}: gameplay clock");
+            assert_eq!(actual.players[0].alive_seconds, seconds, "frame {index}: alive clock");
+        }
+    }
+
+    #[test]
+    fn stage_clock_input_validation_requires_explicit_complete_frame_associations() {
+        let valid = serde_json::json!({"capabilities":{"native_gameplay_clock_inputs":true},
+            "update_frames":[
+                {"scene":1,"native_update_frame":1,"native_update_sequence":31,"gameplay_clock_inputs":null},
+                {"scene":1,"native_update_frame":2,"native_update_sequence":32,
+                    "gameplay_clock_inputs":{"phase":"after-gameplay-actors","scene":1,
+                        "native_update_frame":2,"native_update_sequence":32,"delta_seconds":0.125,
+                        "music_rate":2.0,"steps_time_active":true}}
+            ]});
+        super::validate_gameplay_clock_inputs(&valid).unwrap();
+        for (path, value) in [
+            ("/update_frames/0/gameplay_clock_inputs", serde_json::json!(false)),
+            ("/update_frames/1/native_update_sequence", serde_json::json!(31)),
+            ("/update_frames/1/gameplay_clock_inputs/scene", serde_json::json!(2)),
+            ("/update_frames/1/gameplay_clock_inputs/phase", serde_json::json!("before-actors")),
+            ("/update_frames/1/gameplay_clock_inputs/delta_seconds", serde_json::json!(-0.1)),
+            ("/update_frames/1/gameplay_clock_inputs/steps_time_active", serde_json::json!(null)),
+        ] {
+            let mut invalid = valid.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(super::validate_gameplay_clock_inputs(&invalid).is_err(), "accepted {path}");
+        }
+        let mut missing = valid;
+        missing["update_frames"][0].as_object_mut().unwrap().remove("gameplay_clock_inputs");
+        assert!(super::validate_gameplay_clock_inputs(&missing).is_err());
+    }
+
+    #[test]
     fn native_failed_exit_records_history_without_emptying_the_meter() {
         use deadsync_song_lua::{SongLuaCompileContext, SongLuaLiveFrame, SongLuaNoteskinResolver, compile_song_lua};
         let dir = std::env::temp_dir().join(format!("deadsync-exit-life-record-{}", std::process::id()));
@@ -1262,13 +1638,13 @@ end }
             state.gameplay.clock.song_position.current_music_time_ns = end;
             if failed {
                 assert!(state.gameplay.finish_gameplay_if_ready(false).is_none());
-                assert!(!state.gameplay.mods.attacks.cleared_for_outro);
+                assert!(!state.gameplay.attacks().cleared_for_outro);
                 state.gameplay.clock.song_position.current_music_time_ns = end + 999_999_999;
                 assert!(state.gameplay.finish_gameplay_if_ready(false).is_none());
                 state.gameplay.clock.song_position.current_music_time_ns = end + 1_000_000_000;
             }
             assert!(state.gameplay.finish_gameplay_if_ready(false).is_some());
-            assert!(state.gameplay.mods.attacks.cleared_for_outro);
+            assert!(state.gameplay.attacks().cleared_for_outro);
         }
     }
 
@@ -1376,13 +1752,13 @@ end }
         assert!(super::native_starting_chart(&song, &session, &json!({"input":{"requested_difficulty":"Hard"}})).is_err());
         let chart = Arc::new(song.charts[selected].clone());
         let charts = [chart.clone(), chart];
-        let payload = Arc::new(deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[selected], -0.008).unwrap().remove(0));
+        let payload = Arc::new(load_gameplay_charts(&song, &[selected], -0.008).unwrap().remove(0));
         let payloads = [payload.clone(), payload];
         let profiles = std::array::from_fn(|_| deadsync_profile::Profile::default());
         let scroll = profiles.each_ref().map(|profile| profile.scroll_speed);
         let config = GameplayConfig { global_offset_seconds: -0.008, ..Default::default() };
         let viewport = GameplayViewport::default();
-        let mut context = deadsync_shell::gameplay_entry::song_lua_context(&song, &charts,
+        let mut context = deadsync_shell::gameplay_entry::song_lua_context(deadsync_shell::gameplay_entry::SONG_LUA_MEDIA_PROBES, &song, &charts,
             std::array::from_fn(|p| &payloads[p].timing), &profiles, &scroll, 1.0, viewport,
             (854, 480), 16.0/9.0, 1.0, &session, &config, "null", 1, true).unwrap();
         context.defer_initial_live_update = true;
@@ -1554,13 +1930,13 @@ end }
         let song = Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&simfile, -0.008).unwrap());
         let mut session = GameplaySession::default();
         let mut charts = std::array::from_fn(|_| Arc::new(song.charts[0].clone()));
-        let first = Arc::new(deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[0], -0.008).unwrap().remove(0));
+        let first = Arc::new(load_gameplay_charts(&song, &[0], -0.008).unwrap().remove(0));
         let mut payloads = [first.clone(), first];
         let profiles = std::array::from_fn(|_| deadsync_profile::Profile::default());
         let scroll = profiles.each_ref().map(|profile| profile.scroll_speed);
         let viewport = GameplayViewport::default();
         let config = GameplayConfig { global_offset_seconds: -0.008, ..Default::default() };
-        let context = deadsync_shell::gameplay_entry::song_lua_context(&song, &charts,
+        let context = deadsync_shell::gameplay_entry::song_lua_context(deadsync_shell::gameplay_entry::SONG_LUA_MEDIA_PROBES, &song, &charts,
             std::array::from_fn(|p| &payloads[p].timing), &profiles, &scroll, 1.0, viewport,
             (854,480), 16.0/9.0, 0.0, &session, &config, "null", 1, true).unwrap();
         assert_eq!(song.charts.len(), 4, "couple and routine are playable partner charts");
@@ -1578,7 +1954,9 @@ end }
         assert_eq!(prepared.loaded_style(), Some("double"));
         assert_eq!(prepared.loaded_steps().unwrap()[0], Some(3), "native catalog selection maps to its playable payload");
         deadsync_shell::gameplay_entry::apply_song_lua_reload(&song, &mut charts,
-            &mut payloads, &prepared, &mut session, -0.008).unwrap();
+            &mut payloads, &prepared, &mut session,
+            |song, indices| load_gameplay_charts(song, indices, -0.008),
+        ).unwrap();
         assert_eq!(session.play_style, deadsync_gameplay::GameplayInputPlayStyle::Double);
         assert_eq!(session.joined_sides, [true,false]);
         assert_eq!(charts[0].chart_type, "dance-double");
@@ -1619,6 +1997,95 @@ end }}
         let mut state = owned_judgment_control("sound-millis", "0000\n0000\n0000\n0000\n", &source, 0.0);
         let output = update_judgment_control(&mut state, -250_000_000, 1_000_000_000);
         assert!(output.source_broadcasts.iter().any(|event| event.name == "NativeSoundMillis"));
+    }
+
+    #[test]
+    fn production_gameplay_empty_draws_require_complete_semantic_coverage() {
+        let complete = super::ProductionReplayCoverage {
+            frames: 3, expected_frames: 3, scenes: 1, expected_scenes: 1,
+            stage_samples: 2, expected_stage_samples: 2, stage_fields: 12,
+            inputs: 2, expected_inputs: 2, draws: 0, expected_draws: 0,
+        };
+        let clean = serde_json::json!({"draw_mismatches":0,
+            "draw_vibration_scopes_without_native_inputs":0,"unreplayed_render_random_inputs":0});
+        assert!(complete.passed(super::Scope::Full, &[], &[], &clean));
+        assert!(!complete.drawable_coverage_exercised());
+        assert_eq!(complete.pending_drawable_coverage(),
+            Some("native capture contains no drawable samples; drawable comparison was not exercised"));
+        for incomplete in [
+            super::ProductionReplayCoverage { frames: 2, ..complete },
+            super::ProductionReplayCoverage { scenes: 0, ..complete },
+            super::ProductionReplayCoverage { scenes: 0, expected_scenes: 0, ..complete },
+            super::ProductionReplayCoverage { stage_samples: 1, ..complete },
+            super::ProductionReplayCoverage { stage_samples: 0, expected_stage_samples: 0, ..complete },
+            super::ProductionReplayCoverage { stage_fields: 0, ..complete },
+            super::ProductionReplayCoverage { inputs: 1, ..complete },
+            super::ProductionReplayCoverage { expected_draws: 1, ..complete },
+        ] {
+            assert!(!incomplete.passed(super::Scope::Full, &[], &[], &clean));
+        }
+        assert!(!complete.passed(super::Scope::Entry, &[], &[], &clean));
+        assert!(!complete.passed(super::Scope::Full, &[serde_json::json!({"field":"score"})], &[], &clean));
+        assert!(!complete.passed(super::Scope::Full, &[], &["Lua callback failed".into()], &clean));
+        for field in ["draw_mismatches", "draw_vibration_scopes_without_native_inputs", "unreplayed_render_random_inputs"] {
+            let mut invalid = clean.clone();
+            invalid[field] = serde_json::json!(1);
+            assert!(!complete.passed(super::Scope::Full, &[], &[], &invalid));
+        }
+        let drawn = super::ProductionReplayCoverage { draws: 2, expected_draws: 2, ..complete };
+        assert!(drawn.passed(super::Scope::Full, &[], &[], &clean));
+        assert!(drawn.drawable_coverage_exercised());
+        assert_eq!(drawn.pending_drawable_coverage(), None);
+    }
+
+    #[test]
+    fn native_bounded_capture_requires_complete_clock_channels() {
+        let bounded = serde_json::json!({
+            "oracle":"itgmania_song_lua_semantic_trace",
+            "capabilities":{"native_stage_statistics":true,"native_machine_preferences":true,
+                "native_update_frames":true,"native_screen_lifecycle":true,
+                "native_drawable_vertices":false,"native_gameplay_clock_inputs":true},
+            "dropped_update_frames":0,"dropped_events":0,"dropped_stage_samples":0,
+            "completion":{"reason":"beat-limit"},"trace_until_beat":8,
+            "update_frame_phase":"gameplay-overlay-probe","input":{"injected_inputs":false},
+            "update_frames":[
+                {"sequence":1,"scene":1,"native_update_frame":1,"native_update_sequence":10,
+                    "gameplay_clock_inputs":null},
+                {"sequence":2,"scene":1,"native_update_frame":2,"native_update_sequence":11,
+                    "gameplay_clock_inputs":{"scene":1,"native_update_frame":2,"native_update_sequence":11,
+                        "phase":"after-gameplay-actors","delta_seconds":0.125,"music_rate":1,"steps_time_active":false}}],
+            "events":[],"stage_samples":[{"phase":"progress","gameplay_seconds":0.125,
+                "steps_seconds":0,"players":[{"alive_seconds":0.125}]}]
+        });
+        super::validate_capture(&bounded).expect("complete bounded scalar observation without drawable capability");
+        for (path, value) in [
+            ("/capabilities/native_gameplay_clock_inputs", serde_json::json!(false)),
+            ("/trace_until_beat", serde_json::Value::Null),
+            ("/update_frames/0/gameplay_clock_inputs", serde_json::json!(false)),
+            ("/update_frames/1/gameplay_clock_inputs/native_update_sequence", serde_json::json!(10)),
+            ("/update_frames/1/gameplay_clock_inputs/delta_seconds", serde_json::Value::Null),
+            ("/stage_samples/0/players/0/alive_seconds", serde_json::Value::Null),
+            ("/dropped_update_frames", serde_json::json!(1)),
+            ("/dropped_events", serde_json::json!(1)),
+            ("/dropped_stage_samples", serde_json::json!(1)),
+            ("/stage_samples", serde_json::json!([])),
+        ] {
+            let mut invalid = bounded.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            assert!(super::validate_capture(&invalid).is_err(), "accepted {path}");
+        }
+        let mut missing = bounded.clone();
+        missing["update_frames"][0].as_object_mut().unwrap().remove("gameplay_clock_inputs");
+        assert!(super::validate_capture(&missing).is_err(), "every declared raw-clock row is required");
+        let mut all_null = bounded.clone();
+        all_null["update_frames"][1]["gameplay_clock_inputs"] = serde_json::Value::Null;
+        assert_eq!(super::validate_capture(&all_null).unwrap_err(),
+            "a bounded scalar capture requires an independent gameplay timer sample");
+        let mut uncommitted = bounded;
+        uncommitted["completion"] = serde_json::json!({"reason":"gameplay-exit","stage_committed":false});
+        uncommitted["capabilities"]["native_drawable_vertices"] = serde_json::json!(true);
+        assert_eq!(super::validate_capture(&uncommitted).unwrap_err(),
+            "a complete executable capture with actual frame clocks is required");
     }
 
     #[test]
@@ -1758,7 +2225,7 @@ end }}
         let song = Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&simfile, 0.0).unwrap());
         assert_eq!(song.precise_last_second(), 4.0_f32.max(hint));
         let chart = Arc::new(song.charts[0].clone());
-        let payload = Arc::new(deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
+        let payload = Arc::new(load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
         let profiles = std::array::from_fn(|_| deadsync_profile::Profile::default());
         let scroll = profiles.each_ref().map(|profile| profile.scroll_speed);
         let mut state = gameplay::init(song, [chart.clone(), chart], [payload.clone(), payload],
@@ -1805,7 +2272,7 @@ end }}
             let mut song = Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&simfile, 0.0).unwrap());
             Arc::make_mut(&mut song).music_length_seconds = audio_length;
             let chart = Arc::new(song.charts[0].clone());
-            let payload = Arc::new(deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
+            let payload = Arc::new(load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
             let profiles = std::array::from_fn(|_| deadsync_profile::Profile::default());
             let scroll = profiles.each_ref().map(|profile| profile.scroll_speed);
             let mut state = gameplay::init(song, [chart.clone(), chart], [payload.clone(), payload],
@@ -1842,7 +2309,7 @@ end }}
         let song = Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&simfile, 0.0).unwrap());
         assert!(song.background_lua_changes.is_empty() && song.foreground_lua_changes.is_empty());
         let chart = Arc::new(song.charts[0].clone());
-        let payload = Arc::new(deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
+        let payload = Arc::new(load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
         let mut context = deadsync_song_lua::SongLuaCompileContext::new(&dir, "empty declared layers");
         let mut inactive = deadsync_song_lua::playback::prepare_song_lua(
             &song, &context, deadsync_assets::song_lua::compile_song_lua,
@@ -1866,7 +2333,7 @@ end }}
         assert!(scene.matches_entries(&[], 0), "no authored entry is invented");
         assert!(scene.context().foreground_names.is_empty() && scene.context().layer_start_beats.is_empty());
         assert_eq!(scene.states().len(), 1, "the screen has no authored actor overlay");
-        let startup = state.take_song_lua_output();
+        let startup = state.stage.take_output();
         assert!(startup.errors.is_empty() && startup.source_broadcasts.is_empty());
         assert_eq!(startup.broadcasts.iter().filter(|(_, name, _)| name == "ScreenChanged").count(), 1);
         state.set_live_autoplay_enabled(true);
@@ -1879,11 +2346,11 @@ end }}
                 stream_clock: GameplayStreamClockSnapshot { music_nanos: at,
                     has_music_mapping: true, valid_at_host_nanos: host, ..Default::default() },
                 ..Default::default()
-            }, || host, &mut effects);
-            let output = state.take_song_lua_output();
+            }, host as f64 / 1e9, || host, &mut effects);
+            let output = state.stage.take_output();
             assert!(output.errors.is_empty() && output.source_broadcasts.is_empty(), "{:?}", output.errors);
             if effects.iter().any(|effect| matches!(effect,
-                deadsync_theme_simply_love::SimplyLoveEffect::NavigateNoFade(deadsync_theme_simply_love::screens::SimplyLoveScreen::Evaluation))) {
+                deadsync_theme_simply_love::SimplyLoveEffect::NavigateNoFade(deadsync_theme::Screen::Evaluation))) {
                 navigated = true;
                 break;
             }
@@ -1905,8 +2372,9 @@ end }}
         std::fs::write(dir.join("default.lua"), script).unwrap();
         let song = Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&simfile, -0.008).unwrap());
         let chart = Arc::new(song.charts[0].clone());
-        let payload = Arc::new(deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[0], -0.008).unwrap().remove(0));
+        let payload = Arc::new(load_gameplay_charts(&song, &[0], -0.008).unwrap().remove(0));
         let mut context = deadsync_song_lua::SongLuaCompileContext::new(&dir, name);
+        context.media_probes = deadsync_shell::gameplay_entry::SONG_LUA_MEDIA_PROBES;
         context.live = true;
         context.defer_initial_live_update = true;
         context.players[1].enabled = false;
@@ -1981,10 +2449,10 @@ return Def.ActorFrame {
                 json!([{"player":0,"column":0,"music_seconds":seconds,"music_rate":1,
                     "last_beat_update_ago":0,"step_ago":0.03,"search_seconds":seconds-0.03}])
             };
-            gameplay::update_with_input(state, delta, snapshot, ||host, &mut Vec::new(), |state| {
+            gameplay::update_with_input(state, delta, snapshot, host as f64 / 1e9, ||host, &mut Vec::new(), |state| {
                 input_replay.dispatch(state, &json!({"event":event,"step_clock_inputs":clocks}), snapshot).unwrap();
             });
-            assert!(state.take_song_lua_output().errors.is_empty());
+            assert!(state.stage.take_output().errors.is_empty());
         };
         // Use the chart's calibrated note time, 30ms before this frame. Repeats must
         // not score the second note or cause another synthesized Lua repeat.
@@ -2059,20 +2527,20 @@ return Def.ActorFrame {
             .find_map(|a|if let deadsync_assets::song_lua::SongLuaOverlayKind::BitmapText {text,..}=&a.kind {Some(text.to_string())} else {None}).unwrap();
         edge(&mut state,true);
         assert_eq!(find_text(&state),"0:0:0","physical callbacks wait for the post-update input phase");
-        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),||1_000_001,&mut Vec::new());
+        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),0.0,||1_000_001,&mut Vec::new());
         assert_eq!(find_text(&state),"1:0:0");
-        gameplay::update(&mut state,0.4,GameplayAudioSnapshot::default(),||2_000_000,&mut Vec::new());
+        gameplay::update(&mut state,0.4,GameplayAudioSnapshot::default(),0.4,||2_000_000,&mut Vec::new());
         assert_eq!(find_text(&state),"1:1:0");
         edge(&mut state,false);
-        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),||2_000_001,&mut Vec::new());
+        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),0.4,||2_000_001,&mut Vec::new());
         assert_eq!(find_text(&state),"1:1:1");
-        gameplay::update(&mut state,0.5,GameplayAudioSnapshot::default(),||3_000_000,&mut Vec::new());
+        gameplay::update(&mut state,0.5,GameplayAudioSnapshot::default(),0.9,||3_000_000,&mut Vec::new());
         assert_eq!(find_text(&state),"1:1:1","release stops repeats and does not call back twice for a menu alias");
         edge(&mut state,true);
-        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),||3_000_001,&mut Vec::new());
+        gameplay::update(&mut state,0.0,GameplayAudioSnapshot::default(),0.9,||3_000_001,&mut Vec::new());
         state.clear_song_lua_inputs();
         assert_eq!(find_text(&state),"2:1:2","focus loss releases held callback buttons");
-        assert!(state.take_song_lua_output().errors.is_empty());
+        assert!(state.stage.take_output().errors.is_empty());
     }
 
     #[test]
@@ -2094,8 +2562,8 @@ return Def.ActorFrame {
                     stream_clock: GameplayStreamClockSnapshot { music_nanos: -250_000_000 + index as i64 * 2_000_000,
                         has_music_mapping: true, valid_at_host_nanos: host, ..Default::default() },
                     ..Default::default()
-                }, || host, &mut effects);
-                let output = state.take_song_lua_output();
+                }, host as f64 / 1e9, || host, &mut effects);
+                let output = state.stage.take_output();
                 assert!(output.errors.is_empty(), "{:?}", output.errors);
                 assert!(effects.iter().all(|effect| !matches!(effect,
                     SimplyLoveEffect::Navigate(_) | SimplyLoveEffect::NavigateNoFade(_))),
@@ -2111,8 +2579,8 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: nanos,
                 has_music_mapping: true, valid_at_host_nanos: host, ..Default::default() },
             ..Default::default()
-        }, || host, &mut Vec::new());
-        let output = state.take_song_lua_output();
+        }, host as f64 / 1e9, || host, &mut Vec::new());
+        let output = state.stage.take_output();
         assert!(output.errors.is_empty(), "{:?}", output.errors);
         output
     }
@@ -2120,7 +2588,7 @@ return Def.ActorFrame {
     #[test]
     fn gameplay_out_transition_resolves_latest_explicit_next_screen() {
         use deadsync_theme_simply_love::{SimplyLoveEffect as Effect, SimplyLoveRuntimeRequest as Runtime};
-        use deadsync_theme_simply_love::screens::SimplyLoveScreen;
+        use deadsync_theme::Screen;
         let notes = std::iter::repeat_n("1000\n0000\n0000\n0000\n", 32).collect::<Vec<_>>().join(",\n");
         for target in ["ScreenGameplay", "ScreenSelectMusic"] {
             let script = format!(r#"
@@ -2155,8 +2623,8 @@ return Def.ActorFrame {{
                     stream_clock: GameplayStreamClockSnapshot { music_nanos: nanos,
                         has_music_mapping: true, valid_at_host_nanos: nanos as u64 + 1_000_000_000,
                         ..Default::default() }, ..Default::default()
-                }, || nanos as u64 + 1_000_000_000, &mut effects);
-                let output = state.take_song_lua_output();
+                }, (nanos as u64 + 1_000_000_000) as f64 / 1e9, || nanos as u64 + 1_000_000_000, &mut effects);
+                let output = state.stage.take_output();
                 assert!(output.errors.is_empty(), "{:?}", output.errors);
                 lifecycle.extend(output.source_broadcasts.iter()
                     .filter(|event| matches!(event.name.as_str(), "TargetOff" | "TargetEnd"))
@@ -2171,13 +2639,13 @@ return Def.ActorFrame {{
             let effects = completion.expect("out transition completes");
             let matches_target = match effects.as_slice() {
                 [Effect::Runtime(Runtime::ReloadSongLua)] => target == "ScreenGameplay",
-                [Effect::NavigateNoFade(SimplyLoveScreen::SelectMusic)] => target == "ScreenSelectMusic",
+                [Effect::NavigateNoFade(Screen::SelectMusic)] => target == "ScreenSelectMusic",
                 _ => false,
             };
             assert!(matches_target, "explicit target must select completed transition destination: {effects:?}");
             let mut effects = Vec::new();
-            gameplay::update(&mut state, 1.0, GameplayAudioSnapshot::default(), || 100_000_000_000, &mut effects);
-            assert!(effects.is_empty() && state.take_song_lua_output().source_broadcasts.is_empty(),
+            gameplay::update(&mut state, 1.0, GameplayAudioSnapshot::default(), 100.0, || 100_000_000_000, &mut effects);
+            assert!(effects.is_empty() && state.stage.take_output().source_broadcasts.is_empty(),
                 "completed transition is consumed once");
         }
     }
@@ -2202,7 +2670,7 @@ return Def.ActorFrame { OnCommand=function(self)
  end)
 end }
 "#, 0.0, "TIME=-10000:LEN=10000:MODS=*1000 1.8x");
-        assert_eq!(state.gameplay.mods.attacks.option_windows[0][0].start_second, 0.0);
+        assert_eq!(state.gameplay.attacks().option_windows[0][0].start_second, 0.0);
         update_judgment_control(&mut state, -250_000_000, 1_000_000_000);
         update_judgment_control(&mut state, 20_000_000, 1_020_000_000);
         let output = update_judgment_control(&mut state, 40_000_000, 1_040_000_000);
@@ -2238,12 +2706,12 @@ return Def.ActorFrame {
     end,
 }
 "#, 0.0, "TIME=2.802432:LEN=0.405405:MODS=Overhead, Onlyonecouples");
-        assert_eq!(state.gameplay.mods.attacks.option_windows[0].len(), 1);
-        assert!(state.gameplay.mods.attacks.option_windows[1].is_empty());
+        assert_eq!(state.gameplay.attacks().option_windows[0].len(), 1);
+        assert!(state.gameplay.attacks().option_windows[1].is_empty());
         update_judgment_control(&mut state, -250_000_000, 1_000_000_000);
         update_judgment_control(&mut state, 1_000_000_000, 2_000_000_000);
         update_judgment_control(&mut state, 2_000_000_000, 3_000_000_000);
-        assert!(!state.gameplay.mods.attacks.cleared_for_outro,
+        assert!(!state.gameplay.attacks().cleared_for_outro,
             "control ended before attack: last={}", state.gameplay.source.song.precise_last_second());
         let before = update_judgment_control(&mut state, 3_000_000_000, 4_000_000_000);
         assert!(!before.source_broadcasts.iter().any(|event| event.name == "AttackOptionsRebuilt"),
@@ -2272,7 +2740,7 @@ return Def.Actor {
         let output = update_judgment_control(&mut state, 0, 1_000_000_000);
         let event = output.source_broadcasts.iter().find(|event| event.name == "NumberRanges")
             .expect("authored number broadcast");
-        let params = event.params.as_ref().unwrap().as_ref().unwrap();
+        let params = legacy_params(event).unwrap().unwrap();
         assert_eq!(params["uint_max"].as_u64(), Some(u32::MAX as u64));
         assert_eq!(params["int_min"].as_i64(), Some(i32::MIN as i64));
         for key in ["beyond_uint", "below_int", "power", "fractional"] {
@@ -2331,7 +2799,7 @@ return Def.ActorFrame {
     #[test]
     fn gameplay_immediate_failure_draws_until_native_blank_transition_finishes() {
         use deadsync_theme_simply_love::SimplyLoveEffect as Effect;
-        use deadsync_theme_simply_love::screens::SimplyLoveScreen;
+        use deadsync_theme::Screen;
         for authored_out in [false, true] {
         let script = r#"
 local player = SCREENMAN:GetTopScreen():GetChild('PlayerP1')
@@ -2364,8 +2832,8 @@ return Def.ActorFrame {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos: time,
                     has_music_mapping: true, valid_at_host_nanos: host, ..Default::default() },
                 ..Default::default()
-            }, || host, &mut effects);
-            let output = state.take_song_lua_output();
+            }, host as f64 / 1e9, || host, &mut effects);
+            let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             let names: Vec<_> = output.source_broadcasts.iter().map(|event| event.name.as_str()).collect();
             assert_eq!(names, match frame {
@@ -2376,7 +2844,7 @@ return Def.ActorFrame {
             if frame < 3 {
                 assert!(effects.is_empty(), "failure stays on screen through the last draw");
             } else {
-                assert!(matches!(effects.as_slice(), [Effect::NavigateNoFade(SimplyLoveScreen::Evaluation)]));
+                assert!(matches!(effects.as_slice(), [Effect::NavigateNoFade(Screen::Evaluation)]));
             }
         }
         }
@@ -2486,8 +2954,7 @@ return Def.ActorFrame {
         let mut recorded = output.draw_frames[0].clone();
         assert!(recorded.immediate);
         assert_eq!(recorded.ops.len(), 3, "Begin, Quad, Finish; the proxy has no target yet");
-        let Op::Draw { state: frozen, parents, .. } = &recorded.ops[1] else { panic!("frozen Quad") };
-        let frozen = *frozen;
+        let Some(Op::Draw { state: frozen, parents, .. }) = recorded.ops.get(1) else { panic!("frozen Quad") };
         assert_eq!([frozen.x, frozen.y], [3.0, 5.0]);
         assert_eq!(frozen.diffuse, [0.25,0.5,0.75,1.0]);
         assert!(parents.is_empty(), "BeginRenderingTo resets the translated/rotated ancestor stack");
@@ -2500,13 +2967,15 @@ return Def.ActorFrame {
             _ => None,
         }).collect();
         for owner in &mut recorded.owners { *owner = local[&*owner]; }
-        for op in &mut recorded.ops {
+        let mut ops = recorded.ops.iter().collect::<Vec<_>>();
+        for op in &mut ops {
             match op {
                 Op::Begin { capture, .. } | Op::Finish { capture } => *capture = local[&*capture],
                 Op::Draw { source: Source::Overlay(index), .. } => *index = local[&*index],
                 _ => {}
             }
         }
+        recorded.ops = ops.into();
         let visuals = &state.gameplay.mods.song_lua_visuals;
         let overlays = match group {
             Target::Root(_) => &visuals.overlays,
@@ -2514,7 +2983,7 @@ return Def.ActorFrame {
             Target::Background(layer, _) => &visuals.background_visual_layers[layer].overlays,
         };
         let states = overlays.iter().map(|actor| actor.initial_state).collect::<Vec<_>>();
-        let mut composer = WholeSongComposer::new(overlays);
+        let mut composer = WholeSongComposer::new(overlays, MEDIA_PROBES.movie_dimensions);
         composer.set_draw_frames(overlays, &[recorded.clone()]);
         let context = state.song_lua.as_ref().unwrap().context();
         let screen = [context.screen_width, context.screen_height];
@@ -2527,7 +2996,10 @@ return Def.ActorFrame {
         let early = super::interactive::submitted_rows(&first[0]);
         let late = super::interactive::submitted_rows(&first[1]);
         assert_eq!(early.len(), 6);
-        assert!(early.iter().all(|v| (v[6]-0.25).abs()<0.002 && (v[7]-0.5).abs()<0.002 && (v[8]-0.75).abs()<0.002));
+        // Native RageTypes.h::FTOC packs the submitted color into 256 bins.
+        let packed_diffuse = [64.0 / 255.0, 128.0 / 255.0, 192.0 / 255.0];
+        assert!(early.iter().all(|v| v[6..9].iter().zip(packed_diffuse)
+            .all(|(&actual, expected)| (actual - expected).abs() < 1e-6)), "{early:?}");
         let min = |rows: &[[f32;10]], axis: usize| rows.iter().map(|v|v[axis]).fold(f32::INFINITY,f32::min);
         let max = |rows: &[[f32;10]], axis: usize| rows.iter().map(|v|v[axis]).fold(f32::NEG_INFINITY,f32::max);
         assert!((min(&early,0) - (-1.0-1.0/screen[0])).abs()<0.00001);
@@ -2540,6 +3012,140 @@ return Def.ActorFrame {
         assert_eq!(second.len(), 1, "later frames keep automatic drawing without repeating the early pass");
         assert!(update_judgment_control(&mut state, 20_000_000, 1_004_000_000).draw_frames.is_empty());
         assert_eq!(frozen.diffuse, [0.25,0.5,0.75,1.0], "later commands cannot mutate the retained submission");
+    }
+
+
+    #[test]
+    fn gameplay_live_draw_callback_retains_each_submission_and_target_scope() {
+        use deadsync_song_lua::{SongLuaDrawOp as Op, SongLuaDrawSource as Source, SongLuaLiveTarget as Target};
+        use deadsync_song_lua::playback::actor_conformance::WholeSongComposer;
+        let mut state = owned_judgment_control("normal-live-draw", "1000\n0000\n0000\n0001\n", r#"
+return Def.ActorFrame {
+    InitCommand=function(self) self:xy(401,211):rotationz(30):fov(60) end,
+    OnCommand=function(self)
+        self:sleep(9999)
+        local q=self:GetChild('Paint')
+        q:xy(2,3):diffuse(1,1,0,1):Draw()
+        self:SetDrawFunction(function(self)
+            local target=self:GetChild('Target'):GetTexture()
+            q:xy(3,5):diffuse(1,0,0,1):Draw()
+            target:BeginRenderingTo(true)
+            q:xy(11,13):diffuse(0,1,0,1):Draw()
+            target:FinishRenderingTo()
+            q:xy(19,23):diffuse(0,0,1,1):Draw()
+            q:xy(100,101):diffuse(1,0,1,1)
+        end)
+    end,
+    Def.ActorFrameTexture {
+        Name='Target',
+        InitCommand=function(self)
+            self:SetTextureName('NormalLiveTarget'):SetWidth(SCREEN_WIDTH):SetHeight(SCREEN_HEIGHT)
+                :EnableAlphaBuffer(true):Create()
+        end,
+    },
+    Def.Quad { Name='Paint', InitCommand=function(self) self:zoomto(7,11) end },
+}
+"#, 0.0);
+        gameplay::update(&mut state, 0.002, GameplayAudioSnapshot {
+            stream_clock: GameplayStreamClockSnapshot { music_nanos: -250_000_000,
+                has_music_mapping: true, valid_at_host_nanos: 1_000_000_000, ..Default::default() },
+            ..Default::default()
+        }, 1.0, || 1_000_000_000, &mut Vec::new());
+        let scene = state.song_lua.as_ref().unwrap();
+        let screen = [scene.context().screen_width, scene.context().screen_height];
+        let mut checks = super::interactive::DrawChecks::default();
+        let mut mismatches = Vec::new();
+        checks.compare(&state, &[], screen, [0.0,0.0], std::path::Path::new("normal-live-draw.lua"), &mut mismatches)
+            .expect("the comparator can compose both immediate and normal submissions");
+        assert_eq!(checks.uncompared_immediate_draws, 1);
+        assert_eq!(checks.uncompared_normal_draws, 3, "normal RGB calls are not extra immediate calls");
+        assert_eq!(checks.failures, 0);
+        assert!(mismatches.is_empty());
+        let output = state.stage.take_output();
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        assert_eq!(output.draw_frames.iter().map(|frame| frame.immediate).collect::<Vec<_>>(), [true, false],
+            "the command Draw precedes the completed normal callback");
+        assert!(state.stage.song_lua.draw_frames().is_empty(), "taking output consumes both frame kinds once");
+        let normal = &output.draw_frames[1];
+        assert_eq!(normal.ops.len(), 5, "Draw, Begin, Draw, Finish, Draw");
+        let calls = normal.ops.iter().filter_map(|op| match op {
+            Op::Draw { source, state, parents, camera, .. } => Some((source, state, parents, camera)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|call| call.0 == calls[0].0), "all calls draw the same owned Quad");
+        for (call, (xy, color)) in calls.iter().zip([
+            ([3.0,5.0], [1.0,0.0,0.0,1.0]),
+            ([11.0,13.0], [0.0,1.0,0.0,1.0]),
+            ([19.0,23.0], [0.0,0.0,1.0,1.0]),
+        ]) {
+            assert_eq!([call.1.x, call.1.y], xy);
+            assert_eq!(call.1.diffuse, color, "later setters cannot replace an earlier submission");
+        }
+        assert!(!calls[0].2.is_empty() && calls[0].3.is_some());
+        assert!(calls[1].2.is_empty() && calls[1].3.is_none(), "BeginRenderingTo resets parents and camera");
+        assert_eq!(calls[0].2, calls[2].2, "FinishRenderingTo restores the caller transform");
+        assert_eq!(calls[0].3, calls[2].3, "FinishRenderingTo restores the caller camera");
+        assert_eq!(calls[0].3.as_ref().and_then(|camera| camera.fov), Some(60.0));
+        assert!(matches!(normal.ops.get(1), Some(Op::Begin { preserve: true, .. })));
+        assert!(matches!((normal.ops.get(1), normal.ops.get(3)),
+            (Some(Op::Begin { capture: a, .. }), Some(Op::Finish { capture: b })) if a == b));
+
+        let bindings = state.song_lua.as_ref().unwrap().visual_draw_bindings();
+        let group = bindings.iter().find(|(global, _)| *global == normal.owners[0]).unwrap().1;
+        let local: std::collections::BTreeMap<_, _> = bindings.iter().filter_map(|&(global, target)| match (group, target) {
+            (Target::Root(_), Target::Root(index)) => Some((global, index)),
+            (Target::Foreground(a, _), Target::Foreground(b, index)) if a == b => Some((global, index)),
+            (Target::Background(a, _), Target::Background(b, index)) if a == b => Some((global, index)),
+            _ => None,
+        }).collect();
+        let mut frames = output.draw_frames.clone();
+        for frame in &mut frames {
+            for owner in &mut frame.owners { *owner = local[&*owner]; }
+            let mut ops = frame.ops.iter().collect::<Vec<_>>();
+            for op in &mut ops {
+                match op {
+                    Op::Begin { capture, .. } | Op::Finish { capture } => *capture = local[&*capture],
+                    Op::Draw { source: Source::Overlay(index), .. } => *index = local[&*index],
+                    _ => {}
+                }
+            }
+            frame.ops = ops.into();
+        }
+        let visuals = &state.gameplay.mods.song_lua_visuals;
+        let overlays = match group {
+            Target::Root(_) => &visuals.overlays,
+            Target::Foreground(layer, _) => &visuals.foreground_visual_layers[layer].overlays,
+            Target::Background(layer, _) => &visuals.background_visual_layers[layer].overlays,
+        };
+        let states = overlays.iter().map(|actor| actor.initial_state).collect::<Vec<_>>();
+        let mut composer = WholeSongComposer::new(overlays, MEDIA_PROBES.movie_dimensions);
+        let composed = frames.iter().flat_map(|frame|
+            composer.render_recorded_frame(overlays, &states, frame, screen, frame.second, 0.0))
+            .map(|(_, frame)| frame).collect::<Vec<_>>();
+        assert_eq!(composed.len(), 4);
+        let rows = composed.iter().map(super::interactive::submitted_rows).collect::<Vec<_>>();
+        for (rows, rgb) in rows.iter().zip([[1.0,1.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]) {
+            assert_eq!(rows.len(), 6);
+            assert!(rows.iter().all(|row| row[6..9] == rgb), "each already-composed pass retains its own color");
+        }
+        assert!(rows[1].iter().any(|row| (row[3]-1.0).abs() > 0.1), "outside the target retains perspective");
+        assert!(rows[2].iter().all(|row| row[3] == 1.0), "the target draw is orthographic");
+        let min = |rows: &[[f32;10]], axis: usize| rows.iter().map(|v|v[axis]).fold(f32::INFINITY,f32::min);
+        let max = |rows: &[[f32;10]], axis: usize| rows.iter().map(|v|v[axis]).fold(f32::NEG_INFINITY,f32::max);
+        assert!((min(&rows[2],0) - (-1.0+15.0/screen[0])).abs()<0.00001);
+        assert!((max(&rows[2],0) - (-1.0+29.0/screen[0])).abs()<0.00001);
+        assert!((min(&rows[2],1) - (1.0-37.0/screen[1])).abs()<0.00001);
+        assert!((max(&rows[2],1) - (1.0-15.0/screen[1])).abs()<0.00001);
+        assert_ne!(rows[1][0][..4], rows[3][0][..4]);
+        composer.set_draw_frames(overlays, &frames);
+        let captures = composer.render_layer_capture_frames(overlays, &states, screen, normal.second, 0.0);
+        assert_eq!(captures.len(), 1, "normal callback ownership suppresses the target's automatic pass");
+        assert_eq!(super::interactive::submitted_rows(&captures[0]), rows[2]);
+        let later = update_judgment_control(&mut state, 20_000_000, 1_004_000_000);
+        assert_eq!(later.draw_frames.len(), 1, "later updates retain one new normal frame and no repeated immediate draw");
+        assert!(!later.draw_frames[0].immediate);
+        assert_eq!(calls[0].1.diffuse, [1.0,0.0,0.0,1.0]);
     }
 
     #[test]
@@ -2562,9 +3168,9 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: -250_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 1_000_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_000_000_000, &mut Vec::new());
-        assert_eq!(state.song_lua_draw_frames().len(), 1);
-        assert_eq!(state.song_lua_draw_frames()[0].ops.len(), 3, "native nil-target proxy adds no submission");
+        }, 1.0, || 1_000_000_000, &mut Vec::new());
+        assert_eq!(state.stage.song_lua.draw_frames().len(), 1);
+        assert_eq!(state.stage.song_lua.draw_frames()[0].ops.len(), 3, "native nil-target proxy adds no submission");
         let scene = state.song_lua.as_ref().unwrap();
         let screen = [scene.context().screen_width, scene.context().screen_height];
         let mut checks = super::interactive::DrawChecks::default();
@@ -2608,10 +3214,10 @@ return Def.ActorFrame {
             "native UpdateJudgedRows precedes the avoidance marking pass");
         let output = update_judgment_control(&mut state, avoided + 2_000_000, 2_002_000_000);
         let columns: Vec<_> = output.source_broadcasts.iter().filter(|event| event.name == "AvoidMineJudgment")
-            .map(|event| event.params.as_ref().unwrap().as_ref().unwrap()["column"].as_u64().unwrap()).collect();
+            .map(|event| legacy_params(event).unwrap().unwrap()["column"].as_u64().unwrap()).collect();
         assert_eq!(columns, [0, 2, 3], "avoided mine Judgment dispatches every owned mine on the next update");
-        assert_eq!(output.source_broadcasts.iter().find(|event| event.name == "MineObserver").unwrap()
-            .params.as_ref().unwrap().as_ref().unwrap()["count"], json!(3), "mine messages precede foreground update");
+        assert_eq!(legacy_params(output.source_broadcasts.iter().find(|event| event.name == "MineObserver").unwrap())
+            .unwrap().unwrap()["count"], json!(3), "mine messages precede foreground update");
         assert_eq!(state.gameplay.players()[0].life, 0.125, "synchronous Lua player writes reach gameplay");
         let later = update_judgment_control(&mut state, avoided + 4_000_000, 2_004_000_000);
         assert!(!later.source_broadcasts.iter().any(|event| event.name == "AvoidMineJudgment"), "each mine dispatches once");
@@ -2644,8 +3250,8 @@ return Def.Actor {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos:now,
                     has_music_mapping:true, valid_at_host_nanos:(now+5_000_000_000) as u64,
                     ..Default::default() }, ..Default::default()
-            }, || (now+5_000_000_000) as u64, &mut effects);
-            let output=state.take_song_lua_output();
+            }, (now+5_000_000_000) as f64 / 1e9, || (now+5_000_000_000) as u64, &mut effects);
+            let output=state.stage.take_output();
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             judgments.extend(output.source_broadcasts.into_iter().filter(|event| event.name=="FinalMineJudgment"));
             if effects.iter().any(|effect| matches!(effect,
@@ -2671,7 +3277,7 @@ return Def.Actor {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos:now,
                     has_music_mapping:true, valid_at_host_nanos:(now+5_000_000_000) as u64,
                     ..Default::default() }, ..Default::default()
-            }, || (now+5_000_000_000) as u64, &mut effects);
+            }, (now+5_000_000_000) as f64 / 1e9, || (now+5_000_000_000) as u64, &mut effects);
             if effects.iter().any(|effect| matches!(effect,
                 deadsync_theme_simply_love::SimplyLoveEffect::Navigate(_))) {
                 handed_off=true;
@@ -2737,7 +3343,7 @@ return Def.ActorFrame {
 "#).unwrap();
         let song = Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&simfile, 0.0).unwrap());
         let chart = Arc::new(song.charts[0].clone());
-        let payload = Arc::new(deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
+        let payload = Arc::new(load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
         let profiles = std::array::from_fn(|_| deadsync_profile::Profile::default());
         let scroll = profiles.each_ref().map(|profile| profile.scroll_speed);
         let mut context = SongLuaCompileContext::new(&dir, "natural owned End");
@@ -2764,12 +3370,12 @@ return Def.ActorFrame {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos: at,
                     has_music_mapping: true, valid_at_host_nanos: at as u64 + 1_000_000_000,
                     ..Default::default() }, ..Default::default()
-            }, || at as u64 + 1_000_000_000, &mut effects);
-            let output = state.take_song_lua_output();
+            }, (at as u64 + 1_000_000_000) as f64 / 1e9, || at as u64 + 1_000_000_000, &mut effects);
+            let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             for event in &output.source_broadcasts {
                 if event.name == "OwnedEnd" {
-                    let params = event.params.as_ref().unwrap().as_ref().unwrap();
+                    let params = legacy_params(event).unwrap().unwrap();
                     lifecycle.push(format!("End{}", params["count"]));
                     ends.push(params.clone());
                 }
@@ -2777,7 +3383,7 @@ return Def.ActorFrame {
                 after_end += usize::from(event.name == "AfterEnd");
             }
             if effects.iter().any(|effect| matches!(effect,
-                deadsync_theme_simply_love::SimplyLoveEffect::NavigateNoFade(deadsync_theme_simply_love::screens::SimplyLoveScreen::Evaluation))) {
+                deadsync_theme_simply_love::SimplyLoveEffect::NavigateNoFade(deadsync_theme::Screen::Evaluation))) {
                 assert!(!output.source_broadcasts.iter().any(|event| event.name == "AliveDraw"),
                     "a popped screen is not drawn");
                 navigated = true;
@@ -2791,8 +3397,8 @@ return Def.ActorFrame {
         assert_eq!(state.gameplay.players()[0].life, 0.375, "End player writes reach the owned gameplay state");
         assert_eq!(after_end, 0, "screen End does not advance queues it creates");
         effects.clear();
-        gameplay::update(&mut state, 1.0, GameplayAudioSnapshot::default(), || 100_000_000_000, &mut effects);
-        let output = state.take_song_lua_output();
+        gameplay::update(&mut state, 1.0, GameplayAudioSnapshot::default(), 100.0, || 100_000_000_000, &mut effects);
+        let output = state.stage.take_output();
         assert!(output.source_broadcasts.is_empty() && effects.is_empty(), "screen End and draw run only once");
     }
 
@@ -2885,7 +3491,7 @@ return Def.ActorFrame {
         let config = GameplayConfig::default();
         let song = Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&simfile, 0.0).unwrap());
         let chart = Arc::new(song.charts[0].clone());
-        let payload = Arc::new(deadsync_simfile::app_runtime::load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
+        let payload = Arc::new(load_gameplay_charts(&song, &[0], 0.0).unwrap().remove(0));
         let mut context = SongLuaCompileContext::new(&dir, "engine tap");
         context.live = true;
         context.defer_initial_live_update = true;
@@ -2909,21 +3515,21 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: -250_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 800_000_000, ..Default::default() },
             ..Default::default()
-        }, || 800_000_000, &mut effects);
-        let first = state.take_song_lua_output();
+        }, 0.8, || 800_000_000, &mut effects);
+        let first = state.stage.take_output();
         assert!(first.errors.is_empty(), "{:?}", first.errors);
         let initial = first.source_broadcasts.iter().find(|event| event.name == "EngineStartup")
             .expect("zero-delta input activates the foreground");
         assert_eq!(initial.music_seconds, -0.25);
-        assert_eq!(initial.params.as_ref().unwrap().as_ref().unwrap()["music"].as_f64(), Some(-0.25));
+        assert_eq!(legacy_params(initial).unwrap().unwrap()["music"].as_f64(), Some(-0.25));
         // Foreground uses the music-position delta. Keep successive clock
         // inputs 100ms apart, as well as their wall-frame delta.
         gameplay::update(&mut state, 0.1, GameplayAudioSnapshot {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: tap_time - 100_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 900_000_000, ..Default::default() },
             ..Default::default()
-        }, || 900_000_000, &mut effects);
-        let startup = state.take_song_lua_output();
+        }, 0.9, || 900_000_000, &mut effects);
+        let startup = state.stage.take_output();
         assert!(startup.errors.is_empty(), "{:?}", startup.errors);
         let expected_beat = context.song_timing.as_ref().unwrap()
             .get_song_position(tap_time as f32 / 1_000_000_000.0).beat;
@@ -2931,8 +3537,8 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: tap_time,
                 has_music_mapping: true, valid_at_host_nanos: 1_000_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_000_000_000, &mut effects);
-        let output = state.take_song_lua_output();
+        }, 1.0, || 1_000_000_000, &mut effects);
+        let output = state.stage.take_output();
         assert!(output.errors.is_empty(), "{:?}", output.errors);
         assert_eq!(state.gameplay.players_runtime.players[0].life, 0.125,
             "native judgment dispatch applies Lua writes before row scoring and foreground update");
@@ -2949,8 +3555,8 @@ return Def.ActorFrame {
             state.song_lua.is_some(), state.gameplay.note_field_tap_callback.is_some());
         // Player.cpp updates its own actor children before judging. Custom
         // explosions in SongForeground update after that Player callback.
-        let observation = output.source_broadcasts.iter().find(|event| event.name == "EngineObserve")
-            .expect("foreground observer").params.as_ref().unwrap().as_ref().unwrap();
+        let observation = legacy_params(output.source_broadcasts.iter().find(|event| event.name == "EngineObserve")
+            .expect("foreground observer")).unwrap().unwrap();
         assert_eq!(observation["taps"], serde_json::json!(1), "callback precedes the foreground update");
         assert!((observation["left"].as_f64().unwrap() - 0.15).abs() < 1e-6,
             "new foreground tween consumes this frame's delta: observation={observation}, music_ns={}, tap={:?}",
@@ -2968,8 +3574,8 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: tap_time + 100_000_000,
                 has_music_mapping: true, valid_at_host_nanos: 1_100_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_100_000_000, &mut effects);
-        let next = state.take_song_lua_output();
+        }, 1.1, || 1_100_000_000, &mut effects);
+        let next = state.stage.take_output();
         assert!(next.errors.is_empty(), "{:?}", next.errors);
         assert!(!next.source_broadcasts.iter().any(|event| event.name == "EngineJudgment"));
         assert!(!next.source_broadcasts.iter().any(|event| event.name.starts_with("EngineStep")));
@@ -2980,8 +3586,8 @@ return Def.ActorFrame {
             stream_clock: GameplayStreamClockSnapshot { music_nanos: hold_time,
                 has_music_mapping: true, valid_at_host_nanos: 1_500_000_000, ..Default::default() },
             ..Default::default()
-        }, || 1_500_000_000, &mut effects);
-        let held = state.take_song_lua_output();
+        }, 1.5, || 1_500_000_000, &mut effects);
+        let held = state.stage.take_output();
         assert!(held.errors.is_empty(), "{:?}", held.errors);
         assert_eq!(held.source_broadcasts.iter().filter(|event| event.name == "EngineHold").count(), 1);
         assert!(!held.source_broadcasts.iter().any(|event| event.name.starts_with("EngineStep")),
@@ -2995,8 +3601,8 @@ return Def.ActorFrame {
                 stream_clock: GameplayStreamClockSnapshot { music_nanos: music,
                     has_music_mapping: true, valid_at_host_nanos: 2_000_000_000 + index as u64 * 100_000_000,
                     ..Default::default() }, ..Default::default()
-            }, || 2_000_000_000, &mut effects);
-            let output = state.take_song_lua_output();
+            }, 2.0 + index as f64 * 0.1, || 2_000_000_000, &mut effects);
+            let output = state.stage.take_output();
             assert!(output.errors.is_empty(), "{:?}", output.errors);
             let offs: Vec<_> = output.source_broadcasts.iter().filter(|event| event.name == "EngineOff").collect();
             assert_eq!(offs.len(), usize::from(index == 1), "Off runs on LeaveGameplay, after one actor update");
@@ -3222,6 +3828,221 @@ return Def.ActorFrame {
     }
 
     #[test]
+    fn caught_stale_actor_calls_keep_attempted_args_and_lua_errors() {
+        use deadsync_song_lua::{
+            SongLuaCompileContext, SongLuaNoteskinResolver, compile_song_lua,
+        };
+        use std::{fs, sync::Arc};
+        super::start_call_log(250_000).expect("install observational logger");
+        let dir = std::env::temp_dir()
+            .join(format!("deadsync-stale-call-trace-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("stale call test directory");
+        let entry = dir.join("stale-calls.lua");
+        fs::write(&entry, r#"
+return Def.ActorFrame {
+    OnCommand=function(self)
+        local wrapper = self:AddWrapperState()
+        wrapper.saved = 'retained Lua field'
+        assert(wrapper:x(4) == wrapper)
+        local selected = wrapper.x
+        assert(self:RemoveWrapperState(1) == self)
+        local ok, err = pcall(selected, wrapper, 0)
+        assert(not ok and type(err) == 'string' and err:find('released', 1, true))
+        assert(wrapper.saved == 'retained Lua field')
+        assert(self:GetNumWrapperStates() == 0)
+        assert(self:x(9) == self and self:GetX() == 9)
+        self:aux(73)
+    end,
+}
+"#).expect("write stale call control");
+        let mut context = SongLuaCompileContext::new(&dir, "caught stale actor call");
+        context.live = true;
+        let compiled = compile_song_lua::<(), (), _>(
+            &entry, &context, SongLuaNoteskinResolver::default(),
+            |_, _, _| Ok(Arc::<[()]>::from([])), |_| None, |_, _| None,
+        ).expect("compile stale call control");
+        assert!(compiled.live_scene.is_some());
+        let events = super::CALL_EVENTS.with_borrow(|capture| capture.events.clone());
+        let calls = events.iter().filter(|event| event["operation"] == "Actor.x").collect::<Vec<_>>();
+        assert_eq!(calls.len(), 3, "{events:?}");
+        assert_eq!(calls.iter().map(|event| event["args"].clone()).collect::<Vec<_>>(),
+            [serde_json::json!([4]), serde_json::json!([0]), serde_json::json!([9])]);
+        for event in &calls {
+            assert_eq!(event["kind"], "call");
+            assert_eq!(event["phase"], "callback");
+            assert!(event["source"].as_str().unwrap().ends_with("stale-calls.lua"));
+        }
+        assert!(calls[1]["results"].is_null(), "a failed call has no invented return values");
+        assert!(calls[1]["tween_time_left"].is_null(), "native does not query a failed binding");
+        assert_eq!(calls[0]["tween_time_left"], 0.0);
+        assert_eq!(calls[2]["tween_time_left"], 0.0);
+        assert!(events.iter().any(|event| event["operation"] == "Actor.aux"
+            && event["args"] == serde_json::json!([73])),
+            "the caught error, raw fields, removed lifetime and later call all kept their Lua semantics");
+        assert!(!events.iter().any(|event| event["kind"] == "trace-error"), "{events:?}");
+    }
+
+    #[test]
+    fn attempted_call_encoding_errors_remain_diagnostic_failures() {
+        use deadsync_song_lua::{
+            SongLuaCompileContext, SongLuaNoteskinResolver, compile_song_lua,
+        };
+        use std::{fs, sync::Arc};
+        super::start_call_log(250_000).expect("install observational logger");
+        let dir = std::env::temp_dir()
+            .join(format!("deadsync-call-encoding-trace-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("encoding error test directory");
+        let entry = dir.join("encoding-error.lua");
+        fs::write(&entry, r#"
+return Def.ActorFrame {
+    OnCommand=function(self)
+        local wrapper = self:AddWrapperState()
+        wrapper.saved = 'retained Lua field'
+        assert(wrapper:x(4) == wrapper)
+        local selected = wrapper.x
+        assert(self:RemoveWrapperState(1) == self)
+        local function stale_x(extra)
+            -- The selected x forward observes every argument. Its retained
+            -- binding rejects the removed owner before reading either value.
+            local ok, err = pcall(selected, wrapper, 0, extra)
+            return ok, err
+        end
+        local baseline_ok, baseline_error = stale_x(0)
+        assert(not baseline_ok and type(baseline_error) == 'string')
+        assert(baseline_error:find('released', 1, true))
+        local malformed = {__songlua_actor_type='Actor', Name='cycle'}
+        malformed.__songlua_parent = malformed
+        local ok, err = stale_x(malformed)
+        assert(not ok and type(err) == 'string')
+        assert(err == baseline_error)
+        assert(not err:find('cycle in actor query ancestry', 1, true))
+        assert(wrapper.saved == 'retained Lua field')
+        assert(self:GetNumWrapperStates() == 0)
+        assert(self:aux(74) == self and self:getaux() == 74)
+    end,
+}
+"#).expect("write encoding error control");
+        let mut context = SongLuaCompileContext::new(&dir, "observer encoding failure");
+        context.live = true;
+        let compiled = compile_song_lua::<(), (), _>(
+            &entry, &context, SongLuaNoteskinResolver::default(),
+            |_, _, _| Ok(Arc::<[()]>::from([])), |_| None, |_, _| None,
+        ).expect("compile encoding error control");
+        assert!(compiled.live_scene.is_some());
+        let events = super::CALL_EVENTS.with_borrow(|capture| capture.events.clone());
+        let calls = events.iter().filter(|event| event["operation"] == "Actor.x")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 3, "{events:?}");
+        assert_eq!(calls[0]["kind"], "call");
+        assert_eq!(calls[0]["args"], serde_json::json!([4]));
+        assert_eq!(calls[0]["tween_time_left"], 0.0);
+        assert_eq!(calls[1]["kind"], "call");
+        assert_eq!(calls[1]["args"], serde_json::json!([0, 0]));
+        assert_eq!(calls[2]["kind"], "trace-error");
+        for event in &calls[1..] {
+            assert!(event["results"].is_null(), "a failed binding has no invented results");
+            assert!(event["tween_time_left"].is_null(), "a failed binding is not queried again");
+        }
+        let failed = events.iter().filter(|event| event["kind"] == "trace-error").collect::<Vec<_>>();
+        assert_eq!(failed.len(), 1, "{events:?}");
+        assert_eq!(failed[0]["operation"], "Actor.x");
+        assert!(failed[0]["error"].as_str().unwrap().contains("cycle in actor query ancestry"));
+        let failed_index = events.iter().position(|event| event["kind"] == "trace-error").unwrap();
+        let later_call = events.iter().position(|event| event["operation"] == "Actor.aux"
+            && event["kind"] == "call" && event["args"] == serde_json::json!([74]));
+        assert!(later_call.is_some_and(|index| index > failed_index),
+            "observer stack cleanup must preserve the authored pcall and later successful call");
+    }
+
+    #[test]
+    fn synchronous_setter_callbacks_keep_native_observation_order_and_restore_scope() {
+        use deadsync_song_lua::{
+            SongLuaCompileContext, SongLuaNoteskinResolver, compile_song_lua,
+        };
+        use std::{fs, sync::Arc};
+        super::start_call_log(250_000).expect("install observational logger");
+        let dir = std::env::temp_dir()
+            .join(format!("deadsync-synchronous-call-trace-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("synchronous call test directory");
+        let entry = dir.join("synchronous-calls.lua");
+        fs::write(&entry, r#"
+return Def.Actor {
+    OnCommand=function(self)
+        self.seen = 0
+        assert(GAMESTATE:SetCurrentSteps(0, nil) == GAMESTATE)
+        assert(self.seen == 2)
+        self:aux(60)
+        local ok, err = pcall(GAMESTATE.SetCurrentSteps, GAMESTATE, 'invalid-player', nil)
+        assert(not ok and type(err) == 'string')
+        self:aux(61)
+        assert(GAMESTATE:GetCurrentSteps(0) == nil)
+        self:aux(62)
+    end,
+    CurrentStepsP1ChangedMessageCommand=function(self)
+        if self.seen == nil then return end
+        local count = self.seen + 1
+        self.seen = count
+        self:aux(40 + count)
+        assert(GAMESTATE:GetCurrentSteps(0) == nil)
+        if count == 1 then
+            assert(GAMESTATE:SetCurrentSteps(0, nil) == GAMESTATE)
+        end
+        self:aux(50 + count)
+    end,
+}
+"#).expect("write synchronous setter control");
+        let mut context = SongLuaCompileContext::new(&dir, "synchronous setter callback trace");
+        context.live = true;
+        let compiled = compile_song_lua::<(), (), _>(
+            &entry, &context, SongLuaNoteskinResolver::default(),
+            |_, _, _| Ok(Arc::<[()]>::from([])), |_| None, |_, _| None,
+        ).expect("compile synchronous setter control");
+        assert!(compiled.live_scene.is_some());
+        let events = super::CALL_EVENTS.with_borrow(|capture| capture.events.iter()
+            .filter(|event| event["source"].as_str().is_some_and(|source|
+                source.ends_with("synchronous-calls.lua")))
+            .cloned().collect::<Vec<_>>());
+        let begin = events.iter().position(|event| event["operation"] == "GameState.SetCurrentSteps")
+            .expect("observed initiating setter");
+        let events = &events[begin..];
+        let order = events.iter().filter_map(|event| {
+            match event["operation"].as_str()? {
+                "GameState.SetCurrentSteps" => Some(if event["args"][0] == "invalid-player" {
+                    "set.bad".to_owned()
+                } else { "set".to_owned() }),
+                "GameState.GetCurrentSteps" => Some("get".to_owned()),
+                "Actor.aux" => Some(format!("aux{}", event["args"][0].as_i64().unwrap())),
+                operation @ ("command.begin" | "command.end")
+                    if event["command"].as_str().is_some_and(|name|
+                        name.starts_with("CurrentStepsP1Changed")) =>
+                {
+                    Some(operation.strip_prefix("command.").unwrap().to_owned())
+                }
+                _ => None,
+            }
+        }).collect::<Vec<_>>();
+        // GameState.cpp's BroadcastOnChangePtr invokes the message handlers
+        // synchronously. SongLuaTrace appends each setter before invoking it,
+        // including reentry, and merges return details into that same event.
+        assert_eq!(order, [
+            "set", "begin", "aux41", "get", "set", "begin", "aux42", "get",
+            "aux52", "end", "aux51", "end", "aux60", "set.bad", "aux61", "get", "aux62",
+        ], "{events:?}");
+        for event in events.iter().filter(|event| event["operation"] == "GameState.GetCurrentSteps") {
+            assert_eq!(event["results"], serde_json::json!([{"type":"nil"}]));
+        }
+        let failed = events.iter().find(|event| event["operation"] == "GameState.SetCurrentSteps"
+            && event["args"][0] == "invalid-player").expect("attempted invalid setter");
+        assert_eq!(failed["kind"], "call");
+        assert_eq!(failed["args"], serde_json::json!(["invalid-player", {"type":"nil"}]));
+        assert!(failed["results"].is_null());
+        for event in events.iter().filter(|event| event["operation"] == "Actor.aux") {
+            assert_eq!(event["tween_time_left"], 0.0);
+        }
+        assert!(!events.iter().any(|event| event["kind"] == "trace-error"), "{events:?}");
+    }
+
+    #[test]
     fn actor_and_query_trace_keep_lua_callers() {
         use super::start_call_log;
         use deadsync_song_lua::{
@@ -3412,6 +4233,8 @@ end}
                 beat: 0.25,
                 music_seconds: 0.25,
                 screen_seconds: 0.25,
+                gameplay_seconds: 0.0,
+                steps_seconds: 0.0,
                 delta_seconds: 0.01,
                 uptime_seconds: None,
                 gameplay_outro: false,
@@ -3616,6 +4439,8 @@ end}
             ("mismatches", json!([{"field":"command_query_event"}])),
             ("errors", json!(["callback failure"])),
             ("errors", json!(null)),
+            ("interactive", json!({"draw_vibration_scopes_without_native_inputs":1})),
+            ("interactive", json!({"unreplayed_render_random_inputs":1})),
         ] {
             let mut failed = report.clone();
             failed[field] = value;
@@ -3926,8 +4751,7 @@ fn broadcast_event(event: &deadsync_song_lua::SongLuaLiveBroadcast, simfile: &Pa
         }
     }
     let mut args = vec![json!(event.name)];
-    if let Ok(Some(params)) = &event.params {
-        let mut params = params.clone();
+    if let Ok(Some(mut params)) = legacy_params(event) {
         let song_dir = format!(
             "{}/",
             simfile
@@ -4029,6 +4853,47 @@ pub(crate) enum Scope {
     ThroughSecond(f64),
 }
 
+#[derive(Clone, Copy)]
+struct ProductionReplayCoverage {
+    frames: usize,
+    expected_frames: usize,
+    scenes: u64,
+    expected_scenes: u64,
+    stage_samples: usize,
+    expected_stage_samples: usize,
+    stage_fields: usize,
+    inputs: usize,
+    expected_inputs: usize,
+    draws: usize,
+    expected_draws: usize,
+}
+
+impl ProductionReplayCoverage {
+    fn passed(self, scope: Scope, mismatches: &[Value], errors: &[String], interactive: &Value) -> bool {
+        scope == Scope::Full
+            && self.expected_frames > 0 && self.frames == self.expected_frames
+            && self.expected_scenes > 0 && self.scenes == self.expected_scenes
+            && self.expected_stage_samples > 0 && self.stage_samples == self.expected_stage_samples
+            && self.stage_fields > 0
+            && self.inputs == self.expected_inputs
+            && self.draws == self.expected_draws
+            && mismatches.is_empty() && errors.is_empty()
+            && interactive["draw_mismatches"] == 0
+            && interactive["draw_vibration_scopes_without_native_inputs"] == 0
+            && interactive["unreplayed_render_random_inputs"] == 0
+    }
+
+    fn drawable_coverage_exercised(self) -> bool { self.draws > 0 }
+
+    fn pending_drawable_coverage(self) -> Option<&'static str> {
+        if self.expected_draws == 0 {
+            Some("native capture contains no drawable samples; drawable comparison was not exercised")
+        } else if self.draws == 0 {
+            Some("native drawable comparison was not exercised in the requested replay scope")
+        } else { None }
+    }
+}
+
 pub(crate) fn validate_capture(trace: &Value) -> Result<(), String> {
     if (trace.get("script_errors").is_some() || trace.get("dropped_script_errors").is_some())
         && (!trace["script_errors"].as_array().is_some_and(Vec::is_empty)
@@ -4050,11 +4915,16 @@ pub(crate) fn validate_capture(trace: &Value) -> Result<(), String> {
         || trace["dropped_update_frames"] != 0
         || trace["dropped_events"] != 0
         || trace["dropped_stage_samples"] != 0
-        || (trace["completion"]["reason"] != "gameplay-exit"
-            && !(trace["completion"]["reason"] == "beat-limit"
-                && trace["capabilities"]["native_drawable_vertices"] == true))
-        || (trace["completion"]["stage_committed"] != true
-            && trace["capabilities"]["native_drawable_vertices"] != true)
+        || match trace["completion"]["reason"].as_str() {
+            Some("gameplay-exit") => trace["completion"]["stage_committed"] != true,
+            // Keep legacy rendered controls eligible; a scalar-only bounded
+            // control must supply the independently captured gameplay clock.
+            // Both channels are validated below, not trusted from this flag.
+            Some("beat-limit") => trace["capabilities"]["native_drawable_vertices"] != true
+                && (trace["capabilities"]["native_gameplay_clock_inputs"] != true
+                    || !trace["trace_until_beat"].as_f64().is_some_and(f64::is_finite)),
+            _ => true,
+        }
         || trace["update_frame_phase"] != "gameplay-overlay-probe"
         || (trace["input"]["injected_inputs"] != false
             && trace["capabilities"]["native_input_events"] != true)
@@ -4115,6 +4985,56 @@ pub(crate) fn validate_capture(trace: &Value) -> Result<(), String> {
         return Err("native stage observations are empty".into());
     }
     interactive::validate(trace)?;
+    validate_gameplay_clock_inputs(trace)?;
+    if trace["completion"]["reason"] == "beat-limit"
+        && trace["capabilities"]["native_drawable_vertices"] != true
+        && !trace["update_frames"].as_array().unwrap().iter()
+            .any(|frame| frame["gameplay_clock_inputs"].is_object())
+    {
+        return Err("a bounded scalar capture requires an independent gameplay timer sample".into());
+    }
+    if trace["capabilities"]["native_gameplay_clock_inputs"] == true {
+        for sample in trace["stage_samples"].as_array().unwrap().iter().filter(|sample|
+            matches!(sample["phase"].as_str(), Some("screen-active" | "progress" | "screen-end" | "gameplay-exit"))) {
+            number(sample, "gameplay_seconds")?;
+            number(sample, "steps_seconds")?;
+            for player in sample["players"].as_array().ok_or("native stage players are missing")? {
+                number(player, "alive_seconds")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_gameplay_clock_inputs(trace: &Value) -> Result<(), String> {
+    if trace["capabilities"]["native_gameplay_clock_inputs"] != true { return Ok(()); }
+    let frames = trace["update_frames"].as_array().ok_or("missing native gameplay clock frames")?;
+    let mut previous_sequence = None;
+    for frame in frames {
+        let sequence = frame["native_update_sequence"].as_u64().ok_or("missing native gameplay update identity")?;
+        if previous_sequence.is_some_and(|previous| sequence <= previous) {
+            return Err("native gameplay update identities are not increasing".into());
+        }
+        previous_sequence = Some(sequence);
+        if frame["scene"].as_u64().is_none() || frame["native_update_frame"].as_u64().is_none() {
+            return Err("missing native gameplay scene/frame identity".into());
+        }
+        let clock = frame.get("gameplay_clock_inputs").ok_or("declared native gameplay clock row is missing")?;
+        if clock.is_null() { continue; }
+        if !clock.is_object() || clock["phase"] != "after-gameplay-actors"
+            || ["scene", "native_update_frame", "native_update_sequence"].into_iter()
+                .any(|key| clock[key] != frame[key])
+            || !clock["steps_time_active"].is_boolean()
+        {
+            return Err("native gameplay clock has invalid phase or frame association".into());
+        }
+        for field in ["delta_seconds", "music_rate"] {
+            let value = number(clock, field)?;
+            if value < 0.0 || value > f64::from(f32::MAX) {
+                return Err(format!("native gameplay clock {field} is outside f32 range"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4310,11 +5230,27 @@ fn native_creation_order_with_coverage_for_entries(trace: &Value, scene: u64, ba
 // overshoot. Observer clock inputs select the phase; scores remain independent.
 fn native_progress_observer_frames(samples: &[Value], frames: &[Value]) -> Result<BTreeMap<usize, usize>, String> {
     let mut result = BTreeMap::new();
-    let mut cursor = 0;
+    let mut cursor = 0_usize;
     for (sample_index, sample) in samples.iter().enumerate().filter(|(_, sample)|
         matches!(sample["phase"].as_str(), Some("progress" | "screen-end" | "gameplay-exit"))) {
-        let seconds = number(sample, "seconds")?;
         let ending = sample["phase"] != "progress";
+        if let Some(sequence) = sample.get("update_sequence") {
+            let index = sequence.as_u64().and_then(|sequence| sequence.checked_sub(1))
+                .and_then(|index| usize::try_from(index).ok())
+                .filter(|&index| index >= cursor.saturating_sub(usize::from(ending)) && index < frames.len())
+                .ok_or("native stage observer has invalid update association")?;
+            let frame = &frames[index];
+            if frame["scene"] != sample["scene"]
+                || ["native_update_frame", "native_update_sequence"].into_iter()
+                    .any(|key| sample.get(key).is_some_and(|value| value != &frame[key]))
+            {
+                return Err("native stage observer has mismatched scene/frame association".into());
+            }
+            result.insert(sample_index, index);
+            cursor = index + usize::from(!ending);
+            continue;
+        }
+        let seconds = number(sample, "seconds")?;
         let matches_clock = |frame: &Value| frame["scene"] == sample["scene"]
             && frame["seconds"].as_f64().is_some_and(|time| (time - seconds).abs() <= 1e-6);
         // Ending observers run after the scene's final update. Both ending
@@ -4424,6 +5360,56 @@ fn native_profile_inputs(trace: &Value) -> Result<[deadsync_profile::Profile; 2]
     Ok(profiles)
 }
 
+fn compare_stage_getter_fields(
+    native: &Value,
+    actual: &Value,
+    seconds: f64,
+    scene: u64,
+    compare_clocks: bool,
+    mismatches: &mut Vec<Value>,
+) -> usize {
+    let mut compared = 0;
+    if compare_clocks {
+        for key in ["gameplay_seconds", "steps_seconds"] {
+            if let Some(expected) = native.get(key) {
+                compared += 1;
+                if !same_value(expected, &actual[key]) {
+                    mismatches.push(json!({"phase":native["phase"],"scene":scene,"seconds":seconds,
+                        "field":key,"native":expected,"deadsync":actual[key]}));
+                }
+            }
+        }
+    }
+    if let Some(players) = native["players"].as_array() {
+        let actual_count = actual["players"].as_array().map_or(0, Vec::len);
+        compared += 1;
+        if players.len() != actual_count {
+            mismatches.push(json!({"phase":native["phase"],"scene":scene,"seconds":seconds,
+                "field":"enabled_player_count","native":players.len(),"deadsync":actual_count}));
+        }
+        for (player, expected) in players.iter().enumerate() {
+            for (source, field) in [
+                ("player", "player"), ("score", "score"),
+                ("current_max_score", "current_max_score"), ("alive_seconds", "alive_seconds"),
+                ("life_begin", "life_begin"), ("autoplay", "autoplay"),
+                ("life_latest", "life_latest_getter"),
+            ] {
+                if source == "alive_seconds" && !compare_clocks { continue; }
+                // Legacy captures omit some getter observations. An explicit
+                // recorded null is still an observation, not an absent field.
+                let Some(expected) = expected.get(source) else { continue; };
+                compared += 1;
+                let observed = &actual["players"][player][field];
+                if !same_value(expected, observed) {
+                    mismatches.push(json!({"phase":native["phase"],"scene":scene,"seconds":seconds,
+                        "player_index":player,"field":field,"native":expected,"deadsync":observed}));
+                }
+            }
+        }
+    }
+    compared
+}
+
 fn compare_stage_sample(
     state: &gameplay::State,
     song: &deadsync_chart::song::SongData,
@@ -4431,10 +5417,29 @@ fn compare_stage_sample(
     overlay_observation: Option<&deadsync_song_lua::SongLuaOverlayStageObservation>,
     seconds: f64,
     scene: u64,
+    compare_clocks: bool,
     mismatches: &mut Vec<Value>,
     observations: &mut Vec<Value>,
 ) -> Result<usize, String> {
-    let mut compared=0;
+    let lifecycle_statistics;
+    let statistics = if let Some(observation) = overlay_observation {
+        observation.statistics.as_ref().ok_or("missing stage getters at the owned overlay observation phase")?
+    } else {
+        let mut runtime = state.song_lua.as_ref().ok_or("missing Lua metadata")?.runtime();
+        lifecycle_statistics = if sample["phase"] == "gameplay-exit" {
+            runtime.observe_played_stage_statistics(1)
+        } else {
+            runtime.observe_stage_statistics()
+        }.map_err(|error| error.to_string())?;
+        &lifecycle_statistics
+    };
+    let getters = json!({"gameplay_seconds":statistics.gameplay_seconds,"steps_seconds":statistics.steps_seconds,
+        "players":statistics.players.iter().map(|player| json!({
+            "player":player.player,"score":player.score,"current_max_score":player.current_max_score,
+            "alive_seconds":player.alive_seconds,"life_begin":player.life_begin,
+            "life_latest_getter":player.life_latest,"autoplay":player.autoplay,
+        })).collect::<Vec<_>>()});
+    let mut compared = compare_stage_getter_fields(sample, &getters, seconds, scene, compare_clocks, mismatches);
     for p in 0..state.gameplay.num_players() {
     let player = &state.players_runtime.players[p];
     let score = state.stage_itg_score_inputs(p).ok_or("missing active player score inputs")?;
@@ -4449,7 +5454,15 @@ fn compare_stage_sample(
         else { context.song_step_chart_indices.get(selected).copied().flatten() }
         .ok_or("GAMESTATE selected an unplayable chart")?;
     let metadata = song.charts.get(chart_index).ok_or("GAMESTATE selected an absent chart")?;
-    let actual = if let Some(observation) = overlay_observation {
+    let mut actual = if sample["phase"] == "gameplay-exit" {
+        let observed = statistics.players.get(p).ok_or("missing committed player getter observation")?;
+        let committed = observed.committed.as_ref().ok_or("missing committed player statistics")?;
+        json!({"possible":committed.possible, "current_possible":committed.current_possible,
+            "actual":committed.actual, "misses":committed.misses, "w1":committed.w1, "w2":committed.w2,
+            "failed":committed.failed, "life_latest":observed.life_latest,
+            "difficulty":format!("Difficulty_{}", metadata.difficulty),
+            "description":metadata.description, "meter":metadata.meter})
+    } else if let Some(observation) = overlay_observation {
         let observed = &observation.players[p];
         json!({"possible":observed.possible_points, "current_possible":observed.current_possible_points,
             "actual":observed.actual_points, "misses":observed.tap_scores[4],
@@ -4461,7 +5474,7 @@ fn compare_stage_sample(
         json!({"possible":score.possible_grade_points, "current_possible":player.current_possible_points,
         "actual":player.earned_grade_points, "misses":player.judgment_counts[5],
         "w1":player.judgment_counts[0], "w2":player.judgment_counts[1],
-        "failed":player.stage_failed || player.fail_time.is_some(),
+        "failed":player.stage_failed,
         "life_latest":player.life_history.last().map_or(0.0, |&(_, life)| life),
         "difficulty":format!("Difficulty_{}", metadata.difficulty),
         "description":metadata.description, "meter":metadata.meter})
@@ -4472,6 +5485,8 @@ fn compare_stage_sample(
     for key in fields {
         let equal = if key == "life_latest" {
             (number(native, key)? - number(&actual, key)?).abs() <= 1e-6
+        } else if let (Some(native), Some(actual)) = (native[key].as_f64(), actual[key].as_f64()) {
+            native == actual
         } else {
             native[key] == actual[key]
         };
@@ -4480,8 +5495,13 @@ fn compare_stage_sample(
                 "player_index":p,"field":key,"native":native[key],"deadsync":actual[key]}));
         }
     }
+    if let Some(getters) = getters["players"][p].as_object() {
+        actual.as_object_mut().unwrap().extend(getters.clone());
+    }
     observations.push(json!({"phase":sample["phase"],"scene":scene,"seconds":seconds,
         "beat":state.clock.song_position.current_beat,
+        "gameplay_seconds":statistics.gameplay_seconds,
+        "steps_seconds":statistics.steps_seconds,
         "screen_seconds":state.boundary.total_elapsed_in_screen,"player_index":p,"player":actual}));
     compared += fields.len();
     }
@@ -4714,6 +5734,9 @@ fn replay_mode(
         .as_array()
         .ok_or("missing native stage observations")?;
     let progress_observer_frames = native_progress_observer_frames(samples, frames)?;
+    let stage_getter_frames: BTreeSet<_> = progress_observer_frames.iter()
+        .filter(|(sample, _)| samples[**sample]["phase"] == "progress")
+        .map(|(_, frame)| *frame).collect();
     let preferences = &trace["input"]["preferences"];
     let sync = match preferences["default_sync_offset"].as_str() {
         Some("SyncOffset_NULL") => deadsync_chart::SyncPref::Null,
@@ -4741,7 +5764,7 @@ fn replay_mode(
     let first = Arc::new(song.charts[initial].clone());
     let charts = [first.clone(), first];
     let initial_payload = Arc::new(
-        deadsync_simfile::app_runtime::load_gameplay_charts(
+        load_gameplay_charts(
             &song,
             &[initial],
             config.global_offset_seconds,
@@ -4756,6 +5779,7 @@ fn replay_mode(
         number(&trace["display"], "logical_height")? as f32,
     );
     let mut context = deadsync_shell::gameplay_entry::song_lua_context(
+        deadsync_shell::gameplay_entry::SONG_LUA_MEDIA_PROBES,
         &song,
         &charts,
         std::array::from_fn(|p| &payloads[p].timing),
@@ -4787,7 +5811,7 @@ fn replay_mode(
             deadsync_chart::song::sync_pref_offset(deadsync_profile_gameplay::gameplay_pack_data(&song, None, None).sync_pref,
                 config.machine_default_sync_pref)
         } else { 0.0 };
-        context.song_note_bounds = Some(deadsync_profile_gameplay::song_lua_catalog_note_bounds(
+        context.song_note_bounds = Some(deadsync_assets::song_lua::song_lua_catalog_note_bounds(
             &song, number(catalog, "global_offset_seconds")? as f32, number(catalog, "music_rate")? as f32, sync_offset));
     }
     for (player, windows) in context.players.iter_mut().zip(native_theme_timing_windows(trace)?) {
@@ -4820,6 +5844,7 @@ fn replay_mode(
     assert!(context.defer_initial_live_update);
     let prepared = if production_path {
         deadsync_shell::gameplay_entry::prepare_song_lua(
+            deadsync_shell::gameplay_entry::SONG_LUA_MEDIA_PROBES,
             &song,
             &charts,
             std::array::from_fn(|p| &payloads[p].timing),
@@ -4834,7 +5859,7 @@ fn replay_mode(
             &config,
             &context.video_renderers,
             context.random_seed,
-            deadsync_config::options::SongLuaMode::Baked,
+            deadsync_config::options::SongLuaMode::Runtime,
             None,
         )
     } else {
@@ -4859,7 +5884,7 @@ fn replay_mode(
             &mut payloads,
             &prepared,
             &mut session,
-            config.global_offset_seconds,
+            |song, indices| load_gameplay_charts(song, indices, config.global_offset_seconds),
         )?;
         let mut state = Box::new(gameplay::init(
             song.clone(),
@@ -4913,7 +5938,7 @@ fn replay_mode(
         draw_checks.bind(&state, trace, 1)?;
     }
 
-    let startup = state.take_song_lua_output();
+    let startup = state.stage.take_output();
     let startup_scenes = startup
             .broadcasts
             .iter()
@@ -4972,7 +5997,7 @@ fn replay_mode(
                 )?
             };
             state = init_scene(prepared)?;
-            let startup = state.take_song_lua_output();
+            let startup = state.stage.take_output();
             errors.extend(startup.errors);
             runtime_coverage.extend(startup.coverage_gaps);
             broadcasts.extend(
@@ -5027,7 +6052,7 @@ fn replay_mode(
                 }
                 state.set_current_music_time_ns((at * 1e9).round() as i64);
                 compared_fields += compare_stage_sample(&state, &song, sample, None, at,
-                    scene_count, &mut mismatches, &mut observations)?;
+                    scene_count, trace["capabilities"]["native_gameplay_clock_inputs"] == true, &mut mismatches, &mut observations)?;
                 checked_samples += 1;
                 sample_cursor += 1;
             }
@@ -5059,7 +6084,17 @@ fn replay_mode(
             let tan_tipsy = std::array::from_fn(|player| clocks["players"][player]["tan_tipsy_seconds"].as_f64());
             if let Some(scene) = state.song_lua.as_mut() { scene.set_arrow_clock_inputs(tipsy, tan_tipsy); }
         }
-        gameplay::update_with_input(&mut state, delta as f32, snapshot, || host, &mut effects, |state| {
+        if trace["capabilities"]["native_gameplay_clock_inputs"] == true {
+            let clock = &frame["gameplay_clock_inputs"];
+            let delta = if clock.is_null() { None } else { Some(number(clock, "delta_seconds")? as f32) };
+            state.song_lua.as_mut().ok_or("native gameplay clock has no owned scene")?
+                .set_gameplay_clock_input(delta);
+        }
+        if observe_overlay && let Some(scene) = state.song_lua.as_ref() {
+            scene.runtime().set_stage_getter_observation(stage_getter_frames.contains(&index))
+                .map_err(|error| error.to_string())?;
+        }
+        gameplay::update_with_input(&mut state, delta as f32, snapshot, host as f64 / 1e9, || host, &mut effects, |state| {
         while let Some(event) = input_events.get(input_cursor) {
             if event["before_update_sequence"].as_u64() != Some(index as u64+2) { break; }
             if let Err(error)=input_replay.dispatch(state, event, snapshot) { input_error=Some(error); break; }
@@ -5067,16 +6102,52 @@ fn replay_mode(
         }
         });
         if let Some(error)=input_error { return Err(error); }
+        if trace["capabilities"]["native_gameplay_clock_inputs"] == true {
+            let actual = state.song_lua.as_ref().and_then(|scene| scene.gameplay_clock_observation());
+            let native = &frame["gameplay_clock_inputs"];
+            compared_fields += 1;
+            if actual.is_some() != !native.is_null() {
+                mismatches.push(json!({"field":"gameplay_clock_call","scene":scene_count,
+                    "update_sequence":index+1,"native":!native.is_null(),"deadsync":actual.is_some()}));
+            }
+            if let Some(actual) = actual && !native.is_null() {
+                for (key, value) in [("music_rate", json!(actual.music_rate)),
+                    ("steps_time_active", json!(actual.steps_time_active))] {
+                    compared_fields += 1;
+                    if !same_value(&native[key], &value) {
+                        mismatches.push(json!({"field":format!("gameplay_clock_{key}"),"scene":scene_count,
+                            "update_sequence":index+1,"native":native[key],"deadsync":value}));
+                    }
+                }
+            }
+        }
         let draw_start = draw_cursor;
         while draw_samples.get(draw_cursor).is_some_and(|sample|
             sample["update_sequence"].as_u64() == Some(index as u64+1)) { draw_cursor += 1; }
         if draw_cursor > draw_start {
             let uncompared = draw_checks.uncompared_immediate_draws;
-            draw_checks.compare(&state, &draw_samples[draw_start..draw_cursor],
+            let normal_uncompared = draw_checks.uncompared_normal_draws;
+            if let Err(error) = draw_checks.compare(&state, &draw_samples[draw_start..draw_cursor],
                 [context.screen_width, context.screen_height], [seconds as f32, number(frame,"beat")? as f32],
-                simfile, &mut mismatches)?;
+                simfile, &mut mismatches)
+            {
+                // A callback can fail during this update before its output is
+                // normally drained below. Preserve that cause when a dependent
+                // draw check aborts, together with the exact replay position.
+                errors.extend(state.stage.take_output().errors.into_iter().map(|error|
+                    format!("scene {scene_count}, update {}: {error}", index + 1)));
+                return Err(format!(
+                    "draw comparison failed at scene {scene_count}, update {}, seconds {seconds}, beat {}: {error}; callback errors ({} total, newest first): {:?}",
+                    index + 1, frame["beat"], errors.len(), errors.iter().rev().take(5).collect::<Vec<_>>()));
+            }
             if draw_checks.uncompared_immediate_draws > uncompared {
                 runtime_coverage.insert("owned immediate Draw submissions without matching native drawable observations".into());
+            }
+            if draw_checks.uncompared_normal_draws > normal_uncompared {
+                runtime_coverage.insert("owned normal DrawFunction submissions without matching native drawable observations".into());
+            }
+            if draw_checks.missing_random_inputs > 0 {
+                runtime_coverage.insert("native render random inputs are missing for active vibration; recapture with the PreDraw random observer".into());
             }
         }
         let overlay_observation = state.song_lua.as_ref()
@@ -5107,14 +6178,15 @@ fn replay_mode(
         {
             first_navigation = Some(seconds);
         }
-        let output = state.take_song_lua_output();
+        let output = state.stage.take_output();
         broadcasts.extend(
             output
                 .source_broadcasts
                 .iter()
                 .map(|event| broadcast_event(event, simfile)),
         );
-        errors.extend(output.errors);
+        errors.extend(output.errors.into_iter().map(|error|
+            format!("scene {scene_count}, update {}: {error}", index + 1)));
         runtime_coverage.extend(output.coverage_gaps);
         // Production coalesces screen loads, while the source trace records
         // every authored invocation. Validate the queued effect independently.
@@ -5171,7 +6243,7 @@ fn replay_mode(
             checked_samples += 1;
             compared_fields += compare_stage_sample(&state, &song, sample,
                 (sample["phase"] == "progress").then_some(overlay_observation.as_ref()).flatten(), seconds,
-                scene_count, &mut mismatches, &mut observations)?;
+                scene_count, trace["capabilities"]["native_gameplay_clock_inputs"] == true, &mut mismatches, &mut observations)?;
         }
     }
     if production_path {
@@ -5185,27 +6257,41 @@ fn replay_mode(
                 )
             })
             .count();
-        let passed = scope == Scope::Full
-            && used_frames == frames.len()
-            && scene_count == last_scene
-            && checked_samples == expected_samples
-            && input_cursor == input_events.len()
-            && draw_cursor == draw_samples.len()
-            && !draw_samples.is_empty()
-            && mismatches.is_empty()
-            && errors.is_empty()
-            && interactive["draw_mismatches"] == 0;
+        let replay_coverage = ProductionReplayCoverage {
+            frames: used_frames, expected_frames: frames.len(),
+            scenes: scene_count, expected_scenes: last_scene,
+            stage_samples: checked_samples, expected_stage_samples: expected_samples,
+            stage_fields: compared_fields, inputs: input_cursor, expected_inputs: input_events.len(),
+            draws: draw_cursor, expected_draws: draw_samples.len(),
+        };
+        let passed = replay_coverage.passed(scope, &mismatches, &errors, &interactive);
+        let drawable_coverage_exercised = replay_coverage.drawable_coverage_exercised();
+        let native_capture_bounded = trace["completion"]["reason"] == "beat-limit";
+        let mut pending_coverage = vec!["application build without test-support",
+            "full-song completion", "sampled framebuffer pixels", "production command/query instrumentation",
+            "complete stage finalization, aggregate/evaluation history and public STATSMAN:Reset",
+            "saved statistics getter functions explicitly invoked with another stage's player receiver",
+            "BitmapText submitted glyph geometry, texture bindings and RGBA (live text content is compared)"];
+        if trace["capabilities"]["native_gameplay_clock_inputs"] != true {
+            pending_coverage.push("gameplay/alive/steps clock comparisons require independent native gameplay timer inputs");
+        }
+        if let Some(pending) = replay_coverage.pending_drawable_coverage() {
+            pending_coverage.push(pending);
+        }
+        if native_capture_bounded {
+            pending_coverage.push("bounded native beat-limit capture; gameplay exit and committed stage were not observed");
+        }
         return Ok(
             json!({"execution_path":"production-live-lua","production_preparation_exercised":true,
             "source_identity":source_identity,
             "application_build_exercised":false,"test_support_enabled":true,
             "retained_lua_vm":true,"production_gameplay_checks_passed":passed,
+            "drawable_coverage_exercised":drawable_coverage_exercised,"native_capture_bounded":native_capture_bounded,
             "production_parity_proven":false,"whole_song_parity_proven":false,"pixel_parity_proven":false,
             "archive_accepted":false,"native_frames":frames.len(),"replayed_frames":used_frames,
             "replayed_scenes":scene_count,"checked_stage_samples":checked_samples,"compared_stage_fields":compared_fields,
             "interactive":interactive,"mismatches":mismatches,"errors":errors,
-            "pending_coverage":["application build without test-support (run song_lua_execution)",
-                "full-song completion","sampled framebuffer pixels","production command/query instrumentation"]}),
+            "pending_coverage":pending_coverage}),
         );
     }
     if scope != Scope::Full {
@@ -5338,6 +6424,8 @@ fn replay_mode(
     }
     report["interactive_checks_passed"] = json!(scope == Scope::Full
         && input_cursor > 0 && input_cursor == input_events.len() && draw_cursor > 0 && draw_cursor == draw_samples.len()
+        && report["interactive"]["draw_vibration_scopes_without_native_inputs"] == 0
+        && report["interactive"]["unreplayed_render_random_inputs"] == 0
         && report["mismatches"].as_array().is_some_and(Vec::is_empty)
         && report["errors"].as_array().is_some_and(Vec::is_empty));
     let accepted = archive_passes(scope, &report);
@@ -5362,6 +6450,8 @@ pub(super) fn archive_passes(scope: Scope, report: &Value) -> bool {
             frames > 0 && report["replayed_frames"].as_u64() == Some(frames))
         && report["mismatches"].as_array().is_some_and(Vec::is_empty)
         && report["errors"].as_array().is_some_and(Vec::is_empty)
+        && report["interactive"]["draw_vibration_scopes_without_native_inputs"].as_u64().unwrap_or(0) == 0
+        && report["interactive"]["unreplayed_render_random_inputs"].as_u64().unwrap_or(0) == 0
 }
 
 
@@ -5397,7 +6487,7 @@ pub(super) fn compile_generated(
     let first = Arc::new(song.charts[initial].clone());
     let charts = [first.clone(), first];
     let initial_payload = Arc::new(
-        deadsync_simfile::app_runtime::load_gameplay_charts(
+        load_gameplay_charts(
             &song,
             &[initial],
             config.global_offset_seconds,
@@ -5412,6 +6502,7 @@ pub(super) fn compile_generated(
         number(&trace["display"], "logical_height")? as f32,
     );
     let mut context = deadsync_shell::gameplay_entry::song_lua_context(
+        deadsync_shell::gameplay_entry::SONG_LUA_MEDIA_PROBES,
         &song,
         &charts,
         std::array::from_fn(|p| &payloads[p].timing),

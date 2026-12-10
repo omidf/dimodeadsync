@@ -2,6 +2,8 @@
 use super::*;
 use std::cmp::Ordering;
 
+pub(super) const STRING_METATABLE_SLOT: usize = 3;
+
 pub(super) enum TableRead {
     Value(Value),
     Call(Value, Value),
@@ -30,7 +32,7 @@ impl Vm {
             Value::Nil => 0,
             Value::Boolean(_) => 1,
             Value::Number(_) => 2,
-            Value::String(_) => 3,
+            Value::String(_) => STRING_METATABLE_SLOT,
             Value::Function(_) | Value::Native(_) => 4,
             Value::Table(_) => 5,
             Value::Thread(_) => 6,
@@ -57,7 +59,13 @@ impl Vm {
         self.reserve_gc_metatable(value, table)?;
         match value {
             Value::ParserPrototype(_) => return Ok(()),
-            Value::Table(id) => self.tables[slot_index(id.0)].set_metatable(table),
+            Value::Table(id) => {
+                let index = slot_index(id.0);
+                self.tables[index].set_metatable(table);
+                if table.is_some() {
+                    self.gc.metatable_table_end = self.gc.metatable_table_end.max(index as u32 + 1);
+                }
+            }
             Value::Userdata(id) => self.userdata[slot_index(id.0)].metatable = table,
             _ => self.type_metatables[Self::type_slot(value)] = table,
         }
@@ -66,8 +74,21 @@ impl Vm {
     }
     pub(super) fn metafield(&self, value: Value, event: Meta) -> Value {
         self.metatable(value).map_or(Value::Nil, |mt| {
-            self.tables[slot_index(mt.0)].get(Value::String(self.meta_names[event as usize]))
+            self.tables[slot_index(mt.0)].get_string(self.meta_names[event as usize])
         })
+    }
+    pub(super) fn metatable_result(&self, target: Value, protect: bool) -> Value {
+        let Some(table) = self.metatable(target) else {
+            return Value::Nil;
+        };
+        if protect {
+            let value = self.tables[slot_index(table.0)]
+                .get_string(self.meta_names[Meta::Protected as usize]);
+            if value != Value::Nil {
+                return value;
+            }
+        }
+        Value::Table(table)
     }
     fn binary_handler(&self, left: Value, right: Value, event: Meta) -> Value {
         let first = self.metafield(left, event);
@@ -78,12 +99,25 @@ impl Vm {
         }
     }
     fn shared_handler(&self, left: Value, right: Value, event: Meta) -> Value {
-        let first = self.metafield(left, event);
-        if first != Value::Nil && first == self.metafield(right, event) {
+        let Some(left_mt) = self.metatable(left) else {
+            return Value::Nil;
+        };
+        let name = self.meta_names[event as usize];
+        let first = self.tables[slot_index(left_mt.0)].get_string(name);
+        if first == Value::Nil {
+            return Value::Nil;
+        }
+        let Some(right_mt) = self.metatable(right) else {
+            return Value::Nil;
+        };
+        // The same metatable already supplies both values. Preserve the raw
+        // equality rule for NaN handlers, which are not equal to themselves.
+        let second = if left_mt == right_mt {
             first
         } else {
-            Value::Nil
-        }
+            self.tables[slot_index(right_mt.0)].get_string(name)
+        };
+        if first == second { first } else { Value::Nil }
     }
     pub(super) fn get_table(
         &mut self,
@@ -241,12 +275,49 @@ impl Vm {
             _ => None,
         })
     }
+
+    #[inline(never)]
+    fn concat_short_strings(
+        &mut self,
+        result: usize,
+        first: usize,
+        last: usize,
+    ) -> Result<bool, Error> {
+        let memory = self.registers.memory();
+        if memory.allocator().is_some() || memory.budget_usage().is_some() {
+            return Ok(false);
+        }
+        let mut bytes = [0u8; 128];
+        let mut count = 0;
+        for value in &self.registers[first..=last] {
+            let Value::String(id) = *value else {
+                return Ok(false);
+            };
+            let string = &self.strings.bytes[slot_index(id.0)];
+            let end = count + string.len();
+            let Some(destination) = bytes.get_mut(count..end) else {
+                return Ok(false);
+            };
+            destination.copy_from_slice(string);
+            count = end;
+        }
+        let joined = self.try_intern(&bytes[..count])?;
+        self.registers[first] = joined;
+        self.registers[result] = joined;
+        Ok(true)
+    }
+
     pub(super) fn concat_range(
         &mut self,
         result: usize,
         first: usize,
         mut last: usize,
     ) -> Result<(), Error> {
+        if (2..=23).contains(&last.saturating_sub(first))
+            && self.concat_short_strings(result, first, last)?
+        {
+            return Ok(());
+        }
         while last > first {
             // Coercions modify their original slots, in the native VM's order.
             let left_ok = matches!(
@@ -278,14 +349,40 @@ impl Vm {
                         })?;
                     start -= 1;
                 }
-                let mut bytes = self.try_take_buffer(size)?;
-                for r in start..=last {
-                    let Value::String(id) = self.registers[r] else {
-                        unreachable!()
-                    };
-                    bytes.extend_from_slice(&self.strings.bytes[slot_index(id.0)]);
-                }
-                self.registers[start] = self.try_finish_buffer(bytes)?;
+                self.registers[start] = if size == right_len
+                    && self.buffers.len() < self.buffers.capacity()
+                    && self
+                        .buffers
+                        .last()
+                        .is_some_and(|bytes| bytes.capacity() >= size)
+                {
+                    // Empty prefixes leave the existing string intact, with no
+                    // scratch allocation required by the ordinary path.
+                    self.strings.bytes.preserve_new_reference(right.0);
+                    Value::String(right)
+                } else if size >= Strings::REPEATED_HASH_MIN
+                    && self.registers.memory().uses_global_allocator()
+                {
+                    let ids = self.registers[start..=last].iter().map(|value| {
+                        let Value::String(id) = *value else {
+                            unreachable!("coerced concatenation operand");
+                        };
+                        id
+                    });
+                    self.strings
+                        .try_join_large(size, ids)
+                        .map(Value::String)
+                        .map_err(|_| self.memory_failure())?
+                } else {
+                    let mut bytes = self.try_take_buffer(size)?;
+                    for r in start..=last {
+                        let Value::String(id) = self.registers[r] else {
+                            unreachable!()
+                        };
+                        bytes.extend_from_slice(&self.strings.bytes[slot_index(id.0)]);
+                    }
+                    self.try_finish_buffer(bytes)?
+                };
                 last = start;
             } else {
                 let left = self.registers[last - 1];
@@ -300,7 +397,7 @@ impl Vm {
                     return Err(self.type_error(self.registers[r], "concatenate", Some(r)));
                 }
                 let base = self.registers.len();
-                self.push_record(Frame {
+                self.push_record(frame! {
                     function: FrameKind::Native(CONT_CONCAT),
                     pc: self.top as u32,
                     base,
@@ -326,12 +423,28 @@ impl Vm {
         result: usize,
     ) -> Result<(), Error> {
         if let (Value::String(left), Value::String(right)) = (left, right) {
-            let size = self
-                .string_bytes(left)
-                .unwrap_or_default()
-                .len()
-                .checked_add(self.string_bytes(right).unwrap_or_default().len())
+            let left_bytes = self.string_bytes(left).unwrap_or_default();
+            let right_bytes = self.string_bytes(right).unwrap_or_default();
+            let left_len = left_bytes.len();
+            let size = left_len
+                .checked_add(right_bytes.len())
                 .ok_or_else(|| self.memory_failure())?;
+            if size <= 24 && self.registers.memory().uses_global_allocator() {
+                let mut joined = [0; 24];
+                joined[..left_len].copy_from_slice(left_bytes);
+                joined[left_len..size].copy_from_slice(right_bytes);
+                self.registers[result] = self.try_intern(&joined[..size])?;
+                return Ok(());
+            }
+            if size >= Strings::REPEATED_HASH_MIN && self.registers.memory().uses_global_allocator()
+            {
+                self.registers[result] = self
+                    .strings
+                    .try_join_large(size, [left, right].into_iter())
+                    .map(Value::String)
+                    .map_err(|_| self.memory_failure())?;
+                return Ok(());
+            }
             let mut bytes = self.try_take_buffer(size)?;
             bytes.extend_from_slice(self.string_bytes(left).unwrap_or_default());
             bytes.extend_from_slice(self.string_bytes(right).unwrap_or_default());

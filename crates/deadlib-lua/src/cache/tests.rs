@@ -1,5 +1,4 @@
 use super::*;
-use crate::memory::Shared;
 use crate::{Value, Vm, bytecode::Constant};
 use std::sync::Arc;
 
@@ -66,6 +65,49 @@ fn results(program: &Program) -> Vec<Vec<u8>> {
 }
 
 #[test]
+fn numeric_callback_templates_keep_per_function_constants_and_lines() {
+    let source = format!(
+        "--{}\n{}",
+        "padding".repeat(350),
+        r#"
+        local seen = {}
+        local receiver = {}
+        function receiver:set(x,y)
+            seen[#seen + 1] = x
+            seen[#seen + 1] = y
+            return self
+        end
+        local function first(a) a:set(7,7):set(2,17) end
+        local function second(a) a:set(9,9):set(3,19) end
+        local function different(a) a:set(11,12):set(4,23) end
+        first(receiver)
+        second(receiver)
+        different(receiver)
+        return unpack(seen)
+"#
+    );
+    let source = source.as_bytes();
+    let name = b"@callbacks.lua";
+    let mut vm = Vm::new();
+    let program = vm.compile_source(source, name).unwrap();
+    let [_, first, second, different, _] = &*program.data.prototypes else {
+        panic!("four functions and the entry chunk");
+    };
+    assert!(std::ptr::eq(first.code(), second.code()));
+    assert!(!std::ptr::eq(first.code(), different.code()));
+    assert_eq!(second.debug_line(0), first.debug_line(0) + 1);
+
+    let baseline = crate::compile_named(source, name).unwrap();
+    let cached = decode(&encode(&program, source, name), source, name).unwrap();
+    let dump = |p: &Program| crate::chunk51::dump(&p.data, p.data.entry as usize).unwrap();
+    let expected = dump(&baseline);
+    assert_eq!(dump(&program), expected);
+    assert_eq!(dump(&cached), expected);
+    assert_eq!(results(&program), results(&baseline));
+    assert_eq!(results(&cached), results(&baseline));
+}
+
+#[test]
 fn source_cache_round_trips_complete_metadata_and_number_bits() {
     for source in [
         b"return -0,0,'a\\000b\\255c',true,false,nil".as_slice(),
@@ -75,20 +117,55 @@ fn source_cache_round_trips_complete_metadata_and_number_bits() {
         b"local trace={};debug.sethook(function(e,l)trace[#trace+1]=e..':'..l end,'l');local a=1;if a<4 then a=a+3 end;debug.sethook();local function f(...)return arg.n,arg[1]end;return a,f(12,nil),table.concat(trace,'|')",
     ] {
         let mut program=crate::compile_named(source,b"@cache-source.lua").unwrap();
-        let data=Shared::make_mut(&mut program.data);
+        let name = program.data.name().into();
+        let data=program.data_mut();
         let entry=data.entry as usize;
         for bits in [0x8000_0000_0000_0000,0x7ff8_0000_0000_1234,0xfff0_0000_0000_0000,1] {
             let p=&mut data.prototypes[entry];
-            let mut constants=p.constants.to_vec();
+            let mut constants=p.constants().to_vec();
             constants.push(Constant::Number(f64::from_bits(bits)));
-            p.constants=constants.into_boxed_slice();
+            p.replace_test_constants(constants);
         }
+        // Freeze the edited prototypes and rebuild their derived binding ranges.
+        let program = Program::try_from_parts(
+            data.prototypes.clone(),
+            data.entry,
+            name,
+            data.sources.clone(),
+        ).unwrap();
         let bytes=encode(&program,source,b"@cache-source.lua");
         let loaded=decode(&bytes,source,b"@cache-source.lua").unwrap();
         assert_eq!(bytes,encode(&loaded,source,b"@cache-source.lua"));
         assert_eq!(program.instruction_count(),loaded.instruction_count());
         assert_eq!(program.register_count(),loaded.register_count());
         assert_eq!(results(&program),results(&loaded));
+    }
+}
+
+#[test]
+fn shared_leaf_cache_preserves_literals_and_lines() {
+    for (body, line_count) in [
+        ("function() return 'shared callback literal' end", 1),
+        (
+            "function()\r\n    return 'shared callback literal'\r\nend",
+            3,
+        ),
+    ] {
+        let source = format!(
+            "local a = {body}\nlocal b = {body}\n\
+             a = nil; collectgarbage('collect'); return b(), debug.getinfo(b, 'S').linedefined\n--{}",
+            ".".repeat(2200)
+        );
+        let source = source.as_bytes();
+        let name = b"@shared-leaves";
+        let program = crate::compile_named(source, name).unwrap();
+        let alias = &program.data.prototypes[1];
+        assert_eq!(alias.shared_owner(), Some(0));
+        assert_eq!(alias.defined, [line_count + 1, line_count * 2]);
+        let bytes = encode(&program, source, name);
+        let cached = decode(&bytes, source, name).unwrap();
+        assert_eq!(results(&cached), results(&program));
+        assert_eq!(bytes, encode(&cached, source, name));
     }
 }
 
@@ -124,15 +201,17 @@ fn retained_native_export_ranges_and_tree_edges_are_checked() {
     let good = crate::compile(&source).unwrap();
     for change in 0..7 {
         let mut bad = good.clone();
-        let data = Shared::make_mut(&mut bad.data);
+        let data = bad.data_mut();
         let p = &mut data.prototypes[0];
+        let constants = p.constants().len();
+        let names = p.debug.upvalues().len();
         let n = p.debug.native.as_mut().unwrap();
         match change {
             0 => n.wire.children = Box::new([0]),
             1 => n.wire.children = Box::new([usize::MAX]),
             2 => n.wire.locals = Box::new([[0, u32::MAX]]),
-            3 => n.wire.constants = p.constants.len() + 1,
-            4 => n.wire.names = p.debug.upvalues.len() + 1,
+            3 => n.wire.constants = constants + 1,
+            4 => n.wire.names = names + 1,
             5 => n.wire.vararg ^= 2,
             _ => n.source = u32::MAX,
         }
@@ -291,12 +370,12 @@ fn cache_bytecode_verification_and_decode_budgets_are_enforced() {
     }
     for change in 0..4 {
         let mut bad = good.clone();
-        let data = Shared::make_mut(&mut bad.data);
+        let data = bad.data_mut();
         let p = &mut data.prototypes[data.entry as usize];
         match change {
-            0 => p.code[0].c = u32::MAX,
-            1 => p.gc_live[0] = u32::MAX,
-            2 => p.debug.hook_lines = Box::default(),
+            0 => p.instructions.code_mut()[0].c = u32::MAX,
+            1 => p.instructions.set_test_gc_live(0, u32::MAX),
+            2 => p.instructions.omit_metadata(),
             _ => p.registers = 0,
         }
         assert!(decode(&encode(&bad, source, b"=cache"), source, b"=cache").is_none());
@@ -376,11 +455,11 @@ fn constant_operands_and_logical_hook_windows_round_trip_in_the_new_wire_version
     {
         assert_eq!(a.debug.stack, b.debug.stack);
         assert_eq!(
-            a.code
+            a.code()
                 .iter()
                 .map(|i| (i.op, i.a, i.b, i.c))
                 .collect::<Vec<_>>(),
-            b.code
+            b.code()
                 .iter()
                 .map(|i| (i.op, i.a, i.b, i.c))
                 .collect::<Vec<_>>()

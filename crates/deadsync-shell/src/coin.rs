@@ -1,15 +1,10 @@
+use deadlib_serialize::json;
 use deadsync_config::coin::{CoinMode, CoinOptions};
-use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-pub struct Bookkeeping {
-    pub coins_inserted: u64,
-    pub credits_spent: u64,
-    pub plays_started: u64,
-    pub stages_played: u64,
-}
+mod bookkeeping;
+pub use bookkeeping::Bookkeeping;
 
 pub struct State {
     coin_balance: u32,
@@ -31,7 +26,6 @@ impl State {
         }
     }
 
-    #[cfg(test)]
     pub const fn coin_balance(&self) -> u32 {
         self.coin_balance
     }
@@ -40,7 +34,6 @@ impl State {
         self.coin_balance / options.coins_per_credit as u32
     }
 
-    #[cfg(test)]
     pub const fn stages_left(&self) -> u8 {
         self.stages_left
     }
@@ -179,7 +172,7 @@ impl State {
 
     fn save_bookkeeping(&self) {
         if let Err(error) = save_bookkeeping(&self.bookkeeping_path, self.bookkeeping) {
-            log::warn!("Failed to save coin bookkeeping: {error}");
+            deadlib_log::warn!("Failed to save coin bookkeeping: {error}");
         }
     }
 }
@@ -188,8 +181,8 @@ fn load_bookkeeping(path: &Path) -> Bookkeeping {
     let Ok(bytes) = std::fs::read(path) else {
         return Bookkeeping::default();
     };
-    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-        log::warn!(
+    json::decode_slice(&bytes).unwrap_or_else(|error| {
+        deadlib_log::warn!(
             "Failed to load coin bookkeeping '{}': {error}",
             path.display()
         );
@@ -201,8 +194,7 @@ fn save_bookkeeping(path: &Path, bookkeeping: Bookkeeping) -> std::io::Result<()
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(&bookkeeping)
-        .expect("serializing fixed coin bookkeeping fields cannot fail");
+    let bytes = json::to_vec_pretty(&bookkeeping);
     deadlib_platform::atomic_write::write_atomic(path, &bytes)
 }
 
@@ -225,6 +217,30 @@ mod tests {
             bookkeeping: Bookkeeping::default(),
             bookkeeping_path: PathBuf::new(),
         }
+    }
+
+    #[test]
+    fn bookkeeping_file_preserves_format_and_corrupt_file_fallback() {
+        let path = std::env::temp_dir().join(format!(
+            "deadsync-coin-bookkeeping-{}.json",
+            std::process::id()
+        ));
+        let data = Bookkeeping {
+            coins_inserted: u64::MAX,
+            credits_spent: 17,
+            plays_started: 9,
+            stages_played: 25,
+        };
+        save_bookkeeping(&path, data).unwrap();
+        assert_eq!(load_bookkeeping(&path), data);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\n  \"coins_inserted\": 18446744073709551615,\n  \"credits_spent\": 17,\n  \"plays_started\": 9,\n  \"stages_played\": 25\n}"
+        );
+        std::fs::write(&path, b"{\"coins_inserted\":1}").unwrap();
+        assert_eq!(load_bookkeeping(&path), Bookkeeping::default());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_bookkeeping(&path), Bookkeeping::default());
     }
 
     #[test]

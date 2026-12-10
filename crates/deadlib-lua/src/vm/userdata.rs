@@ -10,16 +10,19 @@ const ALIGNMENT: usize = if align_of::<usize>() > align_of::<f64>() {
     align_of::<f64>()
 };
 
+pub(super) type PayloadBuffers =
+    crate::memory::recycled_buffers::RecycledBuffers<u8, { ALIGNMENT + 2 * size_of::<usize>() }>;
+
 #[derive(Debug)]
 pub(super) struct Bytes(Buffer<u8>);
 impl Bytes {
-    fn new(size: usize, memory: Memory) -> Result<Self, Error> {
+    fn new(size: usize, memory: &Memory, buffers: &mut loads::BindingPool) -> Result<Self, Error> {
         let failed = Error::memory;
         // Keep even a zero-sized payload address inside its own allocation,
         // so it cannot coincide with the next allocation's first address.
         let total = size.checked_add(ALIGNMENT).ok_or_else(failed)?;
-        let mut bytes = Buffer::new_in(memory);
-        bytes.try_reserve_exact(total).map_err(|_| failed())?;
+        let mut bytes = buffers.take_userdata(total, memory)?;
+        // A reused payload starts zeroed just like a new allocation.
         bytes.resize(total, 0);
         Ok(Self(bytes))
     }
@@ -34,6 +37,9 @@ impl Bytes {
     }
     pub(super) fn storage_bytes(&self) -> usize {
         self.0.capacity()
+    }
+    pub(super) fn recycle(&mut self, buffers: &mut loads::BindingPool) {
+        buffers.recycle_userdata(&mut self.0);
     }
 }
 impl AsRef<[u8]> for Bytes {
@@ -81,15 +87,46 @@ impl Vm {
         result.map_err(|_| self.memory_failure())
     }
 
+    fn userdata_finalizer(
+        &self,
+        metatable: Option<TableId>,
+        cached: &mut (Option<TableId>, Value),
+    ) -> Value {
+        if cached.0 != metatable {
+            let handler = metatable
+                .and_then(|id| self.tables.get(id.0))
+                .map_or(Value::Nil, |table| {
+                    table.get_string(self.meta_names[Meta::Gc as usize])
+                });
+            *cached = (metatable, handler);
+        }
+        cached.1
+    }
+
     pub(super) fn separate_userdata(&mut self, all: bool) {
+        if self.userdata.live_len() == 0 || (!all && !self.userdata.has_unmarked()) {
+            return;
+        }
         let mut candidates = std::mem::take(&mut self.gc.candidates);
         candidates.clear();
-        for i in 0..self.userdata.len() {
-            let Some(key) = self.userdata.key(i) else {
-                continue;
-            };
-            if !self.userdata[i].finalized && (all || !self.userdata.marked(key)) {
-                let finalizer = self.metafield(Value::Userdata(UserdataId(key)), Meta::Gc);
+        let mut cached = (None, Value::Nil);
+        let len = self.userdata.len();
+        for (word, base) in (0..len).step_by(64).enumerate() {
+            let width = (len - base).min(64);
+            let mut slots = u64::MAX >> (64 - width);
+            if !all {
+                slots &= !self.userdata.marked_word(word);
+            }
+            while slots != 0 {
+                let i = base + slots.trailing_zeros() as usize;
+                slots &= slots - 1;
+                let Some(key) = self.userdata.key(i) else {
+                    continue;
+                };
+                if self.userdata[i].finalized {
+                    continue;
+                }
+                let finalizer = self.userdata_finalizer(self.userdata[i].metatable, &mut cached);
                 self.userdata[i].finalized = true;
                 if finalizer != Value::Nil {
                     candidates.push((self.userdata[i].order, UserdataId(key)));
@@ -110,7 +147,7 @@ impl Vm {
         self.reserve_registers(base + 3)?;
         self.reserve_frames(1)?;
         self.resize_registers(base + 3);
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_GC),
             pc: 0,
             base,
@@ -123,7 +160,8 @@ impl Vm {
             tail_calls: 0,
             c_level_bias: 0,
         });
-        self.gc.running += 1;
+        self.gc.add_running(1);
+        self.hooks.mark_used();
         self.hooks.finalizers += 1;
         Ok(())
     }
@@ -131,9 +169,9 @@ impl Vm {
     pub(super) fn discard_finalizers(&mut self, first: usize) {
         let count = self.frames[first..]
             .iter()
-            .filter(|f| matches!(f.function, FrameKind::Native(CONT_GC)))
+            .filter(|f| matches!(f.function(), FrameKind::Native(CONT_GC)))
             .count();
-        self.gc.running -= count;
+        self.gc.remove_running(count);
         self.hooks.finalizers -= count as u16;
     }
 
@@ -148,10 +186,41 @@ impl Vm {
         // A tag method can start another cycle with an explicit step. Finish
         // its sweep before dispatching the newly separated tag methods.
         self.prepare_gc_finalizers()?;
+        // The ordinary file callback uses an argument, the environment and
+        // its close function. Dispatching that built-in body duplicates those
+        // three values and needs its function slot and four control slots.
+        const FILE_CLOSE_SLOTS: usize = 3 + 1 + 3 + 3 + 4;
+        let fast_files = (!self.gc.finalizers.is_empty()
+            && self.native_bodies.len() < self.native_bodies.capacity()
+            && self.frames.len() < self.frames.capacity()
+            && self.frames.len() + 1 < usize::from(self.call_slots)
+            && self.registers.capacity() - self.registers.len() >= FILE_CLOSE_SLOTS
+            && usize::from(frame.barriers)
+                + usize::from(self.threads[slot_index(self.thread.0)].depth)
+                < 198
+            && self.threads[slot_index(self.thread.0)].native_bias == 0
+            && self.loads.is_empty())
+        .then(|| self.builtin_file_finalizer())
+        .flatten();
+        // A callback that can change the metatable returns to dispatch. The
+        // next visit starts with a fresh lookup.
+        let mut cached = (None, Value::Nil);
         while let Some(id) = self.gc.finalizers.pop_front() {
             let value = Value::Userdata(id);
-            let finalizer = self.metafield(value, Meta::Gc);
+            let metatable = self.userdata.get(id.0).and_then(|object| object.metatable);
+            let finalizer = self.userdata_finalizer(metatable, &mut cached);
             if finalizer == Value::Nil {
+                continue;
+            }
+            if let Some(metatable) = fast_files
+                && self.try_finalize_file(id, finalizer, metatable)
+            {
+                // These callbacks cannot allocate, run Lua, or observe the
+                // saved collector controls. Only the call count is retained.
+                self.gc.tag_calls = self.gc.tag_calls.wrapping_add(1);
+                self.top = base;
+                self.registers[base] = finalizer;
+                self.registers[base + 1] = Value::Nil;
                 continue;
             }
             self.registers[base] = finalizer;
@@ -167,7 +236,7 @@ impl Vm {
         self.frames.pop();
         self.truncate_registers(frame.stack_start);
         self.top = frame.result;
-        self.gc.running -= 1;
+        self.gc.remove_running(1);
         self.hooks.finalizers -= 1;
         Ok((frame.wanted == FRAME_OPEN).then_some(0))
     }
@@ -195,7 +264,7 @@ impl Vm {
             && self
                 .frames
                 .get(index.wrapping_sub(1))
-                .is_some_and(|caller| matches!(caller.function, FrameKind::Lua(_)))
+                .is_some_and(|caller| matches!(caller.function(), FrameKind::Lua(_)))
         {
             self.registers[pushed] = self.registers[frame.base];
         }
@@ -247,7 +316,7 @@ impl Vm {
     }
 
     fn finalize_on_close(&mut self) {
-        self.gc.closing = true;
+        self.gc.begin_close();
         self.budget = self.budget.map(|n| n.max(1));
         self.separate_userdata(true);
         while !self.gc.finalizers.is_empty() {
@@ -283,8 +352,12 @@ impl Vm {
             ));
         }
         self.reserve_finalizer_storage()?;
-        let bytes =
-            Bytes::new(size, self.userdata.memory().clone()).map_err(|_| self.memory_failure())?;
+        let bytes = Bytes::new(
+            size,
+            self.userdata.memory(),
+            &mut self.compile_spare.bindings,
+        )
+        .map_err(|_| self.memory_failure())?;
         let order = self
             .userdata_order
             .checked_add(1)
@@ -304,6 +377,7 @@ impl Vm {
                 .map_err(|_| self.memory_failure())?,
         );
         self.userdata_order = order;
+        self.object_payload_bytes += storage;
         self.userdata.note_alloc(storage);
         // PUC luaC_link creates a white object during marking. Keep a fresh
         // userdata eligible for this cycle if it becomes unreachable before
@@ -339,6 +413,8 @@ impl Vm {
         self.userdata.get_mut(id.0).map(|u| u.bytes.as_mut())
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn proxy_native(
         &mut self,
         closure: u64,
@@ -383,7 +459,7 @@ impl Drop for Vm {
         if self.initializing {
             return;
         }
-        if !self.gc.closing {
+        if !self.gc.closing() {
             self.finalize_on_close();
         }
         let _ = self.io.flush_stdout();

@@ -88,15 +88,37 @@ fn byte_string_primitives_and_methods() {
 }
 
 #[test]
+fn reverse_handles_each_binary_tail_at_the_block_boundary() {
+    let mut vm = Vm::new();
+    let reverse = compile(b"return string.reverse(...)").unwrap();
+    for len in 4095..=4160 {
+        let source: Vec<u8> = (0..len).map(|i| (i * 67 + i / 97) as u8).collect();
+        let value = vm.intern(&source);
+        let result = match vm.execute_with_args(&reverse, &[value]).unwrap() {
+            [Value::String(id)] => *id,
+            output => panic!("expected one string, got {output:?}"),
+        };
+        assert!(
+            vm.string_bytes(result)
+                .unwrap()
+                .iter()
+                .eq(source.iter().rev()),
+            "input length {len}"
+        );
+    }
+}
+
+#[test]
 fn repeated_binary_strings_copy_complete_source_at_all_boundaries() {
     let source = br#"
-        local piece=string.char(0,255,65,66,0,67,68)
-        for _,count in ipairs({0,1,2,3,7,19,20001}) do
-            local result=string.rep(piece,count)
-            assert(#result==count*#piece)
-            for i=1,count do
-                local at=(i-1)*#piece+1
-                assert(string.sub(result,at,at+#piece-1)==piece)
+        for _,piece in ipairs({string.char(0), string.char(255), string.char(0,255,65,66,0,67,68)}) do
+            for _,count in ipairs({0,1,2,3,7,19,20001}) do
+                local result=string.rep(piece,count)
+                assert(#result==count*#piece)
+                for i=1,count do
+                    local at=(i-1)*#piece+1
+                    assert(string.sub(result,at,at+#piece-1)==piece)
+                end
             end
         end
         return 42
@@ -104,6 +126,27 @@ fn repeated_binary_strings_copy_complete_source_at_all_boundaries() {
     let mut vm = Vm::new();
     let program = compile(source).unwrap();
     assert_eq!(vm.execute(&program).unwrap(), &[Value::Number(42.0)]);
+}
+
+#[test]
+fn large_repeats_share_the_same_identity_as_interned_bytes() {
+    let program = compile(b"return string.rep(...)").unwrap();
+    let mut vm = Vm::new();
+    for byte in [0, b'x', 255] {
+        let input = vm.intern(&[byte]);
+        for size in [4095, 4096, 4127, 4128] {
+            let result = vm
+                .execute_with_args(&program, &[input, Value::Number(size as f64)])
+                .unwrap()[0];
+            let mut independent = vec![byte; size];
+            assert_eq!(vm.intern(&independent), result);
+            for offset in [1, size - 2] {
+                independent[offset] = !byte;
+                assert_ne!(vm.intern(&independent), result);
+                independent[offset] = byte;
+            }
+        }
+    }
 }
 
 #[test]
@@ -338,6 +381,12 @@ assert(string.find(s,'aaaaZ',1200,true)==nil)
 s=string.rep('abccddff',200)..'Za'
 a,b=string.find(s,'Za',1,true)
 assert(a==1601 and b==1602)
+local prefix=string.rep('p',73)
+a,b=string.find('x'..prefix..'\0+',prefix..'\0+')
+assert(a==2 and b==76)
+a,b=string.find('x'..prefix..'Z',prefix..'.\0[')
+assert(a==2 and b==75)
+assert(string.find('abc','b\0(')==nil)
 return 42
 "#;
     let mut vm = Vm::new();
@@ -382,6 +431,79 @@ fn replacements_preserve_values_callbacks_and_error_unwinding() {
 }
 
 #[test]
+fn plain_replacements_handle_binary_text_and_expansion() {
+    let program = compile(
+        br#"
+        local function check(text, pattern, replacement, expected, hits)
+            local result, count = string.gsub(text, pattern, replacement)
+            assert(result == expected and count == hits)
+        end
+        check('aa\000aaaaaba', 'aa', '\000\255', '\000\255\000\000\255\000\255aba', 3)
+        check('abc', 'zz', 'x', 'abc', 0)
+        for _, pattern in ipairs{'?', '*', '+', '-'} do
+            check('x'..pattern..'x'..pattern..pattern, pattern, '!!', 'x!!x!!!!', 3)
+        end
+        for _, length in ipairs{511, 512, 513} do
+            check(string.rep('a', length)..'z', 'a', 'xy', string.rep('xy', length)..'z', length)
+        end
+        return true
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        Vm::new().execute(&program).unwrap(),
+        &[Value::Boolean(true)]
+    );
+}
+
+#[test]
+fn replacement_literals_preserve_escapes_at_output_buffer_boundaries() {
+    let program = compile(
+        br#"
+        local binary = string.rep('\000\255', 20)
+        for _, n in ipairs{31, 32, 33, 511, 512, 513, 8191, 8192, 8193} do
+            local prefix = string.rep('a', n)
+            local out, count = string.gsub('xyz', '(.)', prefix .. '%1%%' .. binary .. '%0%')
+            local expected = prefix .. 'x%' .. binary .. 'x\000'
+                          .. prefix .. 'y%' .. binary .. 'y\000'
+                          .. prefix .. 'z%' .. binary .. 'z\000'
+            assert(out == expected and count == 3)
+        end
+        return true
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        Vm::new().execute(&program).unwrap(),
+        &[Value::Boolean(true)]
+    );
+}
+
+#[test]
+fn substitutions_skip_required_classes_across_buffer_flushes() {
+    let program = compile(
+        br#"
+        for _, length in ipairs{511,512,513,8191,8192,8193} do
+            local prefix = string.rep('\255', length)
+            local subject = prefix .. '42' .. prefix
+            local replaced, hits = string.gsub(subject, '[0-9]+', 'x')
+            assert(hits == 1 and replaced == prefix .. 'x' .. prefix)
+            local untouched, misses = string.gsub(prefix, '%d[', 'x')
+            assert(misses == 0 and untouched == prefix)
+            local ok, message = pcall(string.gsub, subject, '%d[', 'x')
+            assert(not ok and message:find("missing ']'", 1, true))
+        end
+        return true
+    "#,
+    )
+    .unwrap();
+    assert_eq!(
+        Vm::new().execute(&program).unwrap(),
+        &[Value::Boolean(true)]
+    );
+}
+
+#[test]
 fn formatted_strings_and_platform_integer_width() {
     for source in [
         "return string.format('%%:%s:%d:%i:%o:%u:%x:%X','hi',-123,12,31,-1,255,255)",
@@ -418,6 +540,86 @@ fn table_operations_are_raw_and_callbacks_can_stop_or_mutate() {
         "return pcall(table.setn,{})",
     ] {
         compare(source.as_bytes());
+    }
+}
+
+#[test]
+fn table_shifts_preserve_holes_and_collectable_values_in_both_layouts() {
+    let program = compile(
+        br#"
+        local t = {}
+        for i = 1,128 do t[i] = i end
+        t[0],t[40],t[128] = 'hash',nil,nil
+
+        table.insert(t,17,false)
+        assert(t[16]==16 and t[17]==false and t[18]==17)
+        assert(t[40]==39 and t[41]==nil and t[42]==41 and t[128]==127)
+        assert(table.remove(t,17)==false)
+        assert(t[17]==17 and t[40]==nil and t[41]==41 and t[127]==127 and t[128]==nil)
+
+        t[40] = {42}
+        table.insert(t,17,nil)
+        collectgarbage()
+        assert(t[17]==nil and t[41][1]==42)
+        assert(table.remove(t,17)==nil)
+        collectgarbage()
+        assert(t[17]==17 and t[40][1]==42 and t[0]=='hash')
+    "#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        vm.execute(&program).unwrap();
+    }
+}
+
+#[test]
+fn concat_array_ranges_preserve_separators_and_report_holes() {
+    let program = compile(
+        br#"
+        local t = {'a', 12, nil, 'b'; [0]='start'}
+        assert(table.concat(t, '\0', 1, 2) == 'a\0' .. '12')
+        local ok, err = pcall(table.concat, t, '/', 2, 4)
+        assert(not ok and err:find('invalid value (nil) at index 3', 1, true))
+        t[3] = ''
+        assert(table.concat(t, '|', 1, 4) == 'a|12||b')
+        assert(table.concat(t, '|', 0, 4) == 'start|a|12||b')
+        return table.concat(t, 'x', 4, 3)
+    "#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        let [Value::String(empty)] = *vm.execute(&program).unwrap() else {
+            panic!("empty concatenation returns a string");
+        };
+        assert_eq!(vm.string_bytes(empty), Some(b"".as_slice()));
+    }
+}
+
+#[test]
+fn maxn_uses_only_live_numeric_keys_in_both_table_layouts() {
+    let program = compile(
+        br#"
+        local t = {true, false, nil, true; ['900']=true, [-10]=true}
+        t[4] = nil
+        setmetatable(t, {__index=function() error('raw lookup expected') end})
+        assert(table.maxn(t) == 2)
+        t[100.5] = false
+        assert(table.maxn(t) == 100.5)
+        t[101] = true
+        assert(table.maxn(t) == 101)
+        t[math.huge] = true
+        assert(table.maxn(t) == math.huge)
+        t[math.huge], t[101], t[100.5], t[2], t[1] = nil, nil, nil, nil, nil
+        assert(table.maxn(t) == 0)
+        return 1 / table.maxn({[-0.0]=true})
+    "#,
+    )
+    .unwrap();
+    for mut vm in [Vm::new(), Vm::try_new_with_lua51_table_order().unwrap()] {
+        assert_eq!(
+            vm.execute(&program).unwrap(),
+            &[Value::Number(f64::INFINITY)]
+        );
     }
 }
 
@@ -598,6 +800,59 @@ fn extended_math_preserves_bits_and_multiple_result_arity() {
     ] {
         compare(source.as_bytes());
     }
+}
+
+#[test]
+fn numeric_extrema_keep_argument_order_and_sum_across_crossings() {
+    let program = compile(
+        br#"
+        local min,max = math.min,math.max
+        local up,down = 0,0
+        for i=1,100 do up=up+min(i,21,34)+max(i,58,39) end
+        for i=100,1,-1 do down=down+max(21,i,17)+min(58,i,67) end
+        local pos,neg = 0,0
+        neg = -neg
+        local min_zero,max_zero = min(neg,pos),max(pos,neg)
+        local nan = 0/0
+        local first_nan,second_nan = min(nan,2),max(2,nan)
+        assert(up == 8593 and down == 9407)
+        assert(1/min_zero == -math.huge and 1/max_zero == math.huge)
+        assert(first_nan ~= first_nan and second_nan == 2)
+    "#,
+    )
+    .unwrap();
+    Vm::new().execute(&program).unwrap();
+}
+
+#[test]
+fn numeric_while_preserves_steps_and_loop_carried_extremum_arguments() {
+    let program = compile(
+        br#"
+        local min,max = math.min,math.max
+        local bound,step,i,total = -2,0.5,10,0
+        while i >= bound do
+            i = i - step
+            total = total + max(2,i) + min(i,4)
+        end
+        local expected = 0
+        for j=1,25 do
+            local n = 10 - j*0.5
+            expected = expected + max(2,n) + min(n,4)
+        end
+        assert(total == expected and i == -2.5)
+        local j, sum = 0, 1
+        while j < 12 do
+            j = j + 1
+            sum = sum + min(j, sum)
+        end
+        assert(sum == 79)
+    "#,
+    )
+    .unwrap();
+    let mut vm = Vm::new();
+    vm.execute(&program).unwrap();
+    vm.set_instruction_limit(Some(10_000));
+    vm.execute(&program).unwrap();
 }
 
 #[test]

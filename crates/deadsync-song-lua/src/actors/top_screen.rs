@@ -114,8 +114,16 @@ fn install(call: &mut HostCall<'_>) -> Result<(), Error> {
     let data = call.function_data::<Binding>().unwrap().clone();
     data.requests.lock().unwrap().actor_names = Some(ActorNames);
     let catalog = table(call, call.captures()[2])?;
+    let helpers = table(call, call.captures()[1])?;
+    song_replay::raw_set(
+        call,
+        helpers,
+        live_feedback::NOTE_FIELD_CATALOG_KEY,
+        Value::Table(catalog),
+    )?;
     let slots = get_static(call, catalog, b"game_state_slots")?;
     let screen = table(call, call.captures()[3])?;
+    transitions::bind_screen_completion(call, catalog, data.requests.clone())?;
     let mut captures = call.captures().to_vec();
     captures[2] = slots;
     let wheel = call.try_new_table()?;
@@ -378,7 +386,7 @@ fn callback(call: &mut HostCall<'_>) -> Result<(), Error> {
                     get_static(call, table(call, named)?, b"Out")
                 })?;
                 if out != Value::Nil {
-                    transitions::start(call, table(call, out)?)?;
+                    transitions::start_with_message(call, table(call, out)?, message.as_deref().unwrap())?;
                 }
                 data.requests.lock().unwrap().transition = message;
             }

@@ -1,7 +1,9 @@
-use deadsync_theme_simply_love::views::SimplyLoveApplyReplayGainEvent;
-use log::info;
-use smallvec::SmallVec;
+use deadsync_assets::progress::ApplyReplayGainEvent;
+use deadlib_log::info;
+use deadlib_collection::SmallVec;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 
 use crate::content_reload::{
@@ -11,15 +13,20 @@ use crate::content_reload::{
 /// Shell-owned worker that runs a one-shot bulk `ReplayGain` (EBU R128) analysis
 /// over the whole song library, driven by the Sound options "Apply `ReplayGain`"
 /// action. Unlike the boot-time content reload pass, this is user-triggered and
-/// reports progress to the Options screen. Cancellation reuses the crate-level
-/// cooperative skip (`deadsync_audio_replaygain::request_skip_blocking_analysis`)
-/// that also backs the startup skip, so both paths stop the same blocking pass.
+/// reports progress to the Options screen. Each run owns its cancellation flag.
 #[derive(Default)]
 pub(crate) struct Service {
-    rx: Option<Receiver<SimplyLoveApplyReplayGainEvent>>,
+    rx: Option<Receiver<ApplyReplayGainEvent>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Service {
+    pub(crate) fn request_cancel(&self) {
+        if self.rx.is_some() {
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Spawn the analysis worker. No-op when a run is already in flight.
     pub(crate) fn start(&mut self) {
         if self.rx.is_some() {
@@ -27,13 +34,15 @@ impl Service {
         }
         let (tx, rx) = mpsc::sync_channel(PROGRESS_QUEUE_CAPACITY);
         self.rx = Some(rx);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.cancelled = Arc::clone(&cancelled);
 
         std::thread::spawn(move || {
             let paths = crate::content_reload::replaygain_music_paths(None);
             let total = paths.len();
-            let _ = tx.send(SimplyLoveApplyReplayGainEvent::Started { total });
+            let _ = tx.send(ApplyReplayGainEvent::Started { total });
             if total == 0 {
-                let _ = tx.send(SimplyLoveApplyReplayGainEvent::Finished {
+                let _ = tx.send(ApplyReplayGainEvent::Finished {
                     done: 0,
                     total: 0,
                     cancelled: false,
@@ -55,7 +64,7 @@ impl Service {
                         tx,
                         done,
                         total,
-                        SimplyLoveApplyReplayGainEvent::Progress {
+                        ApplyReplayGainEvent::Progress {
                             done,
                             total,
                             line2,
@@ -63,7 +72,7 @@ impl Service {
                         },
                     );
                 };
-                deadsync_audio_replaygain::analyze_paths_blocking(paths, &mut on_song);
+                deadsync_audio_replaygain::analyze_paths_blocking(paths, &cancelled, &mut on_song);
             }
             // `analyze_paths_blocking` only returns before every song is done
             // when a cooperative skip was requested, so a short count means the
@@ -73,7 +82,7 @@ impl Service {
                 "Apply ReplayGain: {} ({last_done}/{total} analyzed).",
                 if cancelled { "cancelled" } else { "complete" }
             );
-            let _ = tx.send(SimplyLoveApplyReplayGainEvent::Finished {
+            let _ = tx.send(ApplyReplayGainEvent::Finished {
                 done: last_done,
                 total,
                 cancelled,
@@ -81,9 +90,7 @@ impl Service {
         });
     }
 
-    pub(crate) fn poll(
-        &mut self,
-    ) -> SmallVec<[SimplyLoveApplyReplayGainEvent; PROGRESS_EVENTS_PER_FRAME]> {
+    pub(crate) fn poll(&mut self) -> SmallVec<[ApplyReplayGainEvent; PROGRESS_EVENTS_PER_FRAME]> {
         let Some(rx) = self.rx.as_ref() else {
             return SmallVec::new();
         };
@@ -91,10 +98,10 @@ impl Service {
         let mut events = batch.events;
         let mut finished = events
             .iter()
-            .any(|event| matches!(event, SimplyLoveApplyReplayGainEvent::Finished { .. }));
+            .any(|event| matches!(event, ApplyReplayGainEvent::Finished { .. }));
         if batch.disconnected {
             if !finished {
-                events.push(SimplyLoveApplyReplayGainEvent::Finished {
+                events.push(ApplyReplayGainEvent::Finished {
                     done: 0,
                     total: 0,
                     cancelled: true,
@@ -117,7 +124,7 @@ mod tests {
     fn replaygain_progress_poll_is_bounded_before_terminal_event() {
         let (tx, rx) = mpsc::channel();
         for done in 1..=10 {
-            tx.send(SimplyLoveApplyReplayGainEvent::Progress {
+            tx.send(ApplyReplayGainEvent::Progress {
                 done,
                 total: 10,
                 line2: "Pack".to_owned(),
@@ -125,11 +132,11 @@ mod tests {
             })
             .unwrap();
         }
-        let mut service = Service { rx: Some(rx) };
+        let mut service = Service { rx: Some(rx), ..Default::default() };
         assert_eq!(service.poll().len(), PROGRESS_EVENTS_PER_FRAME);
         assert_eq!(service.poll().len(), 10 - PROGRESS_EVENTS_PER_FRAME);
 
-        tx.send(SimplyLoveApplyReplayGainEvent::Finished {
+        tx.send(ApplyReplayGainEvent::Finished {
             done: 10,
             total: 10,
             cancelled: false,
@@ -137,7 +144,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             service.poll().as_slice(),
-            [SimplyLoveApplyReplayGainEvent::Finished { done: 10, .. }]
+            [ApplyReplayGainEvent::Finished { done: 10, .. }]
         ));
         assert!(service.rx.is_none());
     }

@@ -1,8 +1,12 @@
 #[path = "../support/native_actor_inventory.rs"]
 mod native_actor_inventory;
 // Original compiler unit fixtures, using the public Rust compiler entry point.
+#[cfg(feature = "test-support")]
+#[path = "../../../../tests/support/native_json_reference.rs"]
+mod native_json_reference;
+
 use super::*;
-use chrono::{Datelike, Local};
+use deadlib_os::calendar::CivilDateTime;
 use deadlib_present::actors::{TextAlign, TextAttribute};
 use deadlib_present::anim::{EffectClock, EffectMode};
 use std::{
@@ -6858,7 +6862,7 @@ return Def.ActorFrame{}
         .map(|value| value.parse::<i32>().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(parts.len(), 6);
-    let now = Local::now();
+    let now = CivilDateTime::local_now();
     assert_eq!(parts[0], now.year());
     assert_eq!(parts[1], now.month0() as i32);
     assert_eq!(parts[2], now.day() as i32);
@@ -7386,11 +7390,11 @@ return Def.Sound{
 "#,
     )
     .unwrap();
-    let compiled = test_compile_song_lua(
-        &entry,
-        &SongLuaCompileContext::new(&song_dir, "Sound length"),
-    )
-    .unwrap();
+    let mut context = SongLuaCompileContext::new(&song_dir, "Sound length");
+    context.media_probes.sound_length_seconds = Some(|path| {
+        deadlib_audio_decode::file_length_seconds(path, Default::default())
+    });
+    let compiled = test_compile_song_lua(&entry, &context).unwrap();
     // ActorSound::play is immediate even after sleep(). Its file is the
     // one loaded at the call, rather than the final File on the actor.
     assert_eq!(
@@ -12154,9 +12158,9 @@ return Def.ActorFrame {
         assert!((frame.second - index as f32 / 60.0).abs() < 1e-5);
         assert_eq!(frame.ops.len(), 9);
         assert!(
-            matches!(frame.ops[0], SongLuaDrawOp::Begin{preserve, ..} if preserve == (index >= 60))
+            matches!(frame.ops.get(0).unwrap(), SongLuaDrawOp::Begin{preserve, ..} if preserve == (index >= 60))
         );
-        assert!(matches!(frame.ops[4], SongLuaDrawOp::Finish { .. }));
+        assert!(matches!(frame.ops.get(4).unwrap(), SongLuaDrawOp::Finish { .. }));
         for pass in 0..3 {
             let SongLuaDrawOp::Draw {
                 state,
@@ -12164,7 +12168,7 @@ return Def.ActorFrame {
                 camera,
                 vertices,
                 ..
-            } = &frame.ops[pass + 1]
+            } = &frame.ops.get(pass + 1).unwrap()
             else {
                 panic!("missing mesh pass")
             };
@@ -12181,7 +12185,7 @@ return Def.ActorFrame {
             parents,
             camera,
             ..
-        } = &frame.ops[5]
+        } = &frame.ops.get(5).unwrap()
         else {
             panic!("missing player draw")
         };
@@ -12194,12 +12198,12 @@ return Def.ActorFrame {
         );
         assert_eq!(camera.expect("restored caller camera").fov, Some(45.0));
         for layer in 0..3 {
-            assert!(matches!(frame.ops[layer + 6], SongLuaDrawOp::Draw {
+            assert!(matches!(frame.ops.get(layer + 6).unwrap(), SongLuaDrawOp::Draw {
                     source: SongLuaDrawSource::ScreenLayer(index), ..
                 } if index == layer));
         }
     }
-    let SongLuaDrawOp::Draw { vertices, .. } = &compiled.draw_frames[0].ops[1] else {
+    let SongLuaDrawOp::Draw { vertices, .. } = &compiled.draw_frames[0].ops.get(1).unwrap() else {
         unreachable!()
     };
     assert_eq!(vertices.as_ref().unwrap()[0].pos[1], 0.0);
@@ -14672,7 +14676,7 @@ return Def.ActorFrame{}
 }
 
 #[test]
-fn compile_song_lua_accepts_stage_stat_and_high_score_helpers() {
+fn compile_song_lua_stage_stat_and_high_score_helpers_require_runtime() {
     let song_dir = test_dir("stage-stat-high-score-helpers");
     let entry = song_dir.join("default.lua");
     fs::write(
@@ -14765,18 +14769,19 @@ return Def.ActorFrame{}
         )
         .unwrap();
 
-    let compiled = test_compile_song_lua(
-        &entry,
-        &SongLuaCompileContext::new(&song_dir, "Stage Stat High Score Helpers"),
-    )
-    .unwrap();
-    assert_eq!(
-        compiled.info.unsupported_function_actions, 0,
-        "{:?}",
-        compiled.info
-    );
-    assert!(compiled.messages.is_empty());
-    assert!(compiled.overlays.is_empty());
+    let mut context = SongLuaCompileContext::new(&song_dir, "Stage Stat High Score Helpers");
+    let error = test_compile_song_lua(&entry, &context)
+        .expect_err("mutable stage statistics cannot be frozen during preparation");
+    assert!(error.contains("statistics") && error.contains("requires runtime Lua"), "{error}");
+    context.live = true;
+    let mut compiled = test_compile_song_lua(&entry, &context)
+        .expect("statistics helpers remain available live");
+    let scene = compiled.live_scene.as_mut().expect("retained statistics owners");
+    let mut runtime = scene.runtime_mut();
+    runtime.set_values(1.0, 1.0).unwrap();
+    let action = deadlib_lua::compile(b"mod_actions[1][2]()").unwrap();
+    runtime.vm_mut().execute(&action)
+        .expect("the retained action keeps every setter and native statistics assertion");
 }
 
 #[test]
@@ -15712,7 +15717,7 @@ return Def.ActorFrame{
             .iter()
             .filter_map(|op| {
                 if let SongLuaDrawOp::Begin { capture, .. } = op {
-                    Some(*capture)
+                    Some(capture)
                 } else {
                     None
                 }
@@ -15726,14 +15731,14 @@ return Def.ActorFrame{
                 vec![late]
             }
         );
-        assert!(matches!(frame.ops.last(), Some(SongLuaDrawOp::Draw {
+        assert!(matches!(frame.ops.iter().last(), Some(SongLuaDrawOp::Draw {
                 source: SongLuaDrawSource::Overlay(child), ..
-            }) if *child == index("DirectChild")));
+            }) if child == index("DirectChild")));
         if frame.second >= 1.0 {
-            assert!(matches!(frame.ops[1], SongLuaDrawOp::Draw {
+            assert!(matches!(frame.ops.get(1).unwrap(), SongLuaDrawOp::Draw {
                     source: SongLuaDrawSource::Overlay(child), ..
                 } if child == index("CapturedChild")));
-            assert!(matches!(frame.ops[2], SongLuaDrawOp::Finish {capture} if capture == late));
+            assert!(matches!(frame.ops.get(2).unwrap(), SongLuaDrawOp::Finish {capture} if capture == late));
         }
     }
 }
@@ -16091,7 +16096,7 @@ return Def.ActorFrame{
     let draws: Vec<_> = compiled
         .draw_frames
         .iter()
-        .flat_map(|frame| &frame.ops)
+        .flat_map(|frame| frame.ops.iter())
         .filter_map(|op| match op {
             SongLuaDrawOp::Draw {
                 source: SongLuaDrawSource::Player(0),
@@ -16114,7 +16119,7 @@ return Def.ActorFrame{
             .ops
             .iter()
             .filter_map(|op| match op {
-                SongLuaDrawOp::Draw { source, .. } => Some(*source),
+                SongLuaDrawOp::Draw { source, .. } => Some(source),
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -18028,20 +18033,26 @@ mod_actions = {
     },
 }
 
-return Def.ActorFrame{}
+return Def.ActorFrame{
+    OnCommand=function(self) MESSAGEMAN:Broadcast(mod_actions[1][2]) end,
+}
 "#,
     )
     .unwrap();
 
-    let compiled = test_compile_song_lua(
-        &entry,
-        &SongLuaCompileContext::new(&song_dir, "Theme Manager Compat"),
-    )
-    .unwrap();
-
-    assert_eq!(compiled.messages.len(), 1);
+    let mut context = SongLuaCompileContext::new(&song_dir, "Theme Manager Compat");
+    context.live = true;
+    let mut compiled = test_compile_song_lua(&entry, &context).unwrap();
+    let output = compiled.live_scene.as_mut().expect("live statistics queries")
+        .take_startup_output();
+    assert!(output.errors.is_empty(), "{:?}", output.errors);
+    let messages = output.broadcasts.iter()
+        .filter(|event| event.1.starts_with("2:Simply Love:Simply Love:"))
+        .map(|event| event.1.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 1, "startup output: {output:?}");
     assert_eq!(
-        compiled.messages[0].message,
+        messages[0],
         "2:Simply Love:Simply Love:0:false:1:1:1:1:1:Theme Manager Compat:true:0:0:0:Grade_Tier17:Player:1"
     );
     assert_eq!(compiled.info.unsupported_function_actions, 0);
@@ -19260,7 +19271,7 @@ fn step_selection_matches_native() {
             .state_calls
             .iter()
             .filter(|call| call.operation == "MessageManager.Broadcast")
-            .filter_map(|call| call.args.first().and_then(serde_json::Value::as_str))
+            .filter_map(|call| call.args.first().and_then(native_json_reference::as_str))
             .filter(|message| message.contains(':'))
             .collect();
         let native_snapshots: Vec<_> = native["snapshots"]
@@ -19280,13 +19291,13 @@ fn step_selection_matches_native() {
                 .state_calls
                 .iter()
                 .filter(|call| call.operation == "GameState.SetCurrentSteps")
-                .map(|call| &call.args)
+                .map(|call| native_json_reference::reference_args(&call.args))
                 .collect::<Vec<_>>(),
             native["calls"]
                 .as_array()
                 .expect("native calls")
                 .iter()
-                .map(|call| call.as_array().expect("native arguments"))
+                .map(|call| call.as_array().expect("native arguments").clone())
                 .collect::<Vec<_>>(),
             "{kind} native call order"
         );
@@ -19364,13 +19375,13 @@ fn song_steps_match_native() {
             .state_calls
             .iter()
             .filter(|call| call.operation != "MessageManager.Broadcast")
-            .map(|call| &call.args)
+            .map(|call| native_json_reference::reference_args(&call.args))
             .collect::<Vec<_>>(),
         expected["seeded_calls"]
             .as_array()
             .expect("native state calls")
             .iter()
-            .map(|call| call.as_array().expect("native call arguments"))
+            .map(|call| call.as_array().expect("native call arguments").clone())
             .collect::<Vec<_>>()
     );
 }
@@ -19575,6 +19586,7 @@ fn stage_points_match_native() {
     )
     .expect("stage point control script");
     let mut context = SongLuaCompileContext::new(&song_dir, "Native stage points");
+    context.live = true;
     context.players[1].enabled = true;
     test_compile_song_lua(&entry, &context).expect("same stage point assertions as native");
 }
@@ -19599,10 +19611,9 @@ fn stage_grade_matches_native() {
         ),
     )
     .expect("stage grade control script");
-    test_compile_song_lua(
-        &entry,
-        &SongLuaCompileContext::new(&song_dir, "Native grade"),
-    )
+    let mut context = SongLuaCompileContext::new(&song_dir, "Native grade");
+    context.live = true;
+    test_compile_song_lua(&entry, &context)
     .expect("same empty and failed stage grades as native");
 }
 

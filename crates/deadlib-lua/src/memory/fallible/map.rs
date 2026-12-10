@@ -48,7 +48,7 @@ impl Hasher for Fast {
         self.mix(value as u64);
     }
 }
-fn hash(key: &(impl Hash + ?Sized)) -> usize {
+pub(crate) fn hash(key: &(impl Hash + ?Sized)) -> usize {
     let mut state = Fast(0);
     key.hash(&mut state);
     state.finish() as usize
@@ -59,10 +59,6 @@ impl<K: Eq + Hash, V> Map<K, V> {
     }
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
-    }
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.slots.clear();
     }
     pub(crate) fn get<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
     where
@@ -89,15 +85,15 @@ impl<K: Eq + Hash, V> Map<K, V> {
             .len()
             .checked_add(additional)
             .ok_or_else(Error::memory)?;
+        if !self.slots.is_empty() && needed <= self.slots.len() / 2 {
+            return reserve(&mut self.entries, additional);
+        }
         let capacity = needed
             .checked_mul(2)
             .and_then(usize::checked_next_power_of_two)
             .ok_or_else(Error::memory)?
             .max(8);
         reserve(&mut self.entries, additional)?;
-        if capacity <= self.slots.len() {
-            return Ok(());
-        }
         let mut slots = repeat(usize::MAX, capacity)?;
         for (index, (key, _)) in self.entries.iter().enumerate() {
             let mut slot = hash(key) & (capacity - 1);

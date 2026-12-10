@@ -11,6 +11,29 @@ fn insert(bytes: &[u8], data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn lzw_alphabet_bound_preserves_pixel_and_control_validation() {
+    let mut bytes = tiny();
+    bytes[31] = 0x54; // CLEAR, literal 2, EOI.
+    assert_eq!(
+        decode(&bytes),
+        Err(Error::Invalid("pixel index outside active palette"))
+    );
+    let mut controlled = insert(&bytes, &[0x21, 0xf9, 4, 1, 0, 0, 4, 0]);
+    for gif in [&mut bytes, &mut controlled] {
+        gif[10] = 0x81;
+        gif.splice(19..19, [255, 0, 0, 0, 255, 0]);
+    }
+    assert_eq!(
+        decode(&bytes).unwrap().frames().next().unwrap().indices,
+        [2]
+    );
+    assert_eq!(
+        decode(&controlled),
+        Err(Error::Invalid("transparent index outside active palette"))
+    );
+}
+
+#[test]
 fn every_truncation_and_every_stream_split() {
     let base = tiny();
     let bytes = insert(
@@ -42,6 +65,126 @@ fn every_truncation_and_every_stream_split() {
         }
         d.finish().unwrap();
         assert_eq!(blocks, expected.blocks);
+    }
+}
+
+#[test]
+fn metadata_subblocks_preserve_boundaries_and_exact_budgets() {
+    fn streamed<'a>(
+        parts: impl IntoIterator<Item = &'a [u8]>,
+        options: &DecodeOptions,
+    ) -> Result<Gif, Error> {
+        let mut decoder = Decoder::new(options.clone());
+        let mut blocks = Vec::new();
+        for part in parts {
+            let mut at = 0;
+            while at < part.len() {
+                let progress = decoder.update(&part[at..])?;
+                assert!(progress.consumed > 0);
+                at += progress.consumed;
+                if let Some(Event::Block(block)) = progress.event {
+                    blocks.push(block);
+                }
+            }
+        }
+        decoder.finish()?;
+        Ok(Gif {
+            header: decoder.header().unwrap().clone(),
+            blocks,
+        })
+    }
+
+    // Explicit wire payloads include bytes that also serve as block markers.
+    // No GIF encoder supplies either the stream or its expected decoded model.
+    let subblocks = vec![
+        (0u8..=254).collect::<Vec<_>>(),
+        vec![0x3b],
+        vec![0x21, 0xfe, 0, 0xff, 1, 2, 3],
+    ];
+    let mut comment = vec![0x21, 0xfe];
+    for block in &subblocks {
+        comment.push(block.len() as u8);
+        comment.extend_from_slice(block);
+    }
+    comment.push(0);
+    let bytes = insert(&tiny(), &comment);
+    let mut header = Header::new(1, 1);
+    header.color_resolution = 1;
+    header.global_palette = Some(vec![[0, 0, 0], [255, 255, 255]]);
+    let expected = Gif {
+        header,
+        blocks: vec![
+            Block::Extension(Extension::Comment(subblocks)),
+            Block::Frame(Frame::new(1, 1, vec![1])),
+        ],
+    };
+    let mut options = DecodeOptions::default();
+    options.limits.max_input_bytes = bytes.len();
+    options.limits.max_metadata_bytes = 255 + 1 + 7 + 3 * std::mem::size_of::<Vec<u8>>();
+    options.limits.max_blocks = 5; // Comment, three payload sub-blocks, image.
+    assert_eq!(decode_with_options(&bytes, &options).unwrap(), expected);
+    for split in 0..=bytes.len() {
+        assert_eq!(
+            streamed([&bytes[..split], &bytes[split..]], &options).unwrap(),
+            expected,
+            "split {split}"
+        );
+    }
+    for chunk in [1, 2, 7, 255, bytes.len()] {
+        assert_eq!(streamed(bytes.chunks(chunk), &options).unwrap(), expected);
+    }
+    for budget in 0..3 {
+        let mut limited = options.clone();
+        match budget {
+            0 => limited.limits.max_metadata_bytes -= 1,
+            1 => limited.limits.max_blocks -= 1,
+            // End the input budget inside the first 255-byte payload.
+            _ => limited.limits.max_input_bytes = 22 + 127,
+        }
+        assert_eq!(
+            decode_with_options(&bytes, &limited),
+            Err(Error::LimitExceeded)
+        );
+        for chunk in [1, 7, 255, bytes.len()] {
+            assert_eq!(
+                streamed(bytes.chunks(chunk), &limited),
+                Err(Error::LimitExceeded)
+            );
+        }
+    }
+}
+
+#[test]
+fn recycled_pixels_cannot_complete_an_underfilled_image() {
+    let base = tiny();
+    let mut bytes = base[..base.len() - 1].to_vec();
+    bytes.extend_from_slice(&base[19..30]); // Another descriptor and minimum.
+    bytes.extend_from_slice(&[1, 0x2c, 0, 0x3b]); // CLEAR, EOI: no pixel.
+    assert!(decode(&bytes).is_err());
+    for chunk in [1, 7, bytes.len()] {
+        let mut decoder = Decoder::default();
+        let mut frames = 0;
+        let mut at = 0;
+        loop {
+            let end = (at + chunk).min(bytes.len());
+            match decoder.update(&bytes[at..end]) {
+                Err(error) => {
+                    assert_eq!(error, Error::Invalid("incomplete LZW image"));
+                    break;
+                }
+                Ok(progress) => {
+                    assert!(progress.consumed > 0);
+                    at += progress.consumed;
+                    if let Some(Event::Block(Block::Frame(frame))) = progress.event {
+                        frames += 1;
+                        assert_eq!(frame.indices, [1]);
+                        decoder.recycle_frame(frame);
+                    }
+                }
+            }
+        }
+        assert_eq!(frames, 1);
+        assert!(decoder.finish().is_err());
     }
 }
 #[test]
@@ -80,8 +223,8 @@ fn reject_invalid_syntax_dimensions_indices_and_controls() {
     ] {
         assert!(decode(&insert(&base, &bad)).is_err());
     }
-    // No EOI, too few pixels, and too many pixels are errors even in compatibility mode.
-    for compressed in [vec![4], vec![0x2c], vec![0x04, 0x0a]] {
+    // Too few or too many pixels remain errors even in compatibility mode.
+    for compressed in [vec![0x2c], vec![0x04, 0x0a]] {
         let mut bytes = base[..30].to_vec();
         bytes.push(compressed.len() as u8);
         bytes.extend(compressed);
@@ -206,6 +349,46 @@ fn unknown_extension_scope_uses_specification_label_ranges() {
     }
 }
 #[test]
+fn image_data_write_error_latches_encoder_failure() {
+    struct LimitedWriter(usize);
+    impl std::io::Write for LimitedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("image data write failed"));
+            }
+            let accepted = self.0.min(bytes.len());
+            self.0 -= accepted;
+            Ok(accepted)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let gif = decode(&tiny()).unwrap();
+    let options = EncodeOptions {
+        image_sub_block_size: 1,
+    };
+    let bytes = encode(&gif, &options).unwrap();
+    // The final payload byte precedes the sub-block terminator and GIF trailer.
+    let writer = LimitedWriter(bytes.len() - 3);
+    let mut encoder = Encoder::new(writer, gif.header.clone(), options).unwrap();
+    assert_eq!(
+        encoder.write_block(&gif.blocks[0]),
+        Err(Error::Io("image data write failed".into()))
+    );
+    assert_eq!(
+        encoder.write_block(&gif.blocks[0]),
+        Err(Error::Invalid("encoder is failed"))
+    );
+    assert!(matches!(
+        encoder.finish(),
+        Err(Error::Invalid("encoder is failed"))
+    ));
+}
+
+#[test]
 fn cumulative_limits_and_encoder_validation() {
     let bytes = insert(&tiny(), &[0x21, 0xfe, 1, b'a', 1, b'b', 0]);
     for field in 0..6 {
@@ -321,7 +504,7 @@ fn deferred_clear_frozen_dictionary_and_end_width_boundaries() {
             [1]
         );
         for count in [
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 254, 255, 256, 4095, 4096,
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15, 16, 254, 255, 256, 4095, 4096,
         ] {
             let input: Vec<_> = (0..count).map(|i| (i % clear as usize) as u8).collect();
             let encoded = lzw::encode(&input, min).unwrap();
@@ -341,4 +524,120 @@ fn longest_dictionary_chain_and_exact_output_limits() {
     assert_eq!(out.len(), size);
     assert!(out.iter().all(|&v| v == 0));
     assert!(lzw::decode(&packed, 2, size - 1).is_err());
+}
+
+#[test]
+fn uniform_encoder_preserves_codes_at_dictionary_reset() {
+    let mut codes = vec![4, 1];
+    codes.extend(6..4096);
+    let full_table_pixels = (1..=4091).sum::<usize>();
+    let pixels = vec![1; full_table_pixels + 3];
+    let mut frozen = codes.clone();
+    frozen.push(5);
+    assert_eq!(
+        lzw::encode(&pixels[..full_table_pixels], 2).unwrap(),
+        pack(&frozen, 2)
+    );
+    codes.extend_from_slice(&[4, 1, 6, 5]);
+    assert_eq!(lzw::encode(&pixels, 2).unwrap(), pack(&codes, 2));
+}
+
+#[test]
+fn lzw_literal_range_is_checked_before_appending() {
+    let mut encoder = lzw::Encoder::new();
+    let prefix = [0xfa, 0xfb];
+    let mut output = prefix.to_vec();
+    for minimum in 2..8 {
+        for offset in [0, 31, 255, 256, 513] {
+            let mut input = [0; 514];
+            input[offset] = 1 << minimum;
+            assert_eq!(
+                encoder.encode(&input, minimum, &mut output),
+                Err(Error::Invalid("LZW minimum code size or literal range"))
+            );
+            assert_eq!(output, prefix);
+        }
+    }
+    encoder.encode(&[0, 255], 8, &mut output).unwrap();
+    assert_eq!(&output[..prefix.len()], &prefix);
+    assert_eq!(
+        lzw::decode(&output[prefix.len()..], 8, 2).unwrap(),
+        [0, 255]
+    );
+}
+
+#[test]
+fn lzw_reuse_across_dictionary_sizes_preserves_pixels() {
+    let input: Vec<_> = (0..1025).map(|i| (31 * i + i / 5) as u8).collect();
+    let mut encoder = lzw::Encoder::new();
+    let mut output = Vec::new();
+    for count in [1025, 0, 1024, 256, 257, 1025] {
+        output.clear();
+        encoder.encode(&input[..count], 8, &mut output).unwrap();
+        assert_eq!(lzw::decode(&output, 8, count).unwrap(), input[..count]);
+    }
+}
+
+#[test]
+fn lzw_existing_and_next_phrases_preserve_output_on_overflow() {
+    // Mix existing dictionary entries, KwKwK, a width change and CLEAR.
+    let packed = pack(&[4, 0, 1, 6, 8, 6, 4, 2, 6, 5], 2);
+    let expected = [0, 1, 0, 1, 0, 1, 0, 0, 1, 2, 2, 2];
+    let phrase_ends = [0, 1, 2, 4, 7, 9, 10, 12];
+    for limit in 0..=expected.len() {
+        for chunk in [1, 2, packed.len()] {
+            let mut decoder = lzw::Decoder::new();
+            decoder.reset(2).unwrap();
+            let mut output = vec![0xfa; 17];
+            let result = packed
+                .chunks(chunk)
+                .try_for_each(|bytes| decoder.update(bytes, &mut output, 17 + limit));
+            if limit < expected.len() {
+                assert_eq!(result, Err(Error::Invalid("LZW output exceeds frame size")));
+            } else {
+                result.unwrap();
+                assert!(decoder.ended());
+            }
+            let written = *phrase_ends.iter().rfind(|&&n| n <= limit).unwrap();
+            assert_eq!(&output[..17], &[0xfa; 17]);
+            assert_eq!(&output[17..], &expected[..written]);
+        }
+    }
+}
+
+#[test]
+fn lzw_clear_and_reset_preserve_an_existing_output_prefix() {
+    let packed = pack(&[4, 0, 6, 7, 4, 1, 6, 7, 5], 2);
+    let prefix = vec![0xff; 70001];
+    for chunk in [1, 3, packed.len()] {
+        let mut decoder = lzw::Decoder::new();
+        decoder.reset(2).unwrap();
+        let mut output = prefix.clone();
+        for bytes in packed.chunks(chunk) {
+            decoder
+                .update(bytes, &mut output, prefix.len() + 12)
+                .unwrap();
+        }
+        assert!(decoder.ended());
+        assert_eq!(&output[..prefix.len()], prefix);
+        assert_eq!(
+            &output[prefix.len()..],
+            &[0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+        );
+
+        // Reuse the compact table with a different literal alphabet and an
+        // output prefix spanning earlier decode epochs.
+        let pixels: Vec<_> = (0..5000).map(|i| (i * 71) as u8).collect();
+        let encoded = lzw::encode(&pixels, 8).unwrap();
+        let start = output.len();
+        decoder.reset(8).unwrap();
+        for bytes in encoded.chunks(chunk) {
+            decoder
+                .update(bytes, &mut output, start + pixels.len())
+                .unwrap();
+        }
+        assert!(decoder.ended());
+        assert_eq!(&output[start..], pixels);
+        assert_eq!(&output[..prefix.len()], prefix);
+    }
 }

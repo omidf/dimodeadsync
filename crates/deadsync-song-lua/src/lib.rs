@@ -1,18 +1,19 @@
 //! Song Lua compilation, host bindings, and playback.
-#[cfg_attr(
-    test,
-    expect(
-        dead_code,
-        reason = "unit tests build actor math without the playback renderer"
-    )
-)]
 mod actor_quaternion;
+mod indexed_key;
 pub mod gameplay;
+pub mod gameplay_presentation;
+pub mod gameplay_session;
 #[cfg(feature = "test-support")]
 pub mod trace_capture;
-// Playback is tested with concrete asset fixtures by tests/playback.rs.
+// Asset fixtures use the integration crate so the asset dependency and the
+// playback code share the same Song Lua types.
+#[cfg(test)]
+macro_rules! playback_fixture_tests {
+    ($($fixture:item)*) => {};
+}
 
-#[cfg(not(test))]
+#[cfg_attr(test, allow(dead_code))]
 pub mod playback;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -42,7 +43,8 @@ mod bitmap_font;
 mod blank_texture;
 mod draw_commands;
 pub use draw_commands::{
-    DrawFrame as SongLuaDrawFrame, DrawOp as SongLuaDrawOp, DrawSource as SongLuaDrawSource,
+    DrawFrame as SongLuaDrawFrame, DrawOp as SongLuaDrawOp, DrawOps as SongLuaDrawOps,
+    DrawSource as SongLuaDrawSource,
 };
 #[cfg(feature = "test-support")]
 mod clock_inputs;
@@ -168,6 +170,7 @@ mod live_runtime;
 pub use live_runtime::SongLiveRuntime;
 mod live_frames;
 pub use live_frames::SongLiveFrames;
+mod legacy_xml;
 mod loader;
 mod managers;
 mod options;
@@ -180,7 +183,7 @@ pub use random::RandomSnapshot;
 pub mod test_support;
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 const FREEZE: &str = "__songlua_freeze";
@@ -239,6 +242,7 @@ pub struct SongRuntime {
     players: Vec<Root>,
     operations: [Root; 6],
     option_snapshots: live_frames::OptionSnapshots,
+    pad_stick_seconds: Arc<AtomicU32>,
 }
 
 impl SongRuntime {
@@ -300,15 +304,18 @@ impl SongRuntime {
             &mut vm,
             clock.clone(),
             crate::song_lua_human_player_count(context),
+            context.media_probes,
             #[cfg(feature = "test-support")]
             observations.clone(),
         )?;
         actors.install_sound_manager(&mut vm, &context.song_dir)?;
         let actor_file_loader = vm.rooted(loader)?;
         actors.bind_source_loader(&mut vm, actor_file_loader, &context.song_dir)?;
+        let pad_stick_seconds = Arc::new(AtomicU32::new(context.pad_stick_seconds.to_bits()));
         let catalog = managers::install(
             &mut vm,
             context,
+            pad_stick_seconds.clone(),
             #[cfg(feature = "test-support")]
             observations.clone(),
         )?;
@@ -479,7 +486,13 @@ impl SongRuntime {
             players,
             operations: roots.try_into().expect("six clock operations"),
             option_snapshots: Default::default(),
+            pad_stick_seconds,
         })
+    }
+
+    /// The typed native preference, including writes from retained Lua callbacks.
+    pub fn pad_stick_seconds(&self) -> f32 {
+        f32::from_bits(self.pad_stick_seconds.load(Ordering::Relaxed))
     }
 
     /// Register additional song bindings or execute scripts in this same VM.
@@ -1737,6 +1750,10 @@ pub struct SongLuaPlayerContext {
     /// Saved scroll options already applied to every ModsLevel before song Lua loads.
     pub scroll: deadsync_gameplay::ScrollEffects,
     pub perspective: deadsync_gameplay::PerspectiveEffects,
+    /// Saved turn option assigned to every ModsLevel before song Lua loads.
+    pub turn_option: deadsync_gameplay::GameplayTurnOption,
+    /// Physical destination column -> original chart column, using the note transform's seed.
+    pub column_take_from: [usize; deadsync_core::input::MAX_COLS],
     pub display_bpms: [f32; 2],
     pub noteskin_name: String,
     /// Profile-selected graphic already loaded by the gameplay theme.
@@ -1778,6 +1795,8 @@ impl Default for SongLuaPlayerContext {
             mini: 0.0,
             scroll: deadsync_gameplay::ScrollEffects::default(),
             perspective: deadsync_gameplay::PerspectiveEffects::default(),
+            turn_option: deadsync_gameplay::GameplayTurnOption::None,
+            column_take_from: std::array::from_fn(|column| column),
             display_bpms: [60.0, 60.0],
             noteskin_name: SONG_LUA_DEFAULT_NOTESKIN_NAME.to_string(),
             judgment_texture: None,
@@ -1859,6 +1878,16 @@ pub fn theme_metric_number_for_screen(
 ) -> Option<f32> {
     if group.eq_ignore_ascii_case("Common") && name.eq_ignore_ascii_case("ScreenHeight") {
         return Some(screen_height);
+    }
+    if group.eq_ignore_ascii_case("ArrowEffects") {
+        // ITGmania Themes/_fallback/metrics.ini. Authored Lua uses these same
+        // constants as the native wave modifier when positioning its own notes.
+        if name.eq_ignore_ascii_case("WaveModHeight") {
+            return Some(38.0);
+        }
+        if name.eq_ignore_ascii_case("WaveModMagnitude") {
+            return Some(20.0);
+        }
     }
     if group.eq_ignore_ascii_case("ScreenGameplay") {
         let side = if name.get(..8)?.eq_ignore_ascii_case("PlayerP1") {
@@ -2109,6 +2138,8 @@ pub fn theme_metric_names(group: &str) -> Vec<String> {
                 .into_iter()
                 .map(str::to_string),
         );
+    } else if group.eq_ignore_ascii_case("ArrowEffects") {
+        names.extend(["WaveModHeight", "WaveModMagnitude"].into_iter().map(str::to_string));
     } else if group.eq_ignore_ascii_case("Combo") {
         names.push("ShowComboAt".to_string());
     } else if group.eq_ignore_ascii_case("GraphDisplay") {
@@ -2461,8 +2492,18 @@ pub struct SongLuaHostClockInput {
     pub value: f64,
 }
 
+pub type SongLuaMovieDimensionsProbe = fn(&Path) -> Result<(u32, u32), String>;
+
+/// Media metadata supplied by the host. Absent probes leave the metadata unavailable.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SongLuaMediaProbes {
+    pub sound_length_seconds: Option<fn(&Path) -> Result<f32, String>>,
+    pub movie_dimensions: Option<SongLuaMovieDimensionsProbe>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SongLuaCompileContext {
+    pub media_probes: SongLuaMediaProbes,
     /// Optional worker progress; never changes script execution or output.
     pub bake_progress: Option<SongLuaBakeProgress>,
     /// Retain the initialized scene for actual gameplay instead of probing
@@ -2485,6 +2526,9 @@ pub struct SongLuaCompileContext {
     pub layer_start_beats: Vec<f32>,
     /// Native background layer and complete activation schedule per cached owner.
     pub background_activations: Vec<(u8, Vec<deadsync_chart::song::SongBackgroundLuaActivation>)>,
+    /// Resolved image/movie activations that can transition an outgoing Lua owner.
+    /// These have no Lua actor; preparation excludes same-layer Lua beat collisions.
+    pub background_media_activations: Vec<(u8, deadsync_chart::song::SongBackgroundLuaActivation)>,
     /// Native UpperLeft effect colors for cached Lua background owners.
     pub background_upper_left_colors: Vec<Option<[f32; 4]>>,
     /// Authored foreground filenames, in foreground entry order. Empty when
@@ -2535,6 +2579,15 @@ pub struct SongLuaCompileContext {
     /// These are external clocks, never expected actor states or draw results.
     #[cfg(feature = "test-support")]
     pub compile_clock_inputs: Vec<[f64; 3]>,
+    /// Optional Screen::Update actor deltas, aligned with compile_clock_inputs.
+    /// Empty keeps its existing actor delta for every root. When supplied,
+    /// screen/Player trees use these deltas and song layers retain the triplets.
+    #[cfg(feature = "test-support")]
+    pub compile_screen_actor_deltas: Vec<f32>,
+    /// Optional SongOptions/P1/P2 timer deltas, aligned with compile_clock_inputs.
+    /// Empty preserves the compiler's ordinary elapsed-time option clock.
+    #[cfg(feature = "test-support")]
+    pub compile_option_clock_deltas: Vec<[f32; LUA_PLAYERS + 1]>,
     pub music_length_seconds: f32,
     /// Whole-song note bounds resolved at catalog load, independently of
     /// audio duration. Note times include the load offset; hints stay absolute.
@@ -2550,6 +2603,7 @@ pub struct SongLuaCompileContext {
     pub player_step_indices: [Option<usize>; LUA_PLAYERS],
     pub event_mode: bool,
     pub global_offset_seconds: f32,
+    pub pad_stick_seconds: f32,
     /// Theme coordinate space exposed through `SCREEN_WIDTH/SCREEN_HEIGHT`.
     pub screen_width: f32,
     pub screen_height: f32,
@@ -2585,11 +2639,13 @@ impl SongLuaCompileContext {
         let song_dir = song_dir.into();
         let song_dir = std::path::absolute(&song_dir).unwrap_or(song_dir);
         Self {
+            media_probes: SongLuaMediaProbes::default(),
             background_layer_count: 0,
             background_sources: Vec::new(),
             bake_progress: None,
             layer_start_beats: Vec::new(),
             background_activations: Vec::new(),
+            background_media_activations: Vec::new(),
             background_upper_left_colors: Vec::new(),
             foreground_names: Vec::new(),
             live: false,
@@ -2620,6 +2676,10 @@ impl SongLuaCompileContext {
             host_clock_inputs: Vec::new(),
             #[cfg(feature = "test-support")]
             compile_clock_inputs: Vec::new(),
+            #[cfg(feature = "test-support")]
+            compile_screen_actor_deltas: Vec::new(),
+            #[cfg(feature = "test-support")]
+            compile_option_clock_deltas: Vec::new(),
             music_length_seconds: 0.0,
             song_note_bounds: None,
             style_name: "single".to_string(),
@@ -2630,6 +2690,7 @@ impl SongLuaCompileContext {
             // PrefsManager defaults EventMode to true in ITGmania.
             event_mode: true,
             global_offset_seconds: 0.0,
+            pad_stick_seconds: 0.0,
             screen_width: 640.0,
             screen_height: 480.0,
             display_width: 640.0,
@@ -2997,19 +3058,15 @@ pub struct SongLuaSkinWrite {
 }
 
 #[cfg(feature = "test-support")]
-#[derive(Debug, Clone)]
-pub struct SongLuaStateCall {
-    pub operation: &'static str,
-    pub beat: f32,
-    pub second: f32,
-    pub args: Vec<serde_json::Value>,
-}
+pub use observations::SongLuaStateCall;
 
 /// Compiled song output and its optional retained live scene.
 pub struct CompiledSongLua<OverlayActor> {
     pub live_scene: Option<SongLuaLiveScene>,
     /// Retained scene positions corresponding to this layer's overlays.
     pub live_indices: Vec<usize>,
+    /// The scheduled foreground's inclusive lifetime, sampled after On.
+    pub foreground_beats: Option<std::ops::RangeInclusive<f32>>,
     /// Charts whose note fields were constructed after startup reloads.
     pub loaded_steps: Option<[Option<usize>; LUA_PLAYERS]>,
     pub loaded_style: Option<String>,
@@ -3032,6 +3089,9 @@ pub struct CompiledSongLua<OverlayActor> {
     pub overlay_eases: Vec<SongLuaOverlayEase>,
     /// Clock shared by rendered update samples; pauses need distinct song seconds.
     pub overlay_update_unit: SongLuaTimeUnit,
+    /// Global calibration already present in raw music-clock overlay and draw
+    /// captures. Runtime rebasing applies only the difference from this bake.
+    pub overlay_capture_calibration_seconds: f32,
     pub overlay_updates: Vec<SongLuaOverlayUpdateTrack>,
     /// Setter arguments retained only for reference audits; rendered tracks may tween them.
     #[cfg(feature = "test-support")]
@@ -3079,6 +3139,12 @@ impl<A: std::fmt::Debug> std::fmt::Debug for CompiledSongLua<A> {
         out.field("screen_overlay_index", &self.screen_overlay_index);
         out.field("overlay_eases", &self.overlay_eases);
         out.field("overlay_update_unit", &self.overlay_update_unit);
+        if self.overlay_capture_calibration_seconds != 0.0 {
+            out.field(
+                "overlay_capture_calibration_seconds",
+                &self.overlay_capture_calibration_seconds,
+            );
+        }
         out.field("overlay_updates", &self.overlay_updates);
         #[cfg(feature = "test-support")]
         out.field("overlay_writes", &self.overlay_writes);
@@ -3116,6 +3182,7 @@ impl<OverlayActor> Default for CompiledSongLua<OverlayActor> {
         Self {
             live_scene: None,
             live_indices: Vec::new(),
+            foreground_beats: None,
             loaded_steps: None,
             loaded_style: None,
             loaded_players: None,
@@ -3134,6 +3201,7 @@ impl<OverlayActor> Default for CompiledSongLua<OverlayActor> {
             screen_overlay_index: None,
             overlay_eases: Vec::new(),
             overlay_update_unit: SongLuaTimeUnit::Beat,
+            overlay_capture_calibration_seconds: 0.0,
             overlay_updates: Vec::new(),
             #[cfg(feature = "test-support")]
             overlay_writes: Vec::new(),
@@ -3714,8 +3782,10 @@ pub fn sprite_image_frame_size(
 ) -> Option<(f32, f32)> {
     let (mut width, mut height) = texture_size?;
     if let Some((cols, rows)) = sheet_dims {
-        width /= cols.max(1) as f32;
-        height /= rows.max(1) as f32;
+        // RageTexture's source-frame dimensions use integer division. The
+        // fractional texture-coordinate rectangle does not set the default size.
+        width = (width / cols.max(1) as f32).floor();
+        height = (height / rows.max(1) as f32).floor();
     }
     Some((width, height))
 }
@@ -4026,8 +4096,12 @@ pub struct SongLuaOverlayState {
     pub blend: SongLuaOverlayBlendMode,
     pub vibrate: bool,
     pub effect_magnitude: [f32; 3],
-    /// Vibration contributed by composed ancestor ActorFrames.
-    pub inherited_vibrate: [f32; 3],
+    /// Raw signed random inputs for this draw, before native magnitude and zoom.
+    /// When absent, playback supplies its independent per-actor random sample.
+    pub vibrate_input: Option<[f32; 3]>,
+    /// Actor::GetZoom reads the destination tween's X zoom during PreDraw.
+    /// Live playback retains it separately from the current animated scale.
+    pub vibrate_zoom: Option<f32>,
     pub effect_clock: EffectClock,
     pub effect_timer: bool,
     pub effect_no_offset: bool,
@@ -4055,6 +4129,8 @@ pub struct SongLuaOverlayState {
     pub sprite_state_delay: f32,
     pub sprite_state_index: Option<u32>,
     pub sprite_animation_epoch: Option<f32>,
+    /// Position advanced by native Sprite movie updates, independent of song time.
+    pub movie_position_seconds: f32,
     pub decode_movie: bool,
     pub vert_spacing: Option<i32>,
     pub wrap_width_pixels: Option<i32>,
@@ -4138,7 +4214,8 @@ impl Default for SongLuaOverlayState {
             blend: SongLuaOverlayBlendMode::Alpha,
             vibrate: false,
             effect_magnitude: [0.0, 0.0, 0.0],
-            inherited_vibrate: [0.0, 0.0, 0.0],
+            vibrate_input: None,
+            vibrate_zoom: None,
             effect_clock: EffectClock::Time,
             effect_timer: true,
             effect_no_offset: false,
@@ -4163,6 +4240,7 @@ impl Default for SongLuaOverlayState {
             sprite_state_delay: 0.1,
             sprite_state_index: None,
             sprite_animation_epoch: None,
+            movie_position_seconds: 0.0,
             decode_movie: false,
             vert_spacing: None,
             wrap_width_pixels: None,
@@ -4317,6 +4395,7 @@ pub struct SongLuaOverlayStateDelta {
     pub sprite_playback_rate: Option<f32>,
     pub sprite_state_delay: Option<f32>,
     pub sprite_state_index: Option<u32>,
+    pub movie_position_seconds: Option<f32>,
     pub vert_spacing: Option<i32>,
     pub wrap_width_pixels: Option<i32>,
     pub max_width: Option<f32>,
@@ -4415,6 +4494,7 @@ impl SongLuaOverlayStateDelta {
             Target::SpriteLoop => self.sprite_loop.is_some(),
             Target::SpritePlaybackRate => self.sprite_playback_rate.is_some(),
             Target::SpriteStateDelay => self.sprite_state_delay.is_some(),
+            Target::MoviePositionSeconds => self.movie_position_seconds.is_some(),
             Target::SpriteStateIndex => self.sprite_state_index.is_some(),
             Target::VertSpacing => self.vert_spacing.is_some(),
             Target::WrapWidthPixels => self.wrap_width_pixels.is_some(),
@@ -4905,6 +4985,9 @@ pub const fn apply_overlay_delta(
     if let Some(value) = delta.sprite_state_index {
         state.sprite_state_index = Some(value);
     }
+    if let Some(value) = delta.movie_position_seconds {
+        state.movie_position_seconds = value;
+    }
     if let Some(value) = delta.vert_spacing {
         state.vert_spacing = Some(value);
     }
@@ -5183,6 +5266,9 @@ pub fn overlay_state_lerp(
     {
         from.sprite_state_index = Some(to);
     }
+    if let Some(to) = delta.movie_position_seconds {
+        from.movie_position_seconds = actor_lerp(from.movie_position_seconds, to, t);
+    }
     if let Some(to) = delta.vert_spacing
         && t >= 1.0 - f32::EPSILON
     {
@@ -5439,6 +5525,7 @@ const fn overlay_delta_is_empty(delta: &SongLuaOverlayStateDelta) -> bool {
         && delta.sprite_playback_rate.is_none()
         && delta.sprite_state_delay.is_none()
         && delta.sprite_state_index.is_none()
+        && delta.movie_position_seconds.is_none()
         && delta.vert_spacing.is_none()
         && delta.wrap_width_pixels.is_none()
         && delta.max_width.is_none()
@@ -5703,6 +5790,9 @@ const fn merge_overlay_delta(into: &mut SongLuaOverlayStateDelta, from: &SongLua
     if from.sprite_state_index.is_some() {
         into.sprite_state_index = from.sprite_state_index;
     }
+    if from.movie_position_seconds.is_some() {
+        into.movie_position_seconds = from.movie_position_seconds;
+    }
     if from.vert_spacing.is_some() {
         into.vert_spacing = from.vert_spacing;
     }
@@ -5852,6 +5942,7 @@ pub fn overlay_delta_intersection(
     copy_pair!(sprite_playback_rate);
     copy_pair!(sprite_state_delay);
     copy_pair!(sprite_state_index);
+    copy_pair!(movie_position_seconds);
     copy_pair!(vert_spacing);
     copy_pair!(wrap_width_pixels);
     copy_pair!(max_width);
@@ -5988,9 +6079,6 @@ pub fn push_song_lua_video_paths<'a, NoteskinSlot, ModelVertex, TextAttribute>(
         else {
             continue;
         };
-        if !overlay.initial_state.decode_movie {
-            continue;
-        }
         for (texture_path, texture_key) in std::iter::once((texture_path, texture_key))
             .chain(textures.iter().map(|texture| (&texture.path, &texture.key)))
         {
@@ -6193,6 +6281,7 @@ pub enum SongLuaOverlayUpdateTarget {
     Hibernating,
     DepthWrite,
     DepthTestOnFail,
+    MoviePositionSeconds,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6304,6 +6393,9 @@ pub struct SongLuaOverlayRuntimeUpdateTrack {
 pub struct SongLuaCapturedChildActor {
     pub initial_state: SongLuaOverlayState,
     pub message_commands: Vec<SongLuaOverlayMessageCommand>,
+    /// Outermost wrapper first, with the resolved Judgment/Combo pose last.
+    /// An empty timeline keeps the ordinary theme placement path.
+    pub render_frames: Vec<SongLuaNoteFieldFrame>,
     /// Immutable sheet changes baked on the worker; all sheets are prewarmed.
     pub textures: Vec<SongLuaJudgmentTexture>,
 }
@@ -6339,6 +6431,9 @@ pub struct SongLuaCapturedActor {
     /// NoteField wrappers retain their own pose; they never modify Player.
     /// Baked on the song-loading worker, with no Lua calls during gameplay.
     pub note_field_frames: Vec<SongLuaNoteFieldFrame>,
+    /// The Player's own wrapper states (`AddWrapperState`), drawn outside the
+    /// Player's transform. Baked like `note_field_frames`.
+    pub player_wrapper_frames: Vec<SongLuaNoteFieldFrame>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

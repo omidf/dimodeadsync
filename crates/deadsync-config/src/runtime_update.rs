@@ -16,16 +16,18 @@ use crate::theme::{
     SrpgVariant, SyncGraphMode, ThemeFlag, TournamentScoringSystem, VersionOverlaySide,
     VisualStyle,
 };
-#[cfg(target_os = "linux")]
-use deadlib_audio::LinuxAudioBackend;
 use deadlib_audio_core::AudioOutputMode;
+#[cfg(target_os = "linux")]
+use deadlib_audio_core::LinuxAudioBackend;
 #[cfg(target_os = "windows")]
-use deadlib_input_native::WindowsPadBackend;
+use deadlib_platform::input::WindowsPadBackend;
 use deadlib_platform::logging;
 use deadlib_render_core::{BackendType, PresentModePolicy};
-use deadsync_lights::{DriverKind as LightsDriverKind, GameplayPadLightMode};
-use deadsync_theme::color::DifficultyColorScheme;
-use log::warn;
+use deadsync_core::audio::AudioMixLevels;
+use deadsync_core::color::DifficultyColorScheme;
+use deadsync_core::lights::{DriverKind as LightsDriverKind, GameplayPadLightMode};
+use deadsync_input::devices::SmxPadPreset;
+use deadlib_log::warn;
 use null_or_die::{BiasKernel, GraphOrientation, KernelTarget};
 
 macro_rules! update_config_fn {
@@ -91,6 +93,8 @@ update_config_fn!(pub fn update_audio_output_device(index: Option<u16>) => set_a
 update_config_fn!(pub fn update_audio_output_mode(mode: AudioOutputMode) => set_audio_output_mode);
 update_config_fn!(#[cfg(target_os = "linux")] pub fn update_linux_audio_backend(backend: LinuxAudioBackend) => set_linux_audio_backend);
 update_config_fn!(pub fn update_mine_hit_sound(enabled: bool) => set_mine_hit_sound);
+runtime_config_fn!(pub fn update_rate_mod_preserves_pitch(enabled: bool) => update_rate_mod_preserves_pitch);
+runtime_config_fn!(pub fn update_enable_replaygain(enabled: bool) => update_enable_replaygain);
 update_config_fn!(pub fn update_music_wheel_switch_speed(speed: u8) => set_music_wheel_switch_speed);
 update_config_fn!(pub fn update_translated_titles(enabled: bool) => set_translated_titles);
 
@@ -142,7 +146,7 @@ runtime_config_fn!(pub fn update_smx_panel_lights(enabled: bool) => update_smx_p
 runtime_config_fn!(pub fn update_smx_idle_lights_black(black: bool) => update_smx_idle_lights_black);
 runtime_config_fn!(pub fn update_smx_pad_gifs_pack(pack: crate::options::SmxPackName) => update_smx_pad_gifs_pack);
 runtime_config_fn!(pub fn update_smx_judge_gifs_pack(pack: crate::options::SmxPackName) => update_smx_judge_gifs_pack);
-runtime_config_fn!(pub fn update_smx_default_pad_config(preset: deadsync_smx::SmxPadPreset) => update_smx_default_pad_config);
+runtime_config_fn!(pub fn update_smx_default_pad_config(preset: SmxPadPreset) => update_smx_default_pad_config);
 runtime_config_fn!(pub fn update_smx_default_light_brightness(percent: u8) => update_smx_default_light_brightness);
 runtime_config_fn2!(pub fn update_default_profiles(p1: Option<String>, p2: Option<String>) => set_default_profiles);
 update_config_fn!(pub fn update_keyboard_features(enabled: bool) => set_keyboard_features);
@@ -160,6 +164,7 @@ update_config_fn!(pub fn update_machine_preferred_style(style: MachinePreferredP
 update_config_fn!(pub fn update_machine_preferred_play_mode(mode: MachinePreferredPlayMode) => set_machine_preferred_play_mode);
 update_config_fn!(pub fn update_machine_show_eval_summary(enabled: bool) => set_machine_show_eval_summary);
 update_config_fn!(pub fn update_machine_easter_eggs(enabled: bool) => set_machine_easter_eggs);
+update_config_fn!(pub fn update_christmas_mode(enabled: bool) => set_christmas_mode);
 update_config_fn!(pub fn update_machine_nice_sound(enabled: bool) => set_machine_nice_sound);
 update_config_fn!(pub fn update_machine_show_name_entry(enabled: bool) => set_machine_show_name_entry);
 update_config_fn!(pub fn update_machine_show_gameover(enabled: bool) => set_machine_show_gameover);
@@ -264,46 +269,27 @@ update_config_fn!(pub fn update_lights_driver(driver: LightsDriverKind) => set_l
 update_config_fn!(pub fn update_lights_gameplay_pad_lights(mode: GameplayPadLightMode) => set_lights_gameplay_pad_lights);
 update_config_fn!(pub fn update_lights_simplify_bass(enabled: bool) => set_lights_simplify_bass);
 
-pub fn update_master_volume(volume: u8) {
-    if let Some(levels) = RUNTIME_CONFIG.update_master_volume(volume) {
-        deadsync_audio_stream::set_audio_mix_levels(levels);
-        save_without_keymaps();
-    }
+pub fn update_master_volume(volume: u8) -> Option<AudioMixLevels> {
+    save_audio_mix_change(RUNTIME_CONFIG.update_master_volume(volume))
 }
 
-pub fn update_music_volume(volume: u8) {
-    if let Some(levels) = RUNTIME_CONFIG.update_music_volume(volume) {
-        deadsync_audio_stream::set_audio_mix_levels(levels);
-        save_without_keymaps();
-    }
+pub fn update_music_volume(volume: u8) -> Option<AudioMixLevels> {
+    save_audio_mix_change(RUNTIME_CONFIG.update_music_volume(volume))
 }
 
-pub fn update_sfx_volume(volume: u8) {
-    if let Some(levels) = RUNTIME_CONFIG.update_sfx_volume(volume) {
-        deadsync_audio_stream::set_audio_mix_levels(levels);
-        save_without_keymaps();
-    }
+pub fn update_sfx_volume(volume: u8) -> Option<AudioMixLevels> {
+    save_audio_mix_change(RUNTIME_CONFIG.update_sfx_volume(volume))
 }
 
-pub fn update_assist_tick_volume(volume: u8) {
-    if let Some(levels) = RUNTIME_CONFIG.update_assist_tick_volume(volume) {
-        deadsync_audio_stream::set_audio_mix_levels(levels);
-        save_without_keymaps();
-    }
+pub fn update_assist_tick_volume(volume: u8) -> Option<AudioMixLevels> {
+    save_audio_mix_change(RUNTIME_CONFIG.update_assist_tick_volume(volume))
 }
 
-pub fn update_rate_mod_preserves_pitch(enabled: bool) {
-    if RUNTIME_CONFIG.update_rate_mod_preserves_pitch(enabled) {
-        deadsync_audio_stream::set_preserve_pitch_enabled(enabled);
+fn save_audio_mix_change(levels: Option<AudioMixLevels>) -> Option<AudioMixLevels> {
+    if levels.is_some() {
         save_without_keymaps();
     }
-}
-
-pub fn update_enable_replaygain(enabled: bool) {
-    if RUNTIME_CONFIG.update_enable_replaygain(enabled) {
-        deadsync_audio_stream::set_replaygain_enabled(enabled);
-        save_without_keymaps();
-    }
+    levels
 }
 
 #[inline(always)]
@@ -377,8 +363,8 @@ pub fn update_only_dedicated_menu_buttons(enabled: bool) {
     save_without_keymaps();
 }
 
-pub fn update_simply_love_color(index: i32) -> bool {
-    if !RUNTIME_CONFIG.update_simply_love_color(index) {
+pub fn update_theme_color(index: i32) -> bool {
+    if !RUNTIME_CONFIG.update_theme_color(index) {
         return false;
     }
     save_without_keymaps();
@@ -386,7 +372,7 @@ pub fn update_simply_love_color(index: i32) -> bool {
 }
 
 pub fn update_log_level(level: crate::theme::LogLevel) {
-    log::set_max_level(level.as_level_filter());
+    deadlib_log::set_max_level(level.as_level_filter());
     if RUNTIME_CONFIG.update_log_level(level) {
         save_without_keymaps();
     }
@@ -401,7 +387,6 @@ pub fn update_log_to_file(enabled: bool) {
 
 pub fn update_overscan(translate_x: i32, translate_y: i32, add_width: i32, add_height: i32) {
     let dirty = RUNTIME_CONFIG.update_overscan(translate_x, translate_y, add_width, add_height);
-    deadlib_present::space::set_overscan(translate_x, translate_y, add_width, add_height);
     if dirty {
         save_without_keymaps();
     }

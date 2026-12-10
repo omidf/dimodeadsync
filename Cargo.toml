@@ -7,21 +7,24 @@ description = "A competitive SM/ITG engine focused on perfect sync and performan
 license = "GPL-3.0"
 repository = "https://github.com/pnn64/deadsync"
 keywords = ["deadsync", "stepmania", "itg", "inthegroove", "rhythmgame", "vulkan"]
-rust-version = "1.97"
+rust-version = "1.100"
 
 [workspace]
 members = [
     ".",
     "crates/deadlib-audio-core",
+    "crates/deadlib-audio-resample",
     "crates/deadlib-audio-backend-alsa",
     "crates/deadlib-audio-backend-coreaudio",
     "crates/deadlib-audio-backend-freebsd-pcm",
     "crates/deadlib-audio-backend-jack",
-    "crates/deadsync-audio-analysis",
+    "crates/deadlib-audio-analysis",
+    "crates/deadlib-audio-loudness",
     "crates/deadlib-audio",
     "crates/deadlib-audio/decode/ogg",
     "crates/deadlib-audio/decode/flac",
     "crates/deadlib-audio/decode/mp3",
+    "crates/deadlib-audio/decode/opus",
     "crates/deadlib-audio/decode/vorbis",
     "crates/deadlib-audio/decode/wav",
     "crates/deadlib-audio-backend-pipewire",
@@ -34,36 +37,55 @@ members = [
     "crates/deadsync-config",
     "crates/deadsync-core",
     "crates/deadsync-gameplay",
+    "crates/deadlib-ble",
+    "crates/deadlib-hid",
+    "crates/deadlib-hid/hidapi-compat",
     "crates/deadsync-heart-rate",
     "crates/deadsync-import",
     "crates/deadsync-input",
     "crates/deadsync-input-fsr",
     "crates/deadsync-reflex",
     "crates/deadlib-input-native",
+    "crates/deadlib-math",
     "crates/deadsync-assets",
     "crates/deadsync-lights",
-    "crates/deadsync-net",
+    "crates/deadlib-net",
     "crates/deadsync-notefield",
     "crates/deadsync-noteskin",
     "crates/deadsync-online",
     "crates/deadlib-assets",
     "crates/deadlib-bincode",
+    "crates/deadlib-compress",
+    "crates/deadlib-archive",
+    "crates/deadlib-hash",
+    "crates/deadlib-collection",
     "crates/deadlib-image",
+    "crates/deadlib-image-io",
     "crates/deadlib-image/png",
     "crates/deadlib-image/gif",
     "crates/deadlib-image/jpeg",
+    "crates/deadlib-image/bmp",
     "crates/deadlib-lua",
+    "crates/deadlib-os",
     "crates/deadlib-platform",
+    "crates/deadlib-log",
+    "crates/deadlib-window",
     "crates/deadlib-present",
     "crates/deadsync-profile",
     "crates/deadsync-profile-gameplay",
     "crates/deadlib-render-core",
+    "crates/deadlib-render-backend-directx-preview",
     "crates/deadlib-render-backend-gl",
+    "crates/deadlib-render-backend-gl-preview",
     "crates/deadlib-render-backend-metal",
+    "crates/deadlib-render-backend-metal-preview",
     "crates/deadlib-render-backend-software",
     "crates/deadlib-render-backend-vulkan",
-    "crates/deadlib-render-backend-wgpu",
+    "crates/deadlib-render-backend-vulkan-preview",
     "crates/deadlib-render",
+    "crates/deadlib-serialize",
+    "crates/deadlib-spsc",
+    "crates/deadlib-text",
     "crates/deadsync-rules",
     "crates/deadsync-score",
     "crates/deadsync-shell",
@@ -71,11 +93,22 @@ members = [
     "crates/deadsync-song-lua",
     "crates/deadsync-smx",
     "crates/deadsync-theme",
+    "crates/deadsync-theme-openitg",
     "crates/deadsync-theme-simply-love",
+    "crates/deadsync-theme-stepmania-395",
     "crates/deadsync-updater",
     "crates/deadsync-version",
     "crates/deadlib-video",
+    "crates/deadlib-video-h264",
+    "crates/deadlib-video-hevc",
+    "crates/deadlib-video-mpeg2",
+    "crates/deadlib-video-mpeg4",
+    "crates/deadlib-video-vp9",
+    "tools/audio-backend-probe",
 ]
+# Shader generation, JSON/calendar reference checks and Unicode table regeneration are
+# opt-in developer tools with isolated dependency graphs.
+exclude = ["tools/vulkan-shaders", "tools/json-reference", "tools/unicode-tablegen", "tools/calendar-reference"]
 resolver = "3"
 
 # Single source of truth for the application version. The root `deadsync`
@@ -83,7 +116,7 @@ resolver = "3"
 # `version.workspace = true`, so `env!("CARGO_PKG_VERSION")` and
 # `deadsync_version::current()` always agree. Bump THIS line on release.
 [workspace.package]
-version = "0.5.2494"
+version = "0.6.1602"
 
 [[bin]]
 name = "generate_pseudo"
@@ -101,21 +134,26 @@ harness = false
 
 [dependencies]
 deadlib-audio = { path = "crates/deadlib-audio" }
+deadlib-audio-decode = { path = "crates/deadlib-audio-decode" }
 deadlib-platform = { path = "crates/deadlib-platform" }
-deadsync-audio-analysis = { path = "crates/deadsync-audio-analysis" }
 deadsync-audio-replaygain = { path = "crates/deadsync-audio-replaygain" }
 deadsync-audio-stream = { path = "crates/deadsync-audio-stream" }
 deadsync-assets = { path = "crates/deadsync-assets" }
 deadsync-config = { path = "crates/deadsync-config" }
 deadsync-profile = { path = "crates/deadsync-profile" }
 deadsync-shell = { path = "crates/deadsync-shell" }
+deadsync-theme = { path = "crates/deadsync-theme" }
+deadsync-theme-openitg = { path = "crates/deadsync-theme-openitg" }
+deadsync-theme-stepmania-395 = { path = "crates/deadsync-theme-stepmania-395" }
 deadsync-theme-simply-love = { path = "crates/deadsync-theme-simply-love" }
 deadsync-updater = { path = "crates/deadsync-updater" }
 deadsync-version = { path = "crates/deadsync-version" }
-log = "0.4.34"
+deadlib-log = { path = "crates/deadlib-log" }
 
 [dev-dependencies]
+deadlib-serialize = { path = "crates/deadlib-serialize" }
 deadlib-assets = { path = "crates/deadlib-assets" }
+deadlib-hash = { path = "crates/deadlib-hash", features = ["std"] }
 deadlib-present = { path = "crates/deadlib-present", features = ["conformance"] }
 deadsync-chart = { path = "crates/deadsync-chart" }
 deadsync-core = { path = "crates/deadsync-core" }
@@ -128,30 +166,19 @@ deadsync-score = { path = "crates/deadsync-score" }
 deadsync-simfile = { path = "crates/deadsync-simfile" }
 deadsync-song-lua = { path = "crates/deadsync-song-lua", features = ["test-support"] }
 deadsync-theme-simply-love = { path = "crates/deadsync-theme-simply-love", features = ["test-support"] }
-image = "0.25.10"
+# Reference-image tests only need these formats, not the parallel AVIF/EXR codecs.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
 memmap2 = "0.9.12"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.1"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 tar = "0.4.46"
 tempfile = "3.27.0"
-zstd = "0.14.3"
+zstd = "0.14.4"
 
 [patch.crates-io]
-# hidapi's windows-native backend imports GetOverlappedResultEx, which is
-# unavailable on Windows 7. The local patch keeps the same backend but uses the
-# Win7-compatible overlapped wait sequence.
-hidapi = { path = "vendor/hidapi-win7" }
-dirs-sys = { path = "vendor/dirs-sys-win7" }
-# rfd's Windows backend imports CoTaskMemFree from combase.dll through
-# windows-sys 0.61. Windows 7 only provides that API from ole32.dll, so the
-# local patch resolves it at runtime.
-rfd = { path = "vendor/rfd-win7" }
-# Opus must honor Rust's static MSVC runtime; its CMake default selects /MD.
-opusic-sys = { path = "vendor/opusic-sys" }
-
-[build-dependencies]
-fs_extra = "1.3.0"
+# StepManiaX's SDK depends on hidapi directly. Route it through the same HID
+# transport as our other devices until the SDK can omit its built-in backend.
+hidapi = { path = "crates/deadlib-hid/hidapi-compat" }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1.12"
@@ -166,10 +193,35 @@ panic = "abort"
 
 # Native noteskin sheets are decoded while browsing Player Options. Keep the
 # PNG codec fast in development builds without disabling app debug checks.
-[profile.dev.package.png]
+[profile.dev.package.deadlib-image-png]
 opt-level = 3
 
-[profile.dev.package.fdeflate]
+[profile.dev.package.deadlib-compress]
+opt-level = 3
+
+[profile.dev.package.deadlib-image-gif]
+opt-level = 3
+
+[profile.dev.package.deadlib-image-jpeg]
+opt-level = 3
+
+[profile.dev.package.deadlib-image-bmp]
+opt-level = 3
+
+# Video decoding runs during gameplay in development builds as well.
+[profile.dev.package.deadlib-video-h264]
+opt-level = 3
+
+[profile.dev.package.deadlib-video-hevc]
+opt-level = 3
+
+[profile.dev.package.deadlib-video-mpeg2]
+opt-level = 3
+
+[profile.dev.package.deadlib-video-mpeg4]
+opt-level = 3
+
+[profile.dev.package.deadlib-video-vp9]
 opt-level = 3
 
 # Song-Lua Sound actors can preload full-length music. Keep their decoder and
@@ -178,6 +230,27 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.deadlib-audio-decode]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-resample]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-flac]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-mp3]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-ogg]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-opus]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-vorbis]
+opt-level = 3
+
+[profile.dev.package.deadlib-audio-decode-wav]
 opt-level = 3
 
 [profile.dev.package.rubato]
@@ -191,7 +264,7 @@ opt-level = 3
 
 # Full-song fixtures verify large native traces and every archive member.
 # Keep SHA-256 fast when running the default cargo test profile.
-[profile.dev.package.sha2]
+[profile.dev.package.deadlib-hash]
 opt-level = 3
 
 # Retained modcharts update dense meshes during gameplay. Keep the scene bridge
@@ -213,4 +286,3 @@ inline_always = "allow"
 
 [workspace.dependencies]
 serde_json = "1.0.154"
-windows-core = "0.100.0"

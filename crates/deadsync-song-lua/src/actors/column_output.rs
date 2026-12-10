@@ -1,11 +1,14 @@
 //! Typed observations for the production column spline and zoom-hide outputs.
 use super::super::song_column_output::{Scratch, State};
 use super::song_columns::{
-    Numeric, note_field, numeric, optional_integer, point, text, with_table,
+    Numeric, note_field, numeric, optional_integer, point, raw_numeric_point, text, with_table,
 };
 use super::*;
 use crate::SongLuaNoteHideWindow;
-use deadsync_gameplay::{SongLuaColumnSplineFrame as Frame, SongLuaSplineData as Spline};
+use deadsync_gameplay::{
+    SongLuaColumnSplineFrame as Frame, SongLuaSplineCoefficients as Coefficients,
+    SongLuaSplineData as Spline, SongLuaSplinePointCoefficients as PointCoefficients,
+};
 
 impl Actors {
     pub(crate) fn capture_column_splines(
@@ -156,20 +159,28 @@ fn read_splines(call: &mut HostCall<'_>, state: &mut State) -> Result<(), Error>
                             let last = state
                                 .lanes
                                 .get(&(player, local))
-                                .and_then(|l| l.frames.last());
-                            let position = read_position(
+                                .and_then(|l| l.last_raw.as_ref().or_else(|| l.frames.last()));
+                            let [pos_scratch, rot_scratch, zoom_scratch] = &mut state.scratch;
+                            let position = read_spline(
                                 call,
                                 column,
                                 "__songlua_pos_handler",
                                 last.and_then(|f| f.position.as_ref()),
-                                &mut state.scratch,
+                                pos_scratch,
                             )?;
-                            let zoom = read_position(
+                            let rotation = read_spline(
+                                call,
+                                column,
+                                "__songlua_rot_handler",
+                                last.and_then(|f| f.rotation.as_ref()),
+                                rot_scratch,
+                            )?;
+                            let zoom = read_spline(
                                 call,
                                 column,
                                 "__songlua_zoom_handler",
                                 last.and_then(|f| f.zoom.as_ref()),
-                                &mut state.scratch,
+                                zoom_scratch,
                             )?;
                             state.sampled.push((
                                 player,
@@ -177,6 +188,7 @@ fn read_splines(call: &mut HostCall<'_>, state: &mut State) -> Result<(), Error>
                                 Frame {
                                     second: 0.,
                                     position,
+                                    rotation,
                                     zoom,
                                 },
                             ));
@@ -190,87 +202,208 @@ fn read_splines(call: &mut HostCall<'_>, state: &mut State) -> Result<(), Error>
         Ok(())
     })
 }
-fn points_match(points: &[[f32; 3]], coefficients: &[[[f32; 4]; 3]]) -> bool {
-    points.len() == coefficients.len()
-        && points
+fn same_coefficients(a: &[[[f32; 4]; 3]], b: &[[[f32; 4]; 3]]) -> bool {
+    a.len() == b.len()
+        && a.as_flattened()
+            .as_flattened()
             .iter()
-            .zip(coefficients)
-            .all(|(point, coefficients)| {
-                point
-                    .iter()
-                    .zip(coefficients)
-                    .all(|(value, axis)| value.to_bits() == axis[0].to_bits())
-            })
+            .zip(b.as_flattened().as_flattened())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
 }
-fn read_position(
+
+fn read_numeric_coefficients(
+    call: &HostCall<'_>,
+    entry: Value,
+    values: [f32; 3],
+) -> Result<Option<PointCoefficients>, Error> {
+    let mut row = values.map(|a| [a, 0., 0., 0.]);
+    if entry != Value::Nil {
+        let entry = table(call, entry)?;
+        let axes = call.raw_table_read_array::<3>(entry)?;
+        for (axis, coefficients) in axes.into_iter().zip(&mut row) {
+            let Some(axis_values) = raw_numeric_point(call, axis)? else {
+                return Ok(None);
+            };
+            coefficients[1..].copy_from_slice(&axis_values);
+        }
+    }
+    Ok(Some(row))
+}
+
+fn read_coefficients(
+    call: &mut HostCall<'_>,
+    entry: Value,
+    values: [f32; 3],
+) -> Result<PointCoefficients, Error> {
+    if let Some(row) = read_numeric_coefficients(call, entry, values)? {
+        return Ok(row);
+    }
+    let entry_id = table(call, entry)?;
+    call.with_roots(&[entry], |call| {
+        let mut row = values.map(|a| [a, 0., 0., 0.]);
+        for (axis, coefficients) in row.iter_mut().enumerate() {
+            coefficients[1..].copy_from_slice(&point(call, entry_id, axis + 1)?);
+        }
+        Ok(row)
+    })
+}
+
+fn read_spline(
     call: &mut HostCall<'_>,
     column: TableId,
     key: &'static str,
     previous: Option<&Spline>,
     scratch: &mut Scratch,
 ) -> Result<Option<Spline>, Error> {
-    let handler = field(call, column, key)?;
+    let handler = notefields::active_handler(call, column, key)?;
     with_table(call, handler, |call, handler| {
         let Some(handler) = handler else {
             return Ok(None);
         };
         let value = field(call, handler, "__songlua_spline_mode")?;
         let mode = text(call, value, false)?;
-        if !mode.eq_ignore_ascii_case("NoteColumnSplineMode_Position") {
+        let absolute = mode.eq_ignore_ascii_case("NoteColumnSplineMode_Position");
+        if !absolute && !mode.eq_ignore_ascii_case("NoteColumnSplineMode_Offset") {
             return Ok(None);
         }
         let spline = field(call, handler, "__songlua_spline")?;
         let spline = table(call, spline)?;
         call.with_roots(&[Value::Table(spline)], |call| {
             let size = unsigned_field(call, spline, "__songlua_spline_size")?;
-            if size == 0 {
-                return Ok(None);
-            }
             if size > 65536 {
                 return Err(call.error(b"Position spline exceeds 65536 points"));
             }
             let beats_per_t = float_field(call, handler, "__songlua_beats_per_t", None)?;
             let receptor_t = float_field(call, handler, "__songlua_receptor_t", None)?;
             if !beats_per_t.is_finite() || beats_per_t == 0. || !receptor_t.is_finite() {
+                if !absolute {
+                    return Ok(None);
+                }
                 return Err(call.error(b"Position spline has an invalid beat conversion"));
             }
-            let points = field(call, spline, "__songlua_spline_points")?;
-            let points = table(call, points)?;
-            call.with_roots(&[Value::Table(points)], |call| {
+            let points_key = call.intern_static(splines::POINTS.as_bytes())?;
+            let points = if call.unpublished_triplets(spline, points_key).is_some() {
+                None
+            } else {
+                let points = field(call, spline, splines::POINTS)?;
+                Some(table(call, points)?)
+            };
+            call.with_roots(points.map(Value::Table).as_slice(), |call| {
                 scratch.points.clear();
                 scratch.points.reserve_exact(size);
                 let looping = field(call, spline, "__songlua_spline_loop")?.is_truthy();
-                let mut unchanged =
-                    previous.is_some_and(|p| p.coefficients.len() == size && p.looping == looping);
-                for index in 1..=size {
-                    let values = point(call, points, index)?;
-                    if values.iter().any(|v| !v.is_finite()) {
+                if let Some(points) = points {
+                    // Borrow only the plain numeric prefix. The first coercion may
+                    // enter Lua, so process the remaining rows in their old order.
+                    for &point in call.raw_table_array_values(points)?.iter().take(size) {
+                        let Some(values) = raw_numeric_point(call, point)? else {
+                            break;
+                        };
+                        if values.iter().any(|value| !value.is_finite()) {
+                            break;
+                        }
+                        scratch.points.push(values);
+                    }
+                    for index in scratch.points.len() + 1..=size {
+                        let values = point(call, points, index)?;
+                        if values.iter().any(|v| !v.is_finite()) {
+                            // Legacy Offset zoom uses -infinity as a binary note hide.
+                            if !absolute {
+                                return Ok(None);
+                            }
+                            return Err(call.error(b"Position spline contains a nonfinite point"));
+                        }
+                        scratch.points.push(values);
+                    }
+                } else {
+                    let copied = call.copy_unpublished_triplets(spline, points_key, size, |row| {
+                        scratch.points.push(row.map(|value| value as f32));
+                    });
+                    debug_assert!(copied);
+                    if scratch
+                        .points
+                        .iter()
+                        .flatten()
+                        .any(|value| !value.is_finite())
+                    {
+                        if !absolute {
+                            return Ok(None);
+                        }
                         return Err(call.error(b"Position spline contains a nonfinite point"));
                     }
-                    unchanged = unchanged
-                        && previous
-                            .and_then(|p| p.coefficients.get(index - 1))
-                            .is_some_and(|c| {
-                                values
-                                    .iter()
-                                    .zip(c)
-                                    .all(|(v, axis)| v.to_bits() == axis[0].to_bits())
-                            });
-                    scratch.points.push(values);
                 }
-                let constant = scratch.points.iter().all(|p| *p == scratch.points[0]);
-                let coefficients = if unchanged {
-                    Arc::clone(&previous.unwrap().coefficients)
-                } else if let Some(recent) = &scratch.recent
-                    && scratch.recent_looping == looping
-                    && points_match(&scratch.points, recent)
-                {
-                    Arc::clone(recent)
-                } else {
-                    Arc::from(scratch.solver.solve_with_loop(&scratch.points, looping))
-                };
+                let key = call.intern_static(b"__songlua_spline_coefficients")?;
+                scratch.coefficients.clear();
+                let copied = call.copy_unpublished_number_rows(
+                    spline,
+                    key,
+                    scratch.points.len(),
+                    |index, coordinates| {
+                        let mut row = scratch.points[index].map(|a| [a, 0., 0., 0.]);
+                        for (axis, values) in row.iter_mut().zip(coordinates) {
+                            axis[1..].copy_from_slice(&values.map(|value| value as f32));
+                        }
+                        scratch.coefficients.push(row);
+                    },
+                );
+                if !copied {
+                    let encoded = call.raw_table_get(spline, key)?;
+                    with_table(call, encoded, |call, encoded| {
+                        if let Some(encoded) = encoded
+                            && call.raw_table_get(encoded, Value::Number(1.0))? != Value::Nil
+                        {
+                            for (&entry, &values) in call
+                                .raw_table_array_values(encoded)?
+                                .iter()
+                                .zip(&scratch.points)
+                            {
+                                let Some(coefficients) =
+                                    read_numeric_coefficients(call, entry, values)?
+                                else {
+                                    break;
+                                };
+                                scratch.coefficients.push(coefficients);
+                            }
+                            for (index, values) in scratch
+                                .points
+                                .iter()
+                                .enumerate()
+                                .skip(scratch.coefficients.len())
+                            {
+                                let entry =
+                                    call.raw_table_get(encoded, Value::Number((index + 1) as f64))?;
+                                let coefficients = read_coefficients(call, entry, *values)?;
+                                scratch.coefficients.push(coefficients);
+                            }
+                        } else {
+                            // Keep the implicit fit for legacy curves that never called Solve.
+                            scratch.coefficients.extend_from_slice(
+                                scratch.solver.solve_with_loop(&scratch.points, looping),
+                            );
+                        }
+                        Ok(())
+                    })?;
+                }
+                let constant = scratch.coefficients.first().is_none_or(|first| {
+                    scratch.coefficients.iter().all(|row| {
+                        row.iter()
+                            .zip(first)
+                            .all(|(axis, initial)| axis[0] == initial[0] && axis[1..] == [0.; 3])
+                    })
+                });
+                let coefficients = previous
+                    .and_then(|s| match &s.coefficients {
+                        Coefficients::Dense(points) => Some(points),
+                        Coefficients::Paged(_) => None,
+                    })
+                    .into_iter()
+                    .chain(&scratch.recent)
+                    .find(|data| same_coefficients(data, &scratch.coefficients))
+                    .cloned()
+                    .unwrap_or_else(|| Arc::from(scratch.coefficients.as_slice()));
                 let result = Spline {
-                    coefficients,
+                    absolute,
+                    coefficients: Coefficients::Dense(coefficients.clone()),
                     constant,
                     looping,
                     beats_per_t,
@@ -278,15 +411,7 @@ fn read_position(
                     subtract_song_beat: field(call, handler, "__songlua_subtract_song_beat")?
                         .is_truthy(),
                 };
-                if !unchanged
-                    && !scratch
-                        .recent
-                        .as_ref()
-                        .is_some_and(|r| Arc::ptr_eq(r, &result.coefficients))
-                {
-                    scratch.recent = Some(Arc::clone(&result.coefficients));
-                    scratch.recent_looping = looping;
-                }
+                scratch.recent = Some(coefficients);
                 Ok(Some(result))
             })
         })
@@ -329,7 +454,7 @@ fn read_hides(
     index: usize,
     out: &mut Vec<SongLuaNoteHideWindow>,
 ) -> Result<(), Error> {
-    let handler = field(call, column, "__songlua_zoom_handler")?;
+    let handler = notefields::active_handler(call, column, "__songlua_zoom_handler")?;
     with_table(call, handler, |call, handler| {
         let Some(handler) = handler else {
             return Ok(());
@@ -350,7 +475,22 @@ fn read_hides(
             let size = optional_integer(call, size)?
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(0);
-            let points = field(call, spline, "__songlua_spline_points")?;
+            let key = call.intern_static(splines::POINTS.as_bytes())?;
+            if call.unpublished_triplets(spline, key).is_some() {
+                let mut hidden = Vec::with_capacity(size);
+                let copied = call.copy_unpublished_triplets(spline, key, size, |row| {
+                    hidden.push(row.into_iter().all(|point| {
+                        let point = point as f32;
+                        point.is_finite() && point <= -0.99
+                    }));
+                });
+                debug_assert!(copied);
+                out.extend(crate::note_hide_windows_from_flags(
+                    player, index, beats, &hidden,
+                ));
+                return Ok(());
+            }
+            let points = field(call, spline, splines::POINTS)?;
             let points = table(call, points)?;
             call.with_roots(&[Value::Table(points)],|call| {
                 let mut hidden=Vec::with_capacity(size);

@@ -51,8 +51,9 @@ Before building, ensure you have the following installed on your system:
 
 ### Windows build dependencies
 
--   **CMake**: Install from [cmake.org](https://cmake.org/download/).
--   **Ninja**: Install from [ninja-build.org](https://ninja-build.org/).
+Install the MSVC C++ build tools for the Rust linker and native platform
+libraries. Vulkan shaders are precompiled; ordinary builds do not need CMake,
+Ninja, or a shader compiler.
 
 #### Windows 7 builds
 
@@ -75,28 +76,44 @@ Windows backend requires Windows 10 or later.
 ### Linux build dependencies (Ubuntu/Debian)
 ```bash
 sudo apt update
-sudo apt install --no-install-recommends build-essential clang cmake pkg-config libclang-dev libdbus-1-dev libudev-dev libasound2-dev libpipewire-0.3-dev libvulkan-dev libgl1-mesa-dev libshaderc-dev
+sudo apt install --no-install-recommends build-essential clang pkg-config libclang-dev libdbus-1-dev libudev-dev libvulkan-dev libgl1-mesa-dev
 ```
+
+The selected audio backend needs its runtime library and, where applicable, a
+running audio server. ALSA and PipeWire development headers are no longer build
+requirements: the native audio backends use Rust bindings declared in this
+repository. The remaining packages above support other parts of the application.
+See [native audio backends](docs/native-audio-backends.md) for the dependency
+boundary, shared host clock, and standalone silence/reopen checks on each platform.
+
+### Native renderers
+
+The game ships only native renderers. **Vulkan** is the native renderer
+developed to preserve the smooth presentation behavior of the former WGPU
+backend (previously named Vulkan (paced)). The original independent Vulkan
+implementation has been retired. OpenGL, Software and (on macOS) Metal
+remain available. Existing Vulkan, Vulkan (paced), and Vulkan (wgpu) saved
+choices resolve to the same backend; on Windows 7 and 32-bit builds they
+fall back to OpenGL. See [Vulkan consolidation](docs/performance/2026-12-09-single-vulkan-backend.md).
 
 ### macOS build dependencies (Homebrew)
 
 Install the toolchain and native libraries:
 ```bash
-xcode-select --install          # C/C++ toolchain, Git, Python (needed by shaderc-sys)
-brew install cmake vulkan-loader molten-vk
+xcode-select --install          # C/C++ toolchain and linker
+brew install vulkan-loader molten-vk
 ```
 
-- **CMake** — required to build `shaderc-sys` (the shader compiler) from source.
 - **vulkan-loader** — the `libvulkan` the engine links against and loads at runtime.
 - **molten-vk** — the Vulkan-to-Metal driver that makes Vulkan actually run on Apple GPUs.
-- The **Xcode Command Line Tools** provide the compiler/linker plus the Git and
-  Python that `shaderc-sys` invokes during its build.
+- The **Xcode Command Line Tools** provide the compiler and linker.
 
-DeadSync also includes a direct native **Metal** renderer that does not use
-wgpu. Choose `Metal` under Graphics > Video Renderer to use it, or choose
-`Metal (wgpu)` to keep using wgpu's Metal backend. The native renderer itself
-needs only Apple's system Metal framework; the Homebrew Vulkan packages above
-remain necessary while the Vulkan backend is part of the default build.
+DeadSync also includes a direct native **Metal** renderer. Choose `Metal`
+under Graphics > Video Renderer to use it. The separate opt-in
+`Metal (Preview)` backend uses a bounded, independent drawable acquisition
+worker and persistent per-slot GPU streams; native Metal remains available.
+Both Metal renderers need only Apple's system Metal framework; the Homebrew
+Vulkan packages above remain necessary while the Vulkan backend is part of the default build.
 
 You do **not** need the LunarG Vulkan SDK for a normal build/run on macOS — the
 Homebrew loader + MoltenVK are enough. Install the SDK only if you want the
@@ -128,8 +145,22 @@ export RUSTFLAGS="-L native=$brew_prefix/lib -L native=$brew_prefix/opt/vulkan-l
 
 ### BSD build dependencies (FreeBSD)
 ```bash
-pkg install cmake python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers hidapi
+pkg install python3 pkgconf alsa-lib alsa-plugins vulkan-validation-layers hidapi dbus
 ```
+
+Native folder browsing on Linux and FreeBSD uses the desktop's XDG FileChooser
+portal, with `zenity` as a fallback when the portal is unavailable. FreeBSD
+installations also need the `dbus` runtime package. To smoke-test selection and
+cancellation independently of profile importing, run
+`cargo run -p deadlib-window --example pick_folder` on a desktop session.
+
+### Editing Vulkan shaders
+
+The renderer embeds checked-in SPIR-V generated from its GLSL sources, with
+separate debug and release variants. If you change a shader, regenerate both
+variants with the pinned developer tool and include the updated binaries in
+the same commit. See [shader development](tools/vulkan-shaders/README.md) for
+the optional compiler prerequisites and regeneration/check commands.
 
 ## Test fixtures
 
@@ -256,6 +287,11 @@ You can edit `deadsync.ini` to change various settings, including renderer, vide
 You can fully customize keyboard and gamepad controls in the `[Keymaps]` section of `deadsync.ini`. DeadSync maps **virtual actions** (e.g. `P1_Up`, `P1_Start`, `P1_Back`) to one or more **physical inputs**.
 
 #### Keyboard
+
+On Linux, keyboard controls use focused window events (X11 or Wayland), so
+access to raw keyboard devices or membership in the `input` group is not
+required. Gamepads continue to use evdev and may need device-specific
+permissions.
 
 Use `KeyCode::<Name>` values, for example:
 
@@ -505,7 +541,7 @@ On first run in non-portable mode, if DeadSync finds a `deadsync.ini` next to th
 
 We welcome contributions of all sizes. Keep changes focused, and open a discussion or draft PR when the direction is uncertain.
 
-- Keep layer boundaries sharp: `engine` is reusable infrastructure, `game` owns domain rules, `screens` owns UI, and `app`/`assets` bridge systems.
+- Follow the [three architectural layers](docs/architecture.md): `deadlib-*` owns reusable engine functionality, `deadsync-*` owns game behavior, and `deadsync-theme-*` owns replaceable presentation.
 - Favor idiomatic, direct Rust: small cohesive functions, short names, explicit ownership, and methods or traits only when they reduce complexity.
 - Use `Result` for external failures, panic only on programmer errors, document `unsafe`, and test observable behavior rather than implementation details.
 - Profile before optimizing hot paths. Pre-size and reuse buffers, favor contiguous data, and avoid surprise allocations, I/O, or locks during gameplay.

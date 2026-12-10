@@ -9,11 +9,10 @@ use crate::{
 };
 use deadlib_present::texture::{TextureContext, TextureMeta};
 use deadlib_render_core::{
-    FastU64Map, INVALID_TEXTURE_HANDLE, SamplerDesc, TextureHandle, TextureHandleMap,
+    FastU64Map, INVALID_TEXTURE_HANDLE, SamplerDesc, TextureHandle, TextureHandleMap, Yuv420Image,
 };
-use deadlib_video::Yuv420Image;
-use image::RgbaImage;
-use rustc_hash::FxHashMap;
+use deadlib_image::RgbaImage;
+use deadlib_hash::FxHashMap;
 use std::cell::Cell;
 use std::sync::{Arc, mpsc::SyncSender};
 
@@ -25,6 +24,15 @@ pub struct BoundTexture {
     /// None while a reserved name has neither decoded metadata nor an upload.
     pub dimensions: Option<TexMeta>,
     pub sheet: (u32, u32),
+}
+
+/// Texture identities and metadata for presentation.
+pub trait TextureBindingContext: TextureContext {
+    fn bind_texture(&self, key: &str) -> Option<BoundTexture>;
+
+    fn revision(&self) -> u64 {
+        self.texture_registry_generation()
+    }
 }
 
 /// Application-owned GPU identities and pending uploads, borrowed by presentation.
@@ -499,6 +507,16 @@ impl<T> TextureStore<T> {
     }
 }
 
+impl<T> TextureBindingContext for TextureStore<T> {
+    fn bind_texture(&self, key: &str) -> Option<BoundTexture> {
+        TextureStore::bind_texture(self, key)
+    }
+
+    fn revision(&self) -> u64 {
+        TextureStore::revision(self)
+    }
+}
+
 impl<T> TextureContext for TextureStore<T> {
     fn texture_registry_generation(&self) -> u64 {
         self.revision()
@@ -613,7 +631,7 @@ mod tests {
     }
 
     fn blank_rgba(width: u32, height: u32) -> RgbaImage {
-        RgbaImage::from_pixel(width, height, image::Rgba([0, 0, 0, 0]))
+        RgbaImage::from_pixel(width, height, deadlib_image::Rgba([0, 0, 0, 0]))
     }
 
     #[test]

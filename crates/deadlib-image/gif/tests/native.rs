@@ -65,7 +65,19 @@ fn verify_reference(bytes: &[u8], expected: &Gif) {
 #[test]
 fn native_encoder_reference_decoder_all_palette_sizes_and_interlace() {
     for colors in [2, 4, 8, 16, 32, 64, 128, 256] {
-        for (width, height) in [(1, 1), (3, 2), (17, 13), (257, 73)] {
+        for (width, height) in [
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (3, 2),
+            (17, 13),
+            (2049, 1),
+            (64, 48),
+            (3073, 1),
+            (64, 64),
+            (4097, 1),
+            (257, 73),
+        ] {
             for interlaced in [false, true] {
                 let mut header = Header::new(width, height);
                 header.global_palette = Some(palette(colors));
@@ -84,13 +96,14 @@ fn native_encoder_reference_decoder_all_palette_sizes_and_interlace() {
                 });
                 gif.blocks.push(Block::Frame(frame));
                 for size in [1, 7, 255] {
-                    let encoded = encode(
-                        &gif,
-                        &EncodeOptions {
-                            image_sub_block_size: size,
-                        },
-                    )
-                    .unwrap();
+                    let options = EncodeOptions {
+                        image_sub_block_size: size,
+                    };
+                    let encoded = encode(&gif, &options).unwrap();
+                    let mut incremental =
+                        Encoder::new(Vec::new(), gif.header.clone(), options).unwrap();
+                    incremental.write_block(&gif.blocks[0]).unwrap();
+                    assert_eq!(incremental.finish().unwrap(), encoded);
                     assert_eq!(decode(&encoded).unwrap(), gif);
                     verify_reference(&encoded, &gif);
                 }
@@ -133,8 +146,15 @@ fn reference_encoder_native_decoder_and_lzw_saturation() {
 fn arbitrary_input_boundaries_and_recycling() {
     let mut g = Gif::new(Header::new(17, 13));
     g.header.global_palette = Some(palette(16));
-    for i in 0..5 {
-        let mut f = Frame::new(17, 13, pixels(221, 16, i + 1));
+    for (i, (width, height)) in [(17, 13), (1, 1), (3, 2), (17, 13), (9, 7)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut f = Frame::new(
+            width,
+            height,
+            pixels(width as usize * height as usize, 16, i as u32 + 1),
+        );
         f.interlaced = i % 2 == 0;
         g.blocks.push(Block::Frame(f));
     }

@@ -8,7 +8,7 @@
 use super::playlists::build_playlist_song_lookup;
 use super::{
     MusicWheelEntry, State, WheelSortMode, apply_wheel_sort, focus_song_from_search,
-    select_music_menu, set_selected_steps_index_for_sync,
+    select_music_menu, set_steps_index_for_side,
 };
 use crate::screens::components::select_music::request_chip::{RequestChip, Side as ChipSide};
 use crate::views::SelectMusicRequestlineView;
@@ -307,7 +307,8 @@ pub(super) fn play_next(state: &mut State) -> bool {
         .as_deref()
         .and_then(|hash| song.steps_index_for_chart_hash(chart_type, hash))
     {
-        set_selected_steps_index_for_sync(state, steps);
+        let (play_style, side) = (state.session.play_style, state.session.player_side);
+        set_steps_index_for_side(state, play_style, side, steps);
     }
     true
 }

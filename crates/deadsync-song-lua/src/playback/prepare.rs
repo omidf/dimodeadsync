@@ -1,8 +1,10 @@
 use super::*;
 
 #[cfg(test)]
-#[path = "prepare_tests.rs"]
-mod submission_tests;
+playback_fixture_tests! {
+    #[path = "prepare_tests.rs"]
+    mod submission_tests;
+}
 pub(crate) type SongLuaOverlayEaseWindowRuntime =
     deadsync_gameplay::SongLuaOverlayEaseWindowRuntime<SongLuaRuntimeOverlayStateDelta>;
 
@@ -181,7 +183,7 @@ fn compile_primary_song_lua<S: Clone + std::fmt::Debug>(
             compile_ms: compile_started.elapsed().as_secs_f64() * 1000.0,
         }),
         Err(err) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Failed to compile gameplay lua for '{}' from '{}': {}",
                 song_title,
                 path.display(),
@@ -216,7 +218,7 @@ fn compile_song_lua_layer<S: Clone + std::fmt::Debug>(
             compiled,
         }),
         Err(err) => {
-            log::warn!(
+            deadlib_log::warn!(
                 "Failed to compile {} for '{}' from '{}': {}",
                 label,
                 song_title,
@@ -258,6 +260,33 @@ fn compile_song_lua_session<S: Clone + std::fmt::Debug>(
     context.background_sources = song.background_lua_changes.iter().map(|change| change.source.clone()).collect();
     context.background_activations = song.background_lua_changes.iter()
         .map(|change| (change.layer, change.activations.clone())).collect();
+    context.background_media_activations = [&song.background_changes, &song.background_layer2_changes]
+        .into_iter().enumerate().flat_map(|(layer, changes)| {
+            changes.iter().filter_map(move |change| {
+                let deadsync_chart::song::SongBackgroundChangeTarget::File(path) = &change.target else {
+                    return None;
+                };
+                // A direct .lua target may also be retained in the media list.
+                // Compare resolved paths rather than logical source spellings.
+                if song.background_lua_changes.iter().any(|owner| owner.path == *path)
+                    || !(crate::is_song_lua_image_path(path) || crate::is_song_lua_video_path(path))
+                {
+                    return None;
+                }
+                // The separate parsed lists do not retain mixed-kind tie order.
+                // Preserve the existing Lua activation at that layer/beat.
+                if song.background_lua_changes.iter().any(|owner| {
+                    usize::from(owner.layer) == layer && owner.activations.iter()
+                        .any(|activation| activation.start_beat == change.start_beat)
+                }) {
+                    return None;
+                }
+                Some((layer as u8, deadsync_chart::song::SongBackgroundLuaActivation {
+                    start_beat: change.start_beat, rate: change.rate,
+                    transition: change.transition.clone(),
+                }))
+            })
+        }).collect();
     context.background_upper_left_colors = song.background_lua_changes.iter().map(|owner|
         (owner.effect.is_empty() || owner.effect.eq_ignore_ascii_case("UpperLeft"))
             .then_some(owner.color1.unwrap_or([1.0; 4]))).collect();
@@ -485,7 +514,7 @@ pub fn prepare_song_lua<S: Clone + std::fmt::Debug>(
     }
 
     compile_song_lua_session(song, primary_ix, context, &compile_song_lua_layers).unwrap_or_else(|err| {
-        log::warn!(
+        deadlib_log::warn!(
             "Failed to compile shared gameplay lua session for '{}': {}; retrying layers independently",
             song.title,
             err,
@@ -497,8 +526,8 @@ pub fn prepare_song_lua<S: Clone + std::fmt::Debug>(
     })
 }
 
-/// Prefer compiled playback, retrying input-dependent sources as one live
-/// session. The first runtime update waits for the gameplay clock handoff.
+/// Prefer compiled playback, retrying sources that depend on input or player
+/// statistics as one live session. Its first update waits for the gameplay clock handoff.
 /// Other compiler errors retain the ordinary preparation behavior.
 pub fn prepare_song_lua_with_runtime_fallback<S: Clone + std::fmt::Debug>(
     song: &SongData,
@@ -639,7 +668,7 @@ fn build_song_lua_compiled_visual_layer_runtime<S: Clone + std::fmt::Debug>(
         global_offset_seconds,
     );
     if !start_second.is_finite() {
-        log::warn!(
+        deadlib_log::warn!(
             "Skipping song lua visual layer for '{song_title}' at beat {start_beat:.3}: invalid start time"
         );
         return None;
@@ -665,9 +694,22 @@ fn build_song_lua_compiled_visual_layer_runtime<S: Clone + std::fmt::Debug>(
         &message_seconds,
         &compiled.song_foreground.message_commands,
     );
-    let overlays = song_lua_runtime_overlays(compiled, timing_player, global_offset_seconds);
+    let update_offset = if compiled.foreground_beats.is_some()
+        && compiled
+            .entry_path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("xml"))
+    {
+        // The legacy On and queue commands are compiled on the initial actor
+        // clock. Native Foreground starts that clock when the entry is shown.
+        start_second - timing_player.get_time_for_beat_exact(0.0)
+    } else {
+        0.0
+    };
+    let overlays =
+        song_lua_runtime_overlays(compiled, timing_player, global_offset_seconds, update_offset);
 
-    Some(deadsync_gameplay::build_song_lua_visual_layer_runtime(
+    let mut layer = deadsync_gameplay::build_song_lua_visual_layer_runtime(
         start_second,
         compiled.screen_width,
         compiled.screen_height,
@@ -676,25 +718,33 @@ fn build_song_lua_compiled_visual_layer_runtime<S: Clone + std::fmt::Debug>(
         overlay_events,
         compiled.song_foreground.clone(),
         song_foreground_events,
-    ))
+    );
+    layer.foreground_beats = compiled.foreground_beats.clone();
+    Some(layer)
 }
 
 fn song_lua_runtime_overlays<S: Clone + std::fmt::Debug>(
     compiled: &CompiledSongLua<S>,
     timing_player: &deadsync_rules::timing::TimingData,
     global_offset_seconds: f32,
+    update_offset: f32,
 ) -> Vec<SongLuaOverlayActor<S>> {
     let mut overlays = compiled.overlays.clone();
-    let tracks = crate::gameplay::build_song_lua_overlay_update_tracks(
+    let mut tracks = crate::gameplay::build_song_lua_overlay_update_tracks(
         compiled,
         timing_player,
         global_offset_seconds,
     );
+    if update_offset != 0.0 {
+        offset_legacy_foreground_updates(&mut overlays, &mut tracks, update_offset);
+    }
     if !tracks.is_empty() || !compiled.draw_frames.is_empty() {
         let mut draw_frames = compiled.draw_frames.clone();
         for frame in &mut draw_frames {
-            // Match the chart-second clock used by rendered update tracks.
-            frame.second -= global_offset_seconds * timing_player.global_offset_rate();
+            // Draw calls share the raw music clock of overlay captures.
+            frame.second -= global_offset_seconds * timing_player.global_offset_rate()
+                - compiled.overlay_capture_calibration_seconds;
+            frame.second += update_offset;
         }
         overlays.push(SongLuaOverlayActor {
             kind: SongLuaOverlayKind::UpdateTracks {
@@ -710,6 +760,51 @@ fn song_lua_runtime_overlays<S: Clone + std::fmt::Debug>(
     overlays
 }
 
+fn offset_legacy_foreground_updates<S>(
+    overlays: &mut [SongLuaOverlayActor<S>],
+    tracks: &mut [crate::SongLuaOverlayRuntimeUpdateTrack],
+    offset: f32,
+) {
+    use crate::{SongLuaOverlayUpdateTarget, SongLuaOverlayUpdateValue};
+    let timers: std::collections::HashMap<_, _> = tracks
+        .iter()
+        .filter(|track| track.target == SongLuaOverlayUpdateTarget::EffectTimer)
+        .map(|track| (track.overlay_index, track.samples.clone()))
+        .collect();
+    for track in tracks {
+        let initial_timer = overlays[track.overlay_index].initial_state.effect_timer;
+        let timers = timers.get(&track.overlay_index);
+        for sample in &mut track.samples {
+            if track.target == SongLuaOverlayUpdateTarget::EffectTime
+                && let SongLuaOverlayUpdateValue::Vec2([anchor, _]) = &mut sample.value
+            {
+                let timer = timers
+                    .and_then(|samples| {
+                        let end = samples.partition_point(|state| state.second <= sample.second);
+                        samples.get(end.checked_sub(1)?)
+                    })
+                    .and_then(|state| match state.value {
+                        SongLuaOverlayUpdateValue::Bool(timer) => Some(timer),
+                        _ => None,
+                    })
+                    .unwrap_or(initial_timer);
+                // Song and beat effects still take their time from the song.
+                // A timer effect's anchor moves with the owning actor.
+                if timer {
+                    *anchor += offset;
+                }
+            }
+            sample.second += offset;
+        }
+    }
+    for overlay in overlays {
+        let state = &mut overlay.initial_state;
+        if state.effect_timer && let Some([anchor, _]) = &mut state.effect_time {
+            *anchor += offset;
+        }
+    }
+}
+
 fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
     song_title: &str,
     compiled: &CompiledSongLua<S>,
@@ -721,7 +816,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
     total_column_offsets: usize,
     unsupported_targets: usize,
 ) {
-    log::debug!(
+    deadlib_log::debug!(
         "Song lua runtime detail for '{}': entry='{}' screen_space={:.1}x{:.1} hidden_players={:?} constants={} eases={} column_offsets={} overlay_eases={} overlays={} messages={} sound_assets={} unsupported_targets={} unsupported_function_eases={} unsupported_function_actions={} unsupported_perframes={} skipped_message_commands={}",
         song_title,
         compiled.entry_path.display(),
@@ -747,7 +842,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         *message_counts.entry(event.message.as_str()).or_default() += 1;
     }
     if !message_counts.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua message kinds for '{}': {}",
             song_title,
             message_counts
@@ -758,7 +853,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         );
     }
     if !compiled.sound_paths.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua sound assets for '{}': {}",
             song_title,
             compiled
@@ -770,7 +865,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         );
     }
     if !compiled.info.skipped_message_command_captures.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua skipped message command captures for '{}': {}",
             song_title,
             compiled.info.skipped_message_command_captures.join(" | ")
@@ -781,7 +876,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         .unsupported_function_action_captures
         .is_empty()
     {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua unsupported function action captures for '{}': {}",
             song_title,
             compiled
@@ -791,14 +886,14 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         );
     }
     if !compiled.info.unsupported_function_ease_captures.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua unsupported function ease captures for '{}': {}",
             song_title,
             compiled.info.unsupported_function_ease_captures.join(" | ")
         );
     }
     if !compiled.info.unsupported_perframe_captures.is_empty() {
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua unsupported perframe captures for '{}': {}",
             song_title,
             compiled.info.unsupported_perframe_captures.join(" | ")
@@ -811,7 +906,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
             .iter()
             .map(|command| format!("{}({})", command.message, command.blocks.len()))
             .collect::<Vec<_>>();
-        log::debug!(
+        deadlib_log::debug!(
             "Song lua overlay[{index}] for '{}': kind={:?} name={:?} parent={:?} visible={} xy=({:.1},{:.1}) zoom={:.3}/{:.3}/{:.3} rot=({:.1},{:.1},{:.1}) alpha={:.3} msgs=[{}]",
             song_title,
             overlay.kind,
@@ -832,7 +927,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
     }
 
     for (index, ease) in overlay_eases.iter().enumerate() {
-        log::trace!(
+        deadlib_log::trace!(
             "Song lua overlay_ease[{index}] for '{}': overlay={} start_s={:.3} end_s={:.3} sustain_end_s={:.3} cutoff_s={:?} easing={:?} from={:?} to={:?}",
             song_title,
             ease.overlay_index,
@@ -846,7 +941,7 @@ fn log_song_lua_runtime_debug<S: Clone + std::fmt::Debug>(
         );
     }
     for (index, event) in messages.iter().enumerate() {
-        log::trace!(
+        deadlib_log::trace!(
             "Song lua message[{index}] for '{}': beat={:.3} message='{}' persists={}",
             song_title,
             event.beat,
@@ -889,7 +984,7 @@ fn log_song_lua_runtime_summary<S: Clone + std::fmt::Debug>(
     compile_ms: f64,
     runtime_ms: f64,
 ) {
-    log::info!(
+    deadlib_log::info!(
         "Compiled gameplay lua for '{}' (constants={}, eases={}, column_offsets={}, overlay_eases={}, overlays={}, messages={}, sound_assets={}, unsupported_targets={}, function_eases={}, function_actions={}, perframes={}, skipped_message_commands={}, compile_ms={compile_ms:.3}, runtime_ms={runtime_ms:.3}).",
         song_title,
         total_constant,
@@ -912,7 +1007,7 @@ fn log_unsupported_song_lua_ease_target(
     window: &deadsync_gameplay::SongLuaRuntimeEaseWindow,
 ) {
     if let deadsync_gameplay::SongLuaRuntimeEaseTargetOwned::Mod(target_name) = &window.target {
-        log::debug!(
+        deadlib_log::debug!(
             "Unsupported gameplay lua ease target for player {}: target='{}' start={:.3} limit={:.3} span={:?} from={:.3} to={:.3} easing={:?}",
             player + 1,
             target_name,
@@ -945,6 +1040,7 @@ fn song_lua_shared_screen<S: Clone>(compiled: &CompiledSongLua<S>) -> CompiledSo
         overlays: vec![actor],
         screen_overlay_index: Some(0),
         overlay_update_unit: compiled.overlay_update_unit,
+        overlay_capture_calibration_seconds: compiled.overlay_capture_calibration_seconds,
         ..Default::default()
     };
     screen.overlay_eases = compiled
@@ -1114,6 +1210,7 @@ fn build_song_lua_runtime_windows_for_data<S: Clone + std::fmt::Debug>(
             visual_compiled,
             params.timing_players[0],
             params.machine_global_offset_seconds,
+            0.0,
         );
         let message_seconds = deadsync_gameplay::build_song_lua_message_seconds(
             compiled.messages.iter().map(|message| message.beat),
@@ -1310,33 +1407,34 @@ fn build_song_lua_runtime_windows_for_data<S: Clone + std::fmt::Debug>(
         }
     }
 
-    (
-        constant_windows,
-        ease_windows,
-        deadsync_gameplay::build_song_lua_runtime_visuals(
-            overlays,
-            screen_overlay_index,
-            overlay_eases,
-            overlay_ease_ranges,
-            overlay_events,
-            background_visual_layers,
-            foreground_visual_layers,
-            player_actors,
-            player_events,
-            player_judgment_events,
-            player_combo_events,
-            song_foreground,
-            song_foreground_events,
-            hidden_players,
-            screen_layers,
-            screen_layer_events,
-            note_hides,
-            column_offsets,
-            column_splines,
-            out_screen_width,
-            out_screen_height,
-        ),
-    )
+    let mut visuals = deadsync_gameplay::build_song_lua_runtime_visuals(
+        overlays,
+        screen_overlay_index,
+        overlay_eases,
+        overlay_ease_ranges,
+        overlay_events,
+        background_visual_layers,
+        foreground_visual_layers,
+        player_actors,
+        player_events,
+        player_judgment_events,
+        player_combo_events,
+        song_foreground,
+        song_foreground_events,
+        hidden_players,
+        screen_layers,
+        screen_layer_events,
+        note_hides,
+        column_offsets,
+        column_splines,
+        out_screen_width,
+        out_screen_height,
+    );
+    visuals.foreground_beats = song_lua_data
+        .primary
+        .as_ref()
+        .and_then(|primary| primary.compiled.foreground_beats.clone());
+    (constant_windows, ease_windows, visuals)
 }
 
 fn song_lua_sound_time_crossed(previous: f32, now: f32, event_second: f32) -> bool {
@@ -1377,6 +1475,52 @@ pub(crate) fn visit_scheduled_song_lua_sound_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_foreground_offsets_actor_tweens_and_preserves_song_clock_effects() {
+        use crate::{SongLuaOverlayRuntimeUpdateSample, SongLuaOverlayRuntimeUpdateTrack};
+        use crate::{SongLuaOverlayUpdateTarget, SongLuaOverlayUpdateValue};
+
+        let mut overlays = [SongLuaOverlayActor::<()> {
+            name: None,
+            parent_index: None,
+            kind: SongLuaOverlayKind::Quad,
+            initial_state: SongLuaOverlayState {
+                effect_timer: true,
+                effect_time: Some([0.0, 0.0]),
+                ..Default::default()
+            },
+            message_commands: Vec::new(),
+        }];
+        let sample = |second, value| SongLuaOverlayRuntimeUpdateSample { second, value };
+        let mut tracks = [
+            SongLuaOverlayRuntimeUpdateTrack {
+                overlay_index: 0,
+                target: SongLuaOverlayUpdateTarget::EffectTimer,
+                samples: vec![sample(2.0, SongLuaOverlayUpdateValue::Bool(false))],
+            },
+            SongLuaOverlayRuntimeUpdateTrack {
+                overlay_index: 0,
+                target: SongLuaOverlayUpdateTarget::EffectTime,
+                samples: vec![
+                    sample(1.0, SongLuaOverlayUpdateValue::Vec2([1.0, 0.5])),
+                    sample(2.0, SongLuaOverlayUpdateValue::Vec2([2.0, 2.0])),
+                ],
+            },
+        ];
+        offset_legacy_foreground_updates(&mut overlays, &mut tracks, 40.0);
+
+        assert_eq!(overlays[0].initial_state.effect_time, Some([40.0, 0.0]));
+        assert_eq!(tracks[0].samples[0].second, 42.0);
+        assert_eq!(
+            tracks[1].samples,
+            [
+                sample(41.0, SongLuaOverlayUpdateValue::Vec2([41.0, 0.5])),
+                sample(42.0, SongLuaOverlayUpdateValue::Vec2([2.0, 2.0])),
+            ]
+        );
+    }
+
     #[test]
     fn song_lua_sound_crossing_keeps_zero_and_forward_edge_semantics() {
         assert!(song_lua_sound_time_crossed(0.0, 0.0, 0.0));

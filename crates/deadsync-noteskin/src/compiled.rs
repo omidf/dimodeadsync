@@ -1,5 +1,4 @@
-use bincode::{Decode, Encode};
-use log::warn;
+use deadlib_log::warn;
 use std::cmp::Ordering as CmpOrdering;
 use std::fmt::Write;
 use std::fs;
@@ -13,49 +12,59 @@ pub const ACTOR_RECURSION_MAX_DEPTH: usize = 24;
 pub const ACTOR_FILE_RECURSION_MAX_DEPTH: usize = 48;
 static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Encode, Decode, Default, PartialEq, Eq)]
-pub struct CompiledLoader {
-    pub version: u32,
-    pub game: String,
-    pub skin: String,
-    pub entries: Vec<CompiledLoaderEntry>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct CompiledLoader {
+        pub version: u32,
+        pub game: String,
+        pub skin: String,
+        pub entries: Vec<CompiledLoaderEntry>,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode, PartialEq, Eq)]
-pub struct CompiledLoaderEntry {
-    pub button: String,
-    pub element: String,
-    /// None is the default (4th); only differing color variants are stored.
-    pub color: Option<Quantization>,
-    pub load_button: String,
-    pub load_element: String,
-    pub blank: bool,
-    pub rotation_x: Option<i32>,
-    pub rotation_y: Option<i32>,
-    pub rotation_z: Option<i32>,
-    pub init_command: Option<String>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CompiledLoaderEntry {
+        pub button: String,
+        pub element: String,
+        /// None is the default (4th); only differing color variants are stored.
+        pub color: Option<Quantization>,
+        pub load_button: String,
+        pub load_element: String,
+        pub blank: bool,
+        pub rotation_x: Option<i32>,
+        pub rotation_y: Option<i32>,
+        pub rotation_z: Option<i32>,
+        pub init_command: Option<String>,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode, Default)]
-pub struct CompiledActors {
-    pub version: u32,
-    pub files: Vec<CompiledActorFile>,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Default)]
+    pub struct CompiledActors {
+        pub version: u32,
+        pub files: Vec<CompiledActorFile>,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode)]
-pub struct CompiledActorFile {
-    pub key: String,
-    pub decl: noteskin_actor::ItgLuaActorDecl,
+bincode::wire_struct! {
+    #[derive(Debug, Clone)]
+    pub struct CompiledActorFile {
+        pub key: String,
+        pub decl: noteskin_actor::ItgLuaActorDecl,
+    }
 }
 
-#[derive(Debug, Clone, Encode, Decode, Default)]
-pub struct CompiledNoteskinBundle {
-    pub version: u32,
-    pub game: String,
-    pub skin: String,
-    pub source_hash: String,
-    pub loader: CompiledLoader,
-    pub actors: CompiledActors,
+bincode::wire_struct! {
+    #[derive(Debug, Clone, Default)]
+    pub struct CompiledNoteskinBundle {
+        pub version: u32,
+        pub game: String,
+        pub skin: String,
+        pub source_hash: String,
+        pub loader: CompiledLoader,
+        pub actors: CompiledActors,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,20 +165,13 @@ impl CompiledLoader {
 }
 
 #[inline(always)]
-fn ascii_case_insensitive_cmp(left: &str, right: &str) -> CmpOrdering {
-    left.bytes()
-        .map(|byte| byte.to_ascii_lowercase())
-        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
-}
-
-#[inline(always)]
 fn compiled_loader_entry_cmp(
     entry: &CompiledLoaderEntry,
     button: &str,
     element: &str,
 ) -> CmpOrdering {
-    ascii_case_insensitive_cmp(entry.button.as_str(), button)
-        .then_with(|| ascii_case_insensitive_cmp(entry.element.as_str(), element))
+    deadlib_text::cmp_ignore_ascii_case(entry.button.as_str(), button)
+        .then_with(|| deadlib_text::cmp_ignore_ascii_case(entry.element.as_str(), element))
 }
 
 impl ItgLoadRequest {
@@ -252,7 +254,7 @@ impl CompiledActors {
             + color.map_or(0, |color| "|color=".len() + color.len());
         // Normal manifest keys stay inline. Reuse the same buffer for every
         // fallback; unusually long user-supplied names may spill once.
-        let mut key = smallvec::SmallVec::<[u8; 256]>::with_capacity(capacity);
+        let mut key = deadlib_collection::SmallVec::<[u8; 256]>::with_capacity(capacity);
         for part in [game, "/", skin, "/", filename] {
             key.extend_from_slice(part.as_bytes());
         }

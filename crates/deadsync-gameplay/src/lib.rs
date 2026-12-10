@@ -13,7 +13,7 @@ use deadsync_core::song_time::{
 use deadsync_core::timing::{ROWS_PER_BEAT, beat_to_note_row, note_row_to_beat};
 use deadsync_input::{
     INPUT_SLOT_INVALID, InputEdge as GameplayInputEdge, InputEvent, VirtualAction,
-    lane_from_action, lane_from_column,
+    clamp_input_debounce_seconds, lane_from_action, lane_from_column,
 };
 use deadsync_rules::combo::{self, ComboState, ComboUpdate};
 use deadsync_rules::judgment::{self, JudgeGrade, Judgment, TimingWindow};
@@ -34,19 +34,32 @@ use deadsync_rules::timing::{
     classify_offset_ns_with_disabled_windows, combo_multipliers_at_beat,
     largest_enabled_tap_window_ns,
 };
-use std::collections::VecDeque;
-use std::hash::Hasher;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicI64, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
-use twox_hash::XxHash64;
+
+pub mod course_progress;
+pub mod course_run;
+pub mod exit_route;
+pub mod music_wheel;
+pub mod practice;
+pub mod song_backgrounds;
+pub mod song_launch;
+pub mod stage_launch;
+pub mod stage_charts;
+mod spline_coefficients;
+pub use spline_coefficients::*;
 
 // ITGmania ScreenGameplay MinSecondsToStep/MinSecondsToMusic defaults.
 const MIN_SECONDS_TO_STEP: f32 = 6.0;
 const MIN_SECONDS_TO_MUSIC: f32 = 2.0;
+pub const GAMEPLAY_ENTRY_TRANSITION_SECONDS: f32 = 2.0;
+pub const GAMEPLAY_RESTART_TRANSITION_SECONDS: f32 = 0.2;
 // Simply Love: ScreenGameplay GiveUpSeconds=0.33.
 pub const GIVE_UP_HOLD_SECONDS: f32 = 0.33;
 // Mirrors ScreenGameplay::AbortGiveUpText tween duration (1/2 second).
@@ -65,6 +78,9 @@ const BACK_OUT_FADE_SECONDS: f32 = 0.4;
 pub const GAMEPLAY_INPUT_BACKLOG_WARN: usize = 128;
 pub const GAMEPLAY_INPUT_LATENCY_WARN_US: u32 = 2_000;
 pub const ASSIST_TICK_SFX_PATH: &str = "assets/sounds/assist_tick.ogg";
+// ITGmania exposes separate metronome sounds; its fallback aliases both to clap.
+pub const BEAT_TICK_SFX_PATH: &str = "assets/sounds/beat_tick.ogg";
+pub const MEASURE_TICK_SFX_PATH: &str = "assets/sounds/measure_tick.ogg";
 pub const GAMEPLAY_TRACE_SUMMARY_INTERVAL_S: f32 = 1.0;
 pub const GAMEPLAY_TRACE_SLOW_FRAME_US: u32 = 4_000;
 pub const GAMEPLAY_TRACE_PHASE_SPIKE_US: u32 = 1_000;
@@ -130,6 +146,8 @@ include!("autosync.rs");
 include!("display_clock.rs");
 include!("scroll_clock.rs");
 include!("controls.rs");
+include!("stage_life.rs");
+include!("stage_score.rs");
 include!("life.rs");
 include!("viewport.rs");
 include!("density_graph.rs");
@@ -138,6 +156,7 @@ include!("mod_effects.rs");
 include!("score_validity.rs");
 include!("course_display.rs");
 include!("score_display.rs");
+include!("stage_policy.rs");
 include!("ghost.rs");
 include!("attacks.rs");
 include!("live_player_options.rs");
@@ -152,6 +171,7 @@ include!("rows.rs");
 include!("routine.rs");
 include!("chart_transforms.rs");
 include!("mines.rs");
+include!("pad_stick.rs");
 include!("replay.rs");
 include!("error_bar.rs");
 include!("runtime_state.rs");
@@ -164,3 +184,5 @@ include!("tests.rs");
 include!("runtime_regression_tests.rs");
 #[cfg(test)]
 mod calibration_tests;
+#[cfg(test)]
+mod course_life_config_tests;

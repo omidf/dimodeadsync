@@ -5,10 +5,7 @@ use crate::cache::{
     SerializableSongForegroundChange, SerializableSongForegroundLuaChange, build_song_meta,
     cache_background_changes, parse_chart_display_bpm, update_precise_song_bounds,
 };
-use crate::changes::{
-    extract_background_lua_change_set, extract_foreground_change_sets,
-    resolve_background_changes_from_roots, resolve_background_layer2_changes_from_roots,
-};
+use crate::changes::resolve_song_changes;
 use crate::media::resolve_song_asset_path_like_itg;
 use crate::stats::build_stamina_counts;
 use crate::timing::{parse_cached_combos, parse_cached_tickcounts, parse_cached_time_signatures};
@@ -16,9 +13,8 @@ use deadsync_chart::{STANDARD_DIFFICULTY_NAMES, SongData, song::standard_difficu
 use deadsync_core::note::NoteType;
 use rssp::{
     AnalysisOptions, AnalysisScratch, ChartNoteType, ParsedChartNote, PreparedAnalysis,
-    SimfileSummary, analyze_prepared_in_with_notes,
+    SimfileSummary, analyze_sections_with_notes,
 };
-use std::borrow::Cow;
 use std::cmp::Ordering;
 #[cfg(test)]
 use std::fs;
@@ -114,7 +110,7 @@ fn cached_note_from_rssp(note: ParsedChartNote) -> CachedParsedNote {
         ChartNoteType::Fake => NoteType::Fake,
     };
     CachedParsedNote {
-        player: 0,
+        player: note.player,
         row_index: note.row_index as u32,
         column: note.column as u8,
         note_type: note_type.into(),
@@ -132,6 +128,7 @@ struct SongBuildInput<'a> {
     music_length_seconds: f32,
     options: &'a ParseSongOptions,
     parsed_notes: &'a mut Vec<Vec<CachedParsedNote>>,
+    native_steps: Vec<NativeStep>,
 }
 
 /// One simfile's bytes and where they claim to live.
@@ -234,58 +231,6 @@ pub fn parse_song_bytes(
     )
 }
 
-/// Project native note-column syntax into RSSP's unannotated note input.
-fn note_analysis_bytes<'a>(
-    data: &'a [u8],
-    entries: &[rssp::parse::ParsedChartEntry<'a>],
-) -> Cow<'a, [u8]> {
-    // extract_sections yields disjoint note blocks in source order. Copy the
-    // retained bytes as annotations are found, without collecting/sorting gaps.
-    let mut notes = Vec::new();
-    let mut copied = 0;
-    for entry in entries {
-        let Some(lanes) = rssp::supported_stepstype_lanes_bytes(entry.fields[0]) else { continue };
-        let mut search = 0;
-        while let Some(bracket) = memchr::memchr(b'[', &entry.note_data[search..]) {
-            let bracket = search + bracket;
-            let line_start = memchr::memrchr2(b'\n', b',', &entry.note_data[..bracket])
-                .map_or(0, |index| index + 1);
-            let line_end = memchr::memchr2(b'\n', b',', &entry.note_data[bracket..])
-                .map_or(entry.note_data.len(), |index| bracket + index);
-            let line = &entry.note_data[line_start..line_end];
-            search = (line_end + 1).min(entry.note_data.len());
-            let mut end = line.len();
-            if let Some(comment) = line[..end].windows(2).position(|bytes| bytes == b"//") {
-                end = comment;
-            }
-            while end > 0 && matches!(line[end - 1], b'\r' | b'\t' | b' ') { end -= 1; }
-            let mut cursor = 0;
-            while cursor < end && matches!(line[cursor], b'\r' | b'\t' | b' ') { cursor += 1; }
-            // NoteDataUtil::LoadFromSMNoteDataStringWithPlayer consumes one
-            // column, then skips its optional [keysound index] through ']'
-            // or the row end. Its digits must never enter RSSP as notes.
-            for _ in 0..lanes {
-                if cursor >= end { break; }
-                cursor += 1;
-                if cursor < end && line[cursor] == b'[' {
-                    let start = cursor;
-                    cursor += 1;
-                    while cursor < end && line[cursor] != b']' { cursor += 1; }
-                    if cursor < end { cursor += 1; }
-                    // Nonempty note blocks borrow directly from the source.
-                    let offset = entry.note_data.as_ptr() as usize - data.as_ptr() as usize;
-                    if notes.capacity() == 0 { notes.reserve_exact(data.len()); }
-                    notes.extend_from_slice(&data[copied..offset + line_start + start]);
-                    copied = offset + line_start + cursor;
-                }
-            }
-        }
-    }
-    if copied == 0 { return Cow::Borrowed(data); }
-    notes.extend_from_slice(&data[copied..]);
-    Cow::Owned(notes)
-}
-
 /// The parse both entry points share once the bytes are in hand.
 fn parse_song_source(
     source: SimfileSource<'_>,
@@ -297,39 +242,31 @@ fn parse_song_source(
 ) -> Result<SerializableSongData, String> {
     let parsed = rssp::parse::extract_sections(source.data, source.extension)
         .map_err(|error| error.to_string())?;
-    let projection = crate::partner_charts::project(source.data, &parsed.notes_list);
-    let projected = rssp::parse::extract_sections(&projection.bytes, source.extension)
-        .map_err(|error| error.to_string())?;
-    let analysis_bytes = note_analysis_bytes(&projection.bytes, &projected.notes_list);
-    let mut summary = analyze_prepared_in_with_notes(
-        &analysis_bytes,
+    let mut summary = analyze_sections_with_notes(
+        &parsed,
         source.extension,
         &analyzer.prepared,
         analysis,
         parsed_notes,
         cached_note_from_rssp,
     )?;
-    for (chart_index, (chart, entry)) in summary
+    for (chart, entry) in summary
         .charts
         .iter_mut()
         .zip(parsed.notes_list.iter().filter(|entry| {
-            entry.field_count >= 5 && crate::partner_charts::playable(entry.fields[0])
+            entry.field_count >= 5 && rssp::supported_stepstype_lanes_bytes(entry.fields[0]).is_some()
         }))
-        .enumerate()
     {
         chart.step_type_str = rssp::parse::decode_unescape(entry.fields[0])
             .trim()
             .to_ascii_lowercase();
-        if crate::partner_charts::lanes(entry.fields[0]).is_some() {
+        if crate::partner_charts::is_partner(entry.fields[0]) {
             // Couple has separate scores, so it must not alias an identical
             // Double chart. Routine additionally hashes both ownership blocks.
             let mut hash_notes = chart.step_type_str.as_bytes().to_vec();
             hash_notes.push(b'\n');
             hash_notes.extend_from_slice(
-                projection
-                    .hash_notes
-                    .get(&chart_index)
-                    .map_or(chart.minimized_note_data.as_slice(), Vec::as_slice),
+                chart.routine_note_data.as_deref().unwrap_or(&chart.minimized_note_data),
             );
             let bpms = chart
                 .chart_bpms_norm
@@ -337,19 +274,6 @@ fn parse_song_source(
                 .unwrap_or(&summary.normalized_bpms);
             (chart.short_hash, chart.bpm_neutral_hash) =
                 rssp::hash::compute_chart_hash_pair(&hash_notes, bpms);
-        }
-        if chart.step_type_str.ends_with("-routine") {
-            for note in &mut parsed_notes[chart_index] {
-                let beat = chart
-                    .row_to_beat
-                    .get(note.row_index as usize)
-                    .ok_or("Routine note has no matching beat")?;
-                let row = (*beat as f64 * 48.0).round() as usize;
-                note.player = *projection
-                    .owners
-                    .get(&(chart_index, row, note.column as usize))
-                    .ok_or("Routine note lost its participant during analysis")?;
-            }
         }
     }
     // RSSP rounds its report offset to milliseconds. Runtime song timing
@@ -361,7 +285,7 @@ fn parse_song_source(
         // authored text for the description, credit and chart name.
         let entries = parsed.notes_list.iter().filter(|entry| {
             entry.field_count >= 5
-                && crate::partner_charts::playable(entry.fields[0])
+                && rssp::supported_stepstype_lanes_bytes(entry.fields[0]).is_some()
         });
         for (chart, entry) in summary.charts.iter_mut().zip(entries) {
             let description = rssp::parse::decode_unescape(entry.fields[1]);
@@ -377,7 +301,7 @@ fn parse_song_source(
         if !(version < rssp::parse::SSC_VERSION_CHART_NAME_TAG) {
             let entries = parsed.notes_list.iter().filter(|entry| {
                 entry.field_count >= 5
-                    && crate::partner_charts::playable(entry.fields[0])
+                    && rssp::supported_stepstype_lanes_bytes(entry.fields[0]).is_some()
             });
             for (chart, entry) in summary.charts.iter_mut().zip(entries) {
                 chart.description_str = rssp::parse::decode_unescape(entry.fields[1])
@@ -398,6 +322,7 @@ fn parse_song_source(
     let song_music_path = media_dir.and_then(|dir| resolve_music_path(dir, &summary.music_path));
     let music_length_seconds = final_music_len(&summary, music_len(song_music_path.as_deref()));
     let additional_bounds = unplayed_chart_note_bounds(&parsed, &source.extension);
+    let native_steps = native_step_catalog(&parsed, source.extension, summary.charts.len())?;
     let mut song = build_song_data(
         summary,
         SongBuildInput {
@@ -408,38 +333,87 @@ fn parse_song_source(
             music_length_seconds,
             options,
             parsed_notes,
+            native_steps,
         },
     );
-    update_precise_song_bounds(&mut song, 0.0);
+    update_precise_song_bounds(&mut song);
     if let Some([first, last]) = additional_bounds {
-        song.first_second = if song.precise_note_last_second_seconds.is_some() {
-            song.first_second.min(first)
-        } else { first };
+        let first = song.precise_note_first_second_seconds.map_or(first, |value| value.min(first));
         let last = song.precise_note_last_second_seconds.map_or(last, |value| value.max(last));
+        song.precise_note_first_second_seconds = Some(first);
         song.precise_note_last_second_seconds = Some(last);
+        // Merge raw endpoints before Song's first>=last fallback. A playable
+        // singleton's finalized zero must not replace its real first note.
+        song.first_second = if first < last.max(song.last_second_hint) { first } else { 0.0 };
         song.precise_last_second_seconds = song.precise_last_second_seconds.max(last);
         song.total_length_seconds = song.total_length_seconds.max(last as i32);
     }
     Ok(song)
 }
 
-/// Authored Steps retain their Song::GetAllSteps order even when their style
-/// cannot be selected for gameplay in DeadSync.
-pub struct NativeStepMetadata {
-    pub chart_type: String,
-    pub difficulty: String,
-    pub description: String,
-    pub chart_name: String,
-    pub credit: String,
-    pub meter: u32,
-    pub music_file: String,
-    pub playable_index: Option<usize>,
+bincode::wire_struct! {
+    /// Authored Steps retain their Song::GetAllSteps order even when their style
+    /// cannot be selected for gameplay in DeadSync.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct NativeStepMetadata {
+        pub chart_type: String,
+        pub difficulty: String,
+        pub description: String,
+        pub chart_name: String,
+        pub credit: String,
+        pub meter: u32,
+        pub music_file: String,
+        pub playable_index: Option<usize>,
+    }
+}
+
+bincode::wire_enum! {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum NativeStep {
+        0 => Playable(value: usize),
+        1 => Unplayed(value: NativeStepMetadata),
+    }
+}
+
+impl NativeStep {
+    pub fn playable_index(&self) -> Option<usize> {
+        match self {
+            Self::Playable(index) => Some(*index),
+            Self::Unplayed(_) => None,
+        }
+    }
 }
 
 pub fn load_native_step_metadata(song: &deadsync_chart::SongData) -> Result<Vec<NativeStepMetadata>, String> {
     let data = std::fs::read(&song.simfile_path).map_err(|error| error.to_string())?;
     let extension = song.simfile_path.extension().and_then(|value| value.to_str()).unwrap_or("sm");
     let parsed = rssp::parse::extract_sections(&data, extension).map_err(|error| error.to_string())?;
+    Ok(native_step_catalog(&parsed, extension, song.charts.len())?
+        .into_iter()
+        .map(|step| match step {
+            NativeStep::Playable(index) => {
+                let chart = &song.charts[index];
+                NativeStepMetadata {
+                    chart_type: chart.chart_type.clone(),
+                    difficulty: chart.difficulty.clone(),
+                    description: chart.description.clone(),
+                    chart_name: chart.chart_name.clone(),
+                    credit: chart.step_artist.clone(),
+                    meter: chart.meter,
+                    music_file: chart.music_file.clone(),
+                    playable_index: Some(index),
+                }
+            }
+            NativeStep::Unplayed(metadata) => metadata,
+        })
+        .collect())
+}
+
+fn native_step_catalog(
+    parsed: &rssp::parse::ParsedSimfileData<'_>,
+    extension: &str,
+    chart_count: usize,
+) -> Result<Vec<NativeStep>, String> {
     let ssc = extension.eq_ignore_ascii_case("ssc");
     let format = if ssc { rssp::timing::TimingFormat::Ssc } else { rssp::timing::TimingFormat::Sm };
     let version = rssp::parse::parse_version(parsed.version, format);
@@ -449,20 +423,16 @@ pub fn load_native_step_metadata(song: &deadsync_chart::SongData) -> Result<Vec<
     let mut steps = Vec::new();
     for entry in &parsed.notes_list {
         if entry.field_count < 5 { continue; }
-        let kind = text(entry.fields[0]).to_ascii_lowercase();
-        if crate::partner_charts::playable(entry.fields[0]) {
-            let chart = song.charts.get(playable).ok_or("native Steps catalog exceeds playable charts")?;
-            steps.push(NativeStepMetadata {
-                chart_type: chart.chart_type.clone(), difficulty: chart.difficulty.clone(),
-                description: chart.description.clone(), chart_name: chart.chart_name.clone(),
-                credit: chart.step_artist.clone(), meter: chart.meter,
-                music_file: chart.music_file.clone(), playable_index: Some(playable),
-            });
+        if rssp::supported_stepstype_lanes_bytes(entry.fields[0]).is_some() {
+            steps.push(NativeStep::Playable(playable));
             playable += 1;
-        } else if native_unplayed_step_lanes(&kind).is_some() || kind == "lights-cabinet" {
+            continue;
+        }
+        let kind = text(entry.fields[0]).to_ascii_lowercase();
+        if native_unplayed_step_lanes(&kind).is_some() || kind == "lights-cabinet" {
             let legacy_name = ssc && version < rssp::parse::SSC_VERSION_CHART_NAME_TAG;
             let description = text(entry.fields[1]);
-            steps.push(NativeStepMetadata {
+            steps.push(NativeStep::Unplayed(NativeStepMetadata {
                 chart_type: kind, difficulty: text(entry.fields[2]),
                 chart_name: if !ssc || legacy_name { description.clone() }
                     else { text(entry.chart_name.unwrap_or_default()) },
@@ -471,10 +441,12 @@ pub fn load_native_step_metadata(song: &deadsync_chart::SongData) -> Result<Vec<
                 meter: text(entry.fields[3]).parse().unwrap_or(1),
                 music_file: entry.chart_music.as_deref().map(&text).unwrap_or_default(),
                 playable_index: None,
-            });
+            }));
         }
     }
-    if playable != song.charts.len() { return Err("native Steps catalog is missing playable charts".into()); }
+    if playable != chart_count {
+        return Err("native Steps catalog does not match playable charts".into());
+    }
     Ok(steps)
 }
 
@@ -504,7 +476,7 @@ fn unplayed_chart_note_bounds(parsed: &rssp::parse::ParsedSimfileData<'_>, exten
     let own_timing_allowed = steps_timing_allowed(version, format);
     let mut bounds: Option<[f32; 2]> = None;
     for entry in &parsed.notes_list {
-        if crate::partner_charts::playable(entry.fields[0]) { continue; }
+        if rssp::supported_stepstype_lanes_bytes(entry.fields[0]).is_some() { continue; }
         let Ok(kind) = std::str::from_utf8(entry.fields[0]) else { continue; };
         let kind = kind.trim().to_ascii_lowercase();
         // GameManager.cpp's native StepsTypeInfo table. Lights never contribute.
@@ -555,15 +527,7 @@ fn native_note_row_bounds(data: &[u8], lanes: usize) -> Option<[i32; 2]> {
             for (index, line) in rows.iter().enumerate() {
                 let beat = (measure as f32 + index as f32 / rows.len() as f32) * 4.0;
                 let row = (beat * 48.0).round() as i32;
-                let mut cursor = 0;
-                for track in &mut tracks {
-                    let Some(&cell) = line.get(cursor) else { break; };
-                    cursor += 1;
-                    if line.get(cursor) == Some(&b'[') {
-                        cursor += 1;
-                        while cursor < line.len() && line[cursor] != b']' { cursor += 1; }
-                        cursor += usize::from(cursor < line.len());
-                    }
+                for (track, (cell, _)) in tracks.iter_mut().zip(rssp::parse::note_cells(line)) {
                     match cell {
                         b'2' | b'4' => { track.insert(row, None); }
                         b'3' => {
@@ -645,28 +609,15 @@ impl SongFolderMedia {
             &summary.cdtitle_path,
             &summary.jacket_path,
         );
-        let background_lua_changes =
-            extract_background_lua_change_set(simfile_dir, simfile_data, &summary.background_path);
-        let foreground_changes = extract_foreground_change_sets(simfile_dir, simfile_data);
+        let changes = resolve_song_changes(simfile_dir, simfile_data, &summary.background_path, options);
+        let [background, background_layer2] = changes.background;
+        let foreground_changes = changes.foreground;
+        let background_lua_changes = changes.background_lua;
         let has_lua = background_lua_changes.uses_lua || foreground_changes.uses_lua;
-        let background_changes = cache_background_changes(resolve_background_changes_from_roots(
-            simfile_dir,
-            simfile_data,
-            &options.song_movie_roots,
-            &options.random_movie_roots,
-        ));
-        let background_layer2_changes =
-            cache_background_changes(resolve_background_layer2_changes_from_roots(
-                simfile_dir,
-                simfile_data,
-                &options.song_movie_roots,
-                &options.random_movie_roots,
-                &options.bg_animation_roots,
-            ));
         Self {
             artwork,
-            background_changes,
-            background_layer2_changes,
+            background_changes: cache_background_changes(background),
+            background_layer2_changes: cache_background_changes(background_layer2),
             foreground_changes: foreground_changes.media,
             background_lua_changes: background_lua_changes.changes,
             foreground_lua_changes: foreground_changes.lua,
@@ -684,6 +635,7 @@ fn build_song_data(mut summary: SimfileSummary, input: SongBuildInput<'_>) -> Se
         music_length_seconds,
         options,
         parsed_notes,
+        native_steps,
     } = input;
     let charts = build_charts(
         &mut summary,
@@ -752,8 +704,10 @@ fn build_song_data(mut summary: SimfileSummary, input: SongBuildInput<'_>) -> Se
         first_second: 0.0,
         total_length_seconds: summary.total_length.max(last_second_hint as i32),
         precise_last_second_seconds: (summary.total_length.max(0) as f32).max(last_second_hint),
+        precise_note_first_second_seconds: None,
         precise_note_last_second_seconds: Some(summary.total_length.max(0) as f32),
         last_second_hint,
+        native_steps,
         charts,
     }
 }
@@ -1041,6 +995,7 @@ mod tests {
         let root = test_dir("keysound-index-columns");
         let options = ParseSongOptions::new(Vec::new(), Vec::new(), Vec::new());
         let notes = "1[24]000\n02[13]00\n0300\n004[23]0\n0030\n0001[4]\n0000\n0000\n";
+        let plain = "1000\n0200\n0300\n0040\n0030\n0001\n0000\n0000\n";
         for (extension, chart) in [
             ("sm", format!("#NOTES2:dance-single:[12] Author:Challenge:1:0,0,0,0,0:\n{notes};")),
             ("ssc", format!("#NOTEDATA:;\n#STEPSTYPE:dance-single;\n#DESCRIPTION:[12] Author;\n\
@@ -1048,12 +1003,15 @@ mod tests {
         ] {
             let source = format!("#VERSION:0.83;\n#TITLE:[24] Keysounds;\n#BPMS:0=120;\n{chart}");
             let path = root.join(format!("song.{extension}"));
+            let control = source.replace(notes, plain);
+            let control = parse_song_bytes(control.as_bytes(), extension, &path, &options, |_| 4.0).unwrap();
             fs::write(&path, &source).unwrap();
             for song in [parse_song_file(&path, &options, |_| 4.0).unwrap(),
                 parse_song_bytes(source.as_bytes(), extension, &path, &options, |_| 4.0).unwrap()] {
                 assert_eq!(song.title, "[24] Keysounds");
                 let chart = &song.charts[0];
                 assert_eq!(chart.description, "[12] Author");
+                assert_eq!(chart.short_hash, control.charts[0].short_hash);
                 assert_eq!((chart.stats.total_steps, chart.stats.holds, chart.stats.rolls), (4, 1, 1),
                     "keysound index digits are metadata, not additional hold or roll notes");
                 assert_eq!(chart.parsed_notes.len(), 4,
@@ -1066,6 +1024,51 @@ mod tests {
                 }
             }
             assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+        }
+    }
+
+    #[test]
+    fn native_short_note_rows_preserve_columns_beats_and_totals() {
+        let root = test_dir("native-short-note-rows");
+        let options = ParseSongOptions::new(Vec::new(), Vec::new(), Vec::new());
+        for (kind, lanes) in [("dance-single", 4), ("pump-single", 5),
+            ("dance-double", 8), ("pump-double", 10)] {
+            for short in ["001[36]", "001"] {
+                // The first row is overlong; native ignores its extra tap.
+                // The short empty second row must retain its beat subdivision.
+                let notes = format!("1{}1[99]\r\n00\r\n{short}// [99], ignored\r\n{}1,01\r\n{}\r\n{}\r\n{}\r\n",
+                    "0".repeat(lanes - 1), "0".repeat(lanes - 1),
+                    "0".repeat(lanes), "0".repeat(lanes), "0".repeat(lanes));
+                for extension in ["sm", "ssc"] {
+                    let chart = if extension == "sm" {
+                        format!("#NOTES2:{kind}:[12] Author:Challenge:1:0,0,0,0,0:\n{notes};")
+                    } else {
+                        format!("#NOTEDATA:;\n#STEPSTYPE:{kind};\n#DESCRIPTION:[12] Author;\n\
+                            #DIFFICULTY:Challenge;\n#METER:1;\n#NOTES2:\n{notes};")
+                    };
+                    let source = format!("#VERSION:0.83;\n#TITLE:[36] Short rows;\n#BPMS:0=120;\n{chart}");
+                    let path = root.join(format!("{kind}.{extension}"));
+                    fs::write(&path, &source).unwrap();
+                    for song in [parse_song_file(&path, &options, |_| 4.0).unwrap(),
+                        parse_song_bytes(source.as_bytes(), extension, &path, &options, |_| 4.0).unwrap()] {
+                        assert_eq!(song.title, "[36] Short rows");
+                        assert_eq!(song.charts.len(), 1);
+                        let chart = &song.charts[0];
+                        assert_eq!(chart.description, "[12] Author");
+                        assert_eq!((chart.stats.total_steps, chart.stats.holds, chart.stats.rolls), (4, 0, 0));
+                        assert_eq!(chart.parsed_notes.len(), 4);
+                        assert_eq!(chart.parsed_notes.iter().map(|note| note.column).collect::<Vec<_>>(),
+                            [0, 2, lanes as u8 - 1, 1]);
+                        assert!(chart.parsed_notes.iter().all(|note| NoteType::from(note.note_type) == NoteType::Tap));
+                        assert_eq!(chart.parsed_notes.iter().map(|note| chart.row_to_beat[note.row_index as usize])
+                            .collect::<Vec<_>>(), [0.0, 2.0, 3.0, 4.0]);
+                        let song = build_song_meta(song, 0.0);
+                        assert_eq!(song.charts[0].possible_grade_points, 20);
+                        assert_eq!((song.charts[0].holds_total, song.charts[0].rolls_total), (0, 0));
+                    }
+                    assert_eq!(fs::read(&path).unwrap(), source.as_bytes());
+                }
+            }
         }
     }
 
@@ -1512,6 +1515,59 @@ mod tests {
             assert_eq!(song.first_second, 0.0);
             assert_eq!(song.precise_note_last_second_seconds, Some(8.25));
             assert_eq!(song.precise_last_second_seconds, 8.25);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parsed_song_bounds_preserve_raw_first_before_fallback() {
+        let root = test_dir("raw-first-note-bounds");
+        let options = ParseSongOptions::new(Vec::new(), Vec::new(), Vec::new());
+        for (name, notes, first, last) in [
+            ("real-zero", "1000\n,\n0100\n", Some(0.0), Some(4.0)),
+            ("singleton", "0000\n,\n1000\n", Some(4.0), Some(4.0)),
+            ("row-zero-only", "1000\n", None, None),
+            ("empty", "0000\n,\n0000\n", None, None),
+        ] {
+            let path = root.join(format!("{name}.sm"));
+            let source = format!("#TITLE:Raw first note;#BPMS:0=60;#OFFSET:0;\n\
+                #NOTES:dance-single::Challenge:1:0,0,0,0,0:\n{notes};");
+            fs::write(&path, &source).unwrap();
+            for song in [
+                parse_song_data_file(&path, &options, -0.125, |_| 20.0).unwrap(),
+                parse_song_data_file(&path, &options, 0.25, |_| 20.0).unwrap(),
+                parse_song_bytes(source.as_bytes(), "sm", &path, &options, |_| 20.0).unwrap(),
+            ] {
+                assert_eq!(song.first_second, 0.0, "{name}");
+                assert_eq!(song.precise_note_first_second_seconds, first, "{name}");
+                assert_eq!(song.precise_note_last_second_seconds, last, "{name}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unplayed_chart_bounds_merge_before_the_first_second_fallback() {
+        let root = test_dir("raw-first-unplayed-merge");
+        let path = root.join("bounds.ssc");
+        let options = ParseSongOptions::new(Vec::new(), Vec::new(), Vec::new());
+        for (playable_notes, first, finalized_first) in [
+            ("0000\n,\n0000\n,\n1000\n", 8.0, 8.0),
+            ("0000\n,\n0000\n", 12.0, 0.0),
+        ] {
+            let source = format!("#VERSION:0.83;#TITLE:Raw unplayed bounds;#BPMS:0=60;\n\
+                #NOTEDATA:;#STEPSTYPE:dance-single;#DIFFICULTY:Challenge;#METER:1;#NOTES:\n{playable_notes};\n\
+                #NOTEDATA:;#STEPSTYPE:dance-solo;#DIFFICULTY:Medium;#METER:1;#NOTES:\n000000\n,\n000000\n,\n000000\n,\n100000\n;");
+            fs::write(&path, &source).unwrap();
+            for song in [
+                parse_song_data_file(&path, &options, 0.125, |_| 20.0).unwrap(),
+                parse_song_bytes(source.as_bytes(), "ssc", &path, &options, |_| 20.0).unwrap(),
+            ] {
+                assert_eq!(song.charts.len(), 1);
+                assert_eq!(song.precise_note_first_second_seconds, Some(first));
+                assert_eq!(song.precise_note_last_second_seconds, Some(12.0));
+                assert_eq!(song.first_second, finalized_first);
+            }
         }
         fs::remove_dir_all(root).unwrap();
     }

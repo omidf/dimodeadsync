@@ -1,6 +1,3 @@
-use rubato::{SincInterpolationParameters, SincInterpolationType, WindowFunction};
-
-pub const OUT_FRAMES_PER_CALL: usize = 256;
 pub const PLANAR_INPUT_CAP_FRAMES: usize = 4096;
 
 pub struct PlanarAccum {
@@ -58,26 +55,19 @@ impl PlanarAccum {
         }
         if channels == 1 {
             if let [channel] = self.channels.as_mut_slice() {
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if interleaved.len() >= 64 && std::arch::is_x86_feature_detected!("avx2") {
-                    // SAFETY: runtime detection checks CPU and OS support for AVX2.
-                    unsafe { append_planar_mono_avx2(interleaved, channel) };
-                    return;
-                }
-                append_planar_mono(interleaved, channel);
+                channel.extend(
+                    interleaved
+                        .iter()
+                        .map(|sample| f32::from(*sample) / 32768.0),
+                );
                 return;
             }
         } else if channels == 2
             && let [left, right] = self.channels.as_mut_slice()
         {
-            // Stereo needs larger packets to amortize its strided conversions.
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            if interleaved.len() >= 256 * 2 && std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: runtime detection checks CPU and OS support for AVX2.
-                unsafe { append_planar_stereo_avx2(interleaved, left, right) };
-                return;
-            }
-            append_planar_stereo(interleaved, left, right);
+            let frames = interleaved.as_chunks::<2>().0;
+            left.extend(frames.iter().map(|frame| f32::from(frame[0]) / 32768.0));
+            right.extend(frames.iter().map(|frame| f32::from(frame[1]) / 32768.0));
             return;
         }
         let complete = &interleaved[..frames * channels];
@@ -117,34 +107,6 @@ impl PlanarAccum {
     }
 }
 
-#[inline(always)]
-fn append_planar_mono(input: &[i16], output: &mut Vec<f32>) {
-    output.extend(input.iter().map(|sample| f32::from(*sample) / 32768.0));
-}
-
-#[inline(always)]
-fn append_planar_stereo(input: &[i16], left: &mut Vec<f32>, right: &mut Vec<f32>) {
-    let frames = input.as_chunks::<2>().0;
-    left.extend(frames.iter().map(|frame| f32::from(frame[0]) / 32768.0));
-    right.extend(frames.iter().map(|frame| f32::from(frame[1]) / 32768.0));
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-/// # Safety
-/// The caller must establish CPU and OS support for AVX2 before entering.
-unsafe fn append_planar_mono_avx2(input: &[i16], output: &mut Vec<f32>) {
-    append_planar_mono(input, output);
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-/// # Safety
-/// The caller must establish CPU and OS support for AVX2 before entering.
-unsafe fn append_planar_stereo_avx2(input: &[i16], left: &mut Vec<f32>, right: &mut Vec<f32>) {
-    append_planar_stereo(input, left, right);
-}
-
 // Fixed strides expose packed loads/shuffles to the vectorizer. Other channel
 // counts retain the dynamic-stride loop without extra storage or conversion.
 #[inline]
@@ -156,18 +118,6 @@ fn push_planar_channel<const CHANNELS: usize>(input: &[i16], index: usize, outpu
             .iter()
             .map(|frame| f32::from(frame[index]) / 32768.0),
     );
-}
-
-#[inline(always)]
-#[must_use]
-pub const fn resampler_params() -> SincInterpolationParameters {
-    SincInterpolationParameters {
-        sinc_len: 256,
-        f_cutoff: Some(0.95),
-        interpolation: SincInterpolationType::Linear,
-        oversampling_factor: 128,
-        window: WindowFunction::BlackmanHarris2,
-    }
 }
 
 #[inline]
@@ -577,13 +527,15 @@ fn resize_output(out_tmp: &mut Vec<i16>, produced_samples: usize) {
 
 #[inline(always)]
 fn sample_to_i16(sample: f32) -> i16 {
-    let scaled = (sample * 32767.0).clamp(-32768.0, 32767.0);
-    let bounded = if scaled.is_nan() { 0.0 } else { scaled };
-    // SAFETY: bounded is finite and lies within the i16 range.
-    let whole = unsafe { bounded.to_int_unchecked::<i32>() };
-    let fraction = bounded - whole as f32;
-    // Clamp before rounding so correcting half ties cannot leave the i16 range.
-    (whole + i32::from(fraction >= 0.5) - i32::from(fraction <= -0.5)) as i16
+    let scaled = sample * 32767.0;
+    // Truncation leaves an exact fraction in (-1, 1) for in-range values.
+    // Correct half ties away from zero without calling round per sample.
+    // Saturated values can only move outward; NaN casts to zero and neither
+    // comparison succeeds. The final clamp therefore preserves both cases.
+    let whole = scaled as i16;
+    let fraction = scaled - f32::from(whole);
+    (i32::from(whole) + i32::from(fraction >= 0.5) - i32::from(fraction <= -0.5))
+        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
 #[cfg(test)]

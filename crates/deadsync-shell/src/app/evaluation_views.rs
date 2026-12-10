@@ -1,15 +1,91 @@
 use super::{
-    App, EVALUATION_LEADERBOARD_ROWS, EvaluationPolicyView, EvaluationRuntimeView,
+    App, EVALUATION_LEADERBOARD_ROWS, EvaluationPolicyView, EvaluationRuntimeView, EvaluationState,
     EvaluationSubmissionView, MAX_PLAYERS, ScoreboxSideView, SimplyLoveGrooveStatsService,
-    evaluation_context_view, scorebox_pane_filter,
+    evaluation_context_view,
 };
+use super::screenshot::EvaluationCapture;
+use crate::ActiveTheme;
 use deadsync_config as config;
 use deadsync_online::score_compat as scores;
 use deadsync_profile as profile_data;
-use deadsync_theme_simply_love::screens::{SimplyLoveScreen as CurrentScreen, evaluation};
+use deadsync_profile_gameplay::results::EvaluationStage;
+use deadsync_profile_gameplay::stage_scores::scorebox_pane_filter;
+use deadsync_theme::evaluation::{EvaluationOverviewPage, ThemeEvaluation};
+use deadsync_theme::views::EvaluationScores;
+use deadsync_theme::Screen as CurrentScreen;
 use std::{sync::Arc, time::Instant};
 
 type PlayerQueries<'a> = [Option<(profile_data::PlayerSide, &'a str)>; MAX_PLAYERS];
+
+pub(super) fn chart_queries(stage: Option<&EvaluationStage>) -> PlayerQueries<'_> {
+    stage.map_or([None; MAX_PLAYERS], EvaluationStage::player_chart_queries)
+}
+
+pub(super) type ResultOverview =
+    EvaluationOverviewPage<Arc<deadsync_assets::noteskin::Noteskin>, profile_data::PlayerSide>;
+
+pub(super) fn prepare_overview(
+    mounted: bool,
+    scores: &EvaluationScores<Arc<deadsync_assets::noteskin::Noteskin>, profile_data::PlayerSide>,
+    routine_percent: Option<f64>,
+    stage_number: Option<usize>,
+    style: profile_data::PlayStyle,
+    primary_side: profile_data::PlayerSide,
+) -> Option<ResultOverview> {
+    if !mounted {
+        return None;
+    }
+    let session_style = deadsync_theme::select_music::SessionStyleView {
+        double: style.is_double(),
+        versus: style.is_versus(),
+        primary_side: profile_data::player_side_index(primary_side),
+    };
+    EvaluationOverviewPage::new(scores, routine_percent, stage_number, session_style, |side| {
+        *side == profile_data::PlayerSide::P2
+    })
+}
+
+#[derive(Clone)]
+pub(super) struct CourseEvaluationPage {
+    pub(super) view: EvaluationState,
+    pub(super) overview: Option<ResultOverview>,
+    pub(super) stage: Option<EvaluationStage>,
+    pub(super) capture: EvaluationCapture,
+}
+
+/// Retains Evaluation screens during a course and supports paging through the results.
+#[derive(Default)]
+pub(super) struct CourseEvaluationPages {
+    pub(super) stages: Vec<CourseEvaluationPage>,
+    pub(super) pages: Vec<CourseEvaluationPage>,
+    index: usize,
+}
+
+impl CourseEvaluationPages {
+    pub(super) fn reset(&mut self) {
+        self.stages.clear();
+        self.clear_pages();
+    }
+
+    pub(super) fn clear_pages(&mut self) {
+        self.pages.clear();
+        self.index = 0;
+    }
+
+    pub(super) fn replace_pages(&mut self, pages: Vec<CourseEvaluationPage>) {
+        self.pages = pages;
+        self.index = 0;
+    }
+
+    pub(super) fn step(&mut self, delta: i32) -> Option<CourseEvaluationPage> {
+        let len = self.pages.len();
+        if len <= 1 || delta == 0 {
+            return None;
+        }
+        self.index = (self.index as i32 + delta).rem_euclid(len as i32) as usize;
+        self.pages.get(self.index).cloned()
+    }
+}
 
 /// Config-generation policy for Evaluation's retained runtime views.
 #[derive(Clone, Copy, Debug)]
@@ -111,16 +187,25 @@ pub(super) struct EvaluationFavoriteKey {
 pub(super) struct EvaluationSubmissionKey {
     query: EvaluationQueryKey,
     generation: scores::EvaluationSubmissionGeneration,
+    pub(super) retry_available: bool,
 }
 
 impl EvaluationSubmissionKey {
     fn new(
         queries: &PlayerQueries<'_>,
-        generation: scores::EvaluationSubmissionGeneration,
+        refresh: &scores::EvaluationSubmissionRefresh<MAX_PLAYERS>,
     ) -> Self {
         Self {
             query: EvaluationQueryKey::new(queries),
-            generation,
+            generation: refresh.generation,
+            retry_available: refresh.snapshots.iter().any(|snapshot| {
+                snapshot
+                    .groovestats_status
+                    .is_some_and(deadsync_score::GrooveStatsSubmitUiStatus::can_retry)
+                    || snapshot
+                        .arrowcloud_status
+                        .is_some_and(deadsync_score::ArrowCloudSubmitUiStatus::can_retry)
+            }),
         }
     }
 
@@ -304,6 +389,11 @@ fn refresh_submissions(
 }
 
 impl App {
+    pub(super) fn evaluation_submission_retry_available(&self) -> bool {
+        !self.evaluation_submissions_rebuild
+            && self.evaluation_submission_key.as_ref().is_some_and(|key| key.retry_available)
+    }
+
     pub(super) const fn mark_evaluation_runtime_dirty(&mut self) {
         self.evaluation_context_rebuild = true;
         self.evaluation_lobby.force_refresh();
@@ -339,15 +429,9 @@ impl App {
         self.evaluation_context_rebuild = false;
 
         let state = &self.state.screens.evaluation_state;
-        let player_queries = std::array::from_fn(|player_idx| {
-            state
-                .score_info
-                .get(player_idx)
-                .and_then(Option::as_ref)
-                .map(|score_info| (score_info.side, score_info.chart.short_hash.as_str()))
-        });
-        let leaderboard_requests = evaluation::leaderboard_requests(state);
-        let allow_online_panes = state.allow_online_panes;
+        let player_queries = chart_queries(self.state.screens.evaluation_stage.as_ref());
+        let (leaderboard_requests, allow_online_panes) =
+            ActiveTheme::evaluation_leaderboard_requests(state);
 
         let submission_auto_retry_due = self
             .evaluation_submission_auto_retry_at
@@ -373,7 +457,7 @@ impl App {
             let refresh = refresh_submissions(policy, &player_queries, now);
             self.evaluation_submission_key = Some(EvaluationSubmissionKey::new(
                 &player_queries,
-                refresh.generation,
+                &refresh,
             ));
             self.evaluation_submission_refresh_at = refresh.next_refresh_at;
             self.evaluation_submission_auto_retry_at = auto_retry_at(policy, &refresh);
@@ -436,7 +520,7 @@ impl App {
             return;
         }
 
-        evaluation::sync_runtime_view(
+        ActiveTheme::sync_evaluation_runtime(
             &mut self.state.screens.evaluation_state,
             EvaluationRuntimeView {
                 context,

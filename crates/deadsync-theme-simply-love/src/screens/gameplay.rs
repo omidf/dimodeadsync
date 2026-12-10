@@ -3,27 +3,28 @@ use crate::act;
 use crate::color;
 use crate::fonts::machine_font_key;
 use crate::i18n::{tr, tr_fmt, tr_fmt_into};
+#[cfg(test)]
 use crate::screens::Screen;
 use crate::screens::components::gameplay::score_counter::{
-    ScoreCounterParams, prewarm_score_counter_layout, push_score_counter, score_comparison_enabled,
+    ScoreCounterCache, ScoreCounterParams, prewarm_score_counter_layout, score_comparison_enabled,
     score_leader_alphas,
 };
 use crate::screens::components::gameplay::{
-    FRAME_TEXT_BPM, FRAME_TEXT_LIFE_BASE, FRAME_TEXT_VERTEX_BUFFERS, gameplay_stats, notefield,
-    step_stats_gifs,
+    FRAME_TEXT_BPM, FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_EDIT_MEASURE_BASE, FRAME_TEXT_LIFE_BASE,
+    FRAME_TEXT_VERTEX_BUFFERS, gameplay_stats, notefield, step_stats_gifs,
 };
-use crate::screens::components::shared::banner as shared_banner;
-use crate::screens::components::shared::density::{self, DensityHistCache};
+use crate::screens::components::shared::density::{self, ScrollingDensityHist};
 use crate::screens::components::shared::heart_rate;
 pub use crate::screens::components::shared::heart_rate::{HeartRatePlayerView, HeartRateView};
 use crate::screens::components::shared::screen_bar::{self, AvatarParams, ScreenBarParams};
 use crate::screens::components::shared::{gs_scorebox, lobby_hud};
-use crate::screens::input as screen_input;
-use crate::views::{GameplayInitView, GameplayRuntimeView, GameplayScoreRuntimeView};
+use crate::views::{GameplayInitView, GameplayRuntimeView};
 use crate::visual_styles;
+#[cfg(test)]
 use deadlib_assets::AssetManager;
+use deadlib_assets::AssetView;
 use deadlib_present::actors::{
-    Actor, ActorResourceArena, InlineText, RetainedActorFrame, SizeSpec, TextAlign, TextContent,
+    Actor, InlineText, RetainedActorFrame, SizeSpec, TextAlign, TextContent,
 };
 use deadlib_present::cache::{TextCache, cached_text, text_cache_with_capacity};
 use deadlib_present::compose::{
@@ -35,71 +36,108 @@ use deadlib_present::space::{
     is_wide, screen_center_x, screen_center_y, screen_height, screen_width,
 };
 use deadlib_render_core::{BlendMode, MeshVertex};
-use deadsync_assets::noteskin::{self, Noteskin};
-use deadsync_chart::{
-    ChartData, GameplayChartData, SongBackgroundChange, SongBackgroundChangeTarget, SongData,
+pub use deadsync_assets::gameplay_noteskin::{GameplayNoteskinAssets, gameplay_noteskin_assets};
+pub use deadsync_assets::gameplay_stage::GameplayCoreState;
+use deadsync_assets::gameplay_stage::{
+    ActiveGameplayStage, GameplayHost, GameplayStageAssets, GameplayStageInput,
+    GameplayStagePresenter, PreparedGameplaySongLua, PreparedGameplayStage,
+    attach_prepared_song_lua, prepare_gameplay_stage,
 };
-use deadsync_core::input::{MAX_COLS, MAX_PLAYERS};
+use deadsync_assets::noteskin;
+use deadsync_chart::{ChartData, GameplayChartData, SongData};
+use deadsync_core::input::MAX_PLAYERS;
 use deadsync_core::song_time::song_time_ns_to_seconds;
 use deadsync_gameplay::{
     AUTOSYNC_OFFSET_SAMPLE_COUNT, AutosyncMode, CourseDisplayCarry, CourseDisplayTiming,
-    CourseDisplayTotals, CourseLifeConfig, CrossoverRow, ExitTransitionKind,
-    FantasticWindowOptions, GameplayAction, GameplayAudioSnapshot, GameplayConfig, GameplayExit,
-    GameplayNoteskinData, GameplayNoteskinEffects, GameplayReceptorGlowBehavior,
-    GameplayReceptorStepBehavior, GameplaySession, GameplayTween, GameplayViewport, HoldToExitKey,
-    LeadInTiming, MINE_EXPLOSION_DURATION, RECEPTOR_STEP_WINDOWS, RECEPTOR_Y_OFFSET_FROM_CENTER,
+    CourseDisplayTotals, CourseLifeConfig, ExitTransitionKind,
+    FantasticWindowOptions, GameplayAction, GameplayAudioSnapshot, GameplayConfig,
+    GameplaySession, GameplayViewport, HoldToExitKey, LeadInTiming, RECEPTOR_Y_OFFSET_FROM_CENTER,
     RECEPTOR_Y_OFFSET_FROM_CENTER_REVERSE, ReplayInputEdge, ReplayOffsetSnapshot,
-    TAP_EXPLOSION_WINDOWS, autosync_mode_status_line, blue_fantastic_window_ms,
-    build_crossover_rows, exit_transition_alpha, handle_core_input, scroll_receptor_y,
-    spacing_multiplier_for_percent, update_core,
+    autosync_mode_status_line, blue_fantastic_window_ms,
+    exit_transition_alpha, scroll_receptor_y,
 };
-use deadsync_input::{InputEvent, VirtualAction};
-use deadsync_notefield::{
-    BrokenRunLookup, CapturedActorScratch, HoldMeshScratch, ModelMeshCache, StreamProgressLookup,
-};
-use deadsync_noteskin::{
-    NoteskinSlot, ReceptorGlowBehavior, ReceptorStepBehavior, Style, TweenType,
+use deadsync_input::InputEvent;
+use deadsync_notefield::{BrokenRunLookup, ModelMeshCache, StreamProgressLookup};
+use deadsync_online::gameplay_lobby::{
+    self, GameplayLobbyAction, GameplayLobbyHost, GameplayLobbyInput, GameplayLobbySession,
 };
 use deadsync_online::lobbies as lobby_data;
 use deadsync_profile as profile_data;
 use deadsync_profile_gameplay::{
-    GameplayProfile, gameplay_pack_data, gameplay_runtime_profile_data, profile_side_from_gameplay,
+    GameplayProfile, profile_side_from_gameplay,
     score_display_mode_from_profile, scroll_effects_from_option,
 };
-use deadsync_rules::note::Note;
 use deadsync_rules::scroll::ScrollSpeedSetting;
-use deadsync_rules::timing::TimingSegments;
 use deadsync_score as score_data;
-use deadsync_song_lua::playback::{song_lua_sound_paths, song_meter_progress};
-pub type GameplayCoreState = deadsync_song_lua::playback::GameplayCoreState<
-    deadsync_profile_gameplay::GameplayProfile,
-    deadsync_assets::noteskin::SpriteSlot,
->;
-type PreparedGameplaySongLua =
-    deadsync_song_lua::playback::PreparedGameplaySongLua<deadsync_assets::noteskin::SpriteSlot>;
-use deadsync_song_lua::playback::{
-    NOTEFIELD_ACTOR_SCRATCH_CAPACITY, NOTEFIELD_HUD_ACTOR_SCRATCH_CAPACITY,
-    PLAYER_ACTOR_SCRATCH_CAPACITY,
+use deadsync_song_lua::gameplay_presentation::{
+    FieldHudBuffers, FieldPresentation, FramePresentationContext, GameplayFrameBuffers,
+    GameplayFramePresenter, SongFrameContent, compose_stage_frame,
 };
+use deadsync_song_lua::gameplay_session::{self, SongLuaGameplayHost, SongLuaGameplaySession};
+use deadsync_song_lua::playback::song_meter_progress;
 use deadsync_theme::FontRole;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 /// Selects the entry cue during song preparation, including indexed restarts.
 #[must_use]
-pub fn start_sfx(restart_count: u32) -> Option<PathBuf> {
-    if restart_count == 0 {
-        deadsync_assets::audio_folder::random_sfx("assets/sounds/song_start")
-    } else {
-        deadsync_assets::audio_folder::indexed_sfx(
-            "assets/sounds/song_start/restart",
-            restart_count,
-            "restart.ogg",
-        )
+pub fn replay_status_text(name: &str, score_10000: f64) -> Arc<str> {
+    Arc::from(format!("Autoplay - {name} {:.2}%", score_10000 / 100.0))
+}
+
+impl crate::SimplyLoveTheme {
+    pub fn prepare_gameplay_presentation(prepared: &mut PreparedGameplayStage) {
+        prepared.configure_density_graph(crate::step_stats::density_graph_layout);
+    }
+
+    pub fn build_gameplay_presentation(
+        stage: &ActiveGameplayStage,
+        assets: GameplayStageAssets,
+        view: &deadsync_theme::views::GameplayStageView,
+        mut init: GameplayInitView,
+        scores: crate::views::GameplayScoreInitView,
+    ) -> GameplayPresentation {
+        use deadsync_theme::views::GameplayStageIntro;
+
+        init.scores = scores;
+        let intro = match view.intro {
+            GameplayStageIntro::Song { ref event_name, .. } => {
+                event_name.clone().unwrap_or_else(|| Arc::from("EVENT"))
+            }
+            GameplayStageIntro::Course { number, total: Some(total) } => {
+                let total = total.max(1);
+                Arc::from(format!("STAGE {number} / {total}"))
+            }
+            GameplayStageIntro::Course { number, total: None } => {
+                Arc::from(format!("STAGE {number}"))
+            }
+            GameplayStageIntro::Restart(count) => Arc::from(format!("RESTART {count}")),
+            GameplayStageIntro::Practice => Arc::from("PRACTICE MODE"),
+            GameplayStageIntro::Demonstration => Arc::from(""),
+        };
+        let status = if matches!(view.intro, GameplayStageIntro::Practice) {
+            Some(Arc::from("Practice Mode"))
+        } else {
+            view.replay
+                .as_ref()
+                .map(|replay| replay_status_text(&replay.name, replay.score_10000))
+        };
+        let course = view.course.as_ref().map(|course| CourseDisplayInfo {
+            name: if course.title.is_empty() {
+                Arc::from(super::select_course::course_title(&course.title))
+            } else {
+                Arc::from(course.title.as_str())
+            },
+        });
+        let banner = view.course.as_ref().and_then(|course| course.banner_path.clone());
+        let mut presentation =
+            GameplayPresentation::from_stage(stage, assets, intro, status, course, banner, init);
+        if let GameplayStageIntro::Song { round, .. } = view.intro {
+            presentation.stage_round = round;
+        }
+        presentation
     }
 }
 
@@ -108,61 +146,11 @@ const INTRO_TEXT_SETTLE_SECONDS: f32 = 1.49; // 0.5 + 0.66 + 0.33 (SL OnCommand 
 const INTRO_TEXT_GETWIDTH_PAD: f32 = 0.25;
 const DIFFICULTY_METER_Y: f32 = 56.0;
 const DIFFICULTY_METER_SIZE: f32 = 30.0;
-const TARGET_ARROW_PIXEL_SIZE: f32 = 64.0;
 const DEFAULT_NOTEFIELD_WIDTH: f32 = 256.0;
 
-fn notefield_layout_width(
-    column_xs: &[i32],
-    receptor_size: [i32; 2],
-    cols: usize,
-    spacing_multiplier: f32,
-) -> f32 {
-    let cols = cols.min(column_xs.len());
-    if cols == 0 {
-        return DEFAULT_NOTEFIELD_WIDTH;
-    }
-    let (min_x, max_x) =
-        column_xs[..cols]
-            .iter()
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(min_x, max_x), &x| {
-                let x = x as f32 * spacing_multiplier;
-                (min_x.min(x), max_x.max(x))
-            });
-    let [width, height] = receptor_size.map(|value| value.max(0) as f32);
-    let arrow_width = if height > 0.0 {
-        width * (TARGET_ARROW_PIXEL_SIZE / height)
-    } else {
-        width
-    };
-    (max_x - min_x) + arrow_width
-}
-
-fn gameplay_notefield_widths(
-    gameplay: &GameplayCoreState,
-    assets: &GameplayNoteskinAssets,
-) -> [f32; MAX_PLAYERS] {
-    std::array::from_fn(|player| {
-        let Some(noteskin) = assets.noteskin[player].as_deref() else {
-            return DEFAULT_NOTEFIELD_WIDTH;
-        };
-        let receptor = assets.receptor_noteskin[player]
-            .as_deref()
-            .unwrap_or(noteskin);
-        let cols = gameplay
-            .cols_per_player()
-            .min(noteskin.column_xs.len())
-            .min(receptor.receptor_off.len());
-        let Some(receptor) = receptor.receptor_off.first() else {
-            return DEFAULT_NOTEFIELD_WIDTH;
-        };
-        notefield_layout_width(
-            &noteskin.column_xs,
-            receptor.size(),
-            cols,
-            spacing_multiplier_for_percent(gameplay.profiles()[player].spacing_percent),
-        )
-    })
-}
+use deadsync_assets::gameplay_presentation::field::{TARGET_ARROW_PIXEL_SIZE, gameplay_notefield_widths};
+#[cfg(test)]
+use deadsync_assets::gameplay_presentation::field::notefield_layout_width;
 
 pub use deadsync_notefield::ViewOverride as NotefieldViewOverride;
 
@@ -233,122 +221,36 @@ pub fn gameplay_score_leader_alphas(state: &GameplayCoreState) -> [f32; MAX_PLAY
     score_leader_alphas(scores)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ActorViewOverride {
-    pub notefield: NotefieldViewOverride,
-    pub hide_gameplay_hud: bool,
-    /// Whether chart-attack modifiers may affect the rendered player and
-    /// notefield. Practice editing disables this while loop playback keeps the
-    /// normal gameplay attack path.
-    pub apply_attacks: bool,
-    /// Whether song-owned backgrounds, foregrounds, and Lua may participate in
-    /// composition. ITGmania unloads them while ScreenPractice is editing and
-    /// reloads them for playback.
-    pub show_song_visuals: bool,
-    /// Alpha multiplier applied to SMX overlay actors (FSR sensor display and pad
-    /// input display). Used to fade them in with the screen transition.
-    pub smx_overlay_alpha: f32,
-}
+pub use deadsync_assets::gameplay_presentation::GameplayRenderView as ActorViewOverride;
 
-impl Default for ActorViewOverride {
-    fn default() -> Self {
-        Self {
-            notefield: NotefieldViewOverride::default(),
-            hide_gameplay_hud: false,
-            apply_attacks: true,
-            show_song_visuals: true,
-            smx_overlay_alpha: 1.0,
-        }
-    }
-}
+mod mounted;
+use deadsync_assets::gameplay_presentation::background::{GameplayBackground, custom_gameplay_backdrop_enabled, push_background};
+#[cfg(test)]
+use deadsync_assets::gameplay_presentation::background::push_custom_gameplay_backdrop;
 #[derive(Clone, Debug)]
 pub struct CourseDisplayInfo {
     pub name: Arc<str>,
 }
 
 // Simply Love ScreenGameplay in/default.lua keeps intro cover actors alive for 2.0s.
-const TRANSITION_IN_DURATION: f32 = 2.0;
+const TRANSITION_IN_DURATION: f32 = deadsync_gameplay::GAMEPLAY_ENTRY_TRANSITION_SECONDS;
 /// SL/zmod parity: when re-entering Gameplay as a restart, skip the splode +
 /// stage-text in-transition (`ScreenGameplay in/default.lua` calls
 /// `Hide` immediately when `SL.Global.GameplayReloadCheck` is true). Use a
 /// short fade-from-black so the new gameplay frame doesn't pop in.
-pub const TRANSITION_IN_RESTART_DURATION: f32 = 0.2;
+pub const TRANSITION_IN_RESTART_DURATION: f32 = deadsync_gameplay::GAMEPLAY_RESTART_TRANSITION_SECONDS;
 /// Duration of the black-to-transparent fade that ends the in-transition.
 /// The black holds solid for (`TRANSITION_IN_DURATION` - this), then lifts over this window.
 pub const TRANSITION_IN_BLACK_FADE_DURATION: f32 = 0.6;
-// Simply Love ScreenGameplay out.lua: sleep(0.5), linear(1.0).
-pub const TRANSITION_OUT_DELAY: f32 = 0.5;
-pub const TRANSITION_OUT_FADE_DURATION: f32 = 1.0;
-const TRANSITION_OUT_DURATION: f32 = TRANSITION_OUT_DELAY + TRANSITION_OUT_FADE_DURATION;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum BackgroundTransition {
-    CrossFade(f32),
-    FadeCenterHorizontal,
-    FadeCenterVertical,
-    FadeDown,
-    FadeLeft,
-    FadeRight,
-    FadeUp,
-    SlideDown,
-    SlideLeft,
-    SlideRight,
-    SlideUp,
-}
-
-impl BackgroundTransition {
-    const fn from_name(name: &str) -> Option<Self> {
-        if name.eq_ignore_ascii_case("CrossFade_Fastest") {
-            Some(Self::CrossFade(0.5))
-        } else if name.eq_ignore_ascii_case("CrossFade_Faster") {
-            Some(Self::CrossFade(0.75))
-        } else if name.eq_ignore_ascii_case("CrossFade") {
-            Some(Self::CrossFade(1.0))
-        } else if name.eq_ignore_ascii_case("FadeCenterHorizontal") {
-            Some(Self::FadeCenterHorizontal)
-        } else if name.eq_ignore_ascii_case("FadeCenterVertical") {
-            Some(Self::FadeCenterVertical)
-        } else if name.eq_ignore_ascii_case("FadeDown") {
-            Some(Self::FadeDown)
-        } else if name.eq_ignore_ascii_case("FadeLeft") {
-            Some(Self::FadeLeft)
-        } else if name.eq_ignore_ascii_case("FadeRight") {
-            Some(Self::FadeRight)
-        } else if name.eq_ignore_ascii_case("FadeUp") {
-            Some(Self::FadeUp)
-        } else if name.eq_ignore_ascii_case("SlideDown") {
-            Some(Self::SlideDown)
-        } else if name.eq_ignore_ascii_case("SlideLeft") {
-            Some(Self::SlideLeft)
-        } else if name.eq_ignore_ascii_case("SlideRight") {
-            Some(Self::SlideRight)
-        } else if name.eq_ignore_ascii_case("SlideUp") {
-            Some(Self::SlideUp)
-        } else {
-            None
-        }
-    }
-
-    const fn duration(self) -> f32 {
-        match self {
-            Self::CrossFade(duration) => duration,
-            _ => 1.0,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct SongLayer2Event {
-    start_second: f32,
-    color: Option<[f32; 4]>,
-}
+// The cover follows the game-owned song exit clock.
+pub const TRANSITION_OUT_DELAY: f32 = gameplay_session::SONG_LUA_OUT_DELAY;
+pub const TRANSITION_OUT_FADE_DURATION: f32 = gameplay_session::SONG_LUA_OUT_FADE_DURATION;
+const TRANSITION_OUT_DURATION: f32 = gameplay_session::GAMEPLAY_EXIT_TRANSITION_SECONDS;
 
 pub struct DensityGraphRenderState {
-    pub cache: [Option<DensityHistCache>; MAX_PLAYERS],
-    pub mesh: [Option<Arc<Vec<MeshVertex>>>; MAX_PLAYERS],
-    pub mesh_offset: [f32; MAX_PLAYERS],
-    pub life_mesh: [Option<Arc<Vec<MeshVertex>>>; MAX_PLAYERS],
-    pub life_mesh_offset: [f32; MAX_PLAYERS],
+    pub(crate) histogram: [Option<ScrollingDensityHist>; MAX_PLAYERS],
+    pub(crate) life_mesh: [deadlib_present::line::ScrollingLineMesh; MAX_PLAYERS],
+    pub(crate) life_mesh_offset: [f32; MAX_PLAYERS],
     pub top_mesh: [Option<Arc<[MeshVertex]>>; MAX_PLAYERS],
 }
 
@@ -383,7 +285,7 @@ impl DensityGraphRenderState {
             }
         });
 
-        let cache: [Option<DensityHistCache>; MAX_PLAYERS] = std::array::from_fn(|player| {
+        let histogram = std::array::from_fn(|player| {
             if player >= state.num_players() || graph.graph_w <= 0.0 || graph.graph_h <= 0.0 {
                 return None;
             }
@@ -400,204 +302,23 @@ impl DensityGraphRenderState {
                 None,
                 1.0,
             )
-        });
-
-        let mesh: [Option<Arc<Vec<MeshVertex>>>; MAX_PLAYERS] = std::array::from_fn(|player| {
-            if player >= state.num_players() || cache[player].is_none() {
-                return None;
-            }
-            let mut mesh = None;
-            density::update_density_hist_mesh_reusable(
-                &mut mesh,
-                cache[player].as_ref(),
-                0.0,
-                graph.graph_w,
-            );
-            mesh
+            .map(|cache| ScrollingDensityHist::new(cache, graph.graph_w, 0.0))
         });
 
         Self {
-            cache,
-            mesh,
-            mesh_offset: [0.0; MAX_PLAYERS],
-            life_mesh: std::array::from_fn(|_| None),
+            histogram,
+            life_mesh: std::array::from_fn(|_| Default::default()),
             life_mesh_offset: [0.0; MAX_PLAYERS],
             top_mesh,
         }
     }
 }
 
-#[derive(Clone)]
-pub struct GameplayNoteskinAssets {
-    pub noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS],
-    pub mine_noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS],
-    pub receptor_noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS],
-    pub tap_explosion_noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS],
-}
-
-impl GameplayNoteskinAssets {
-    pub(crate) fn gameplay_data(
-        &self,
-        cols_per_player: usize,
-        num_players: usize,
-        runtime_profiles: &[profile_data::Profile; MAX_PLAYERS],
-    ) -> GameplayNoteskinData {
-        GameplayNoteskinData {
-            effects: noteskin_effects_from_assets(
-                self,
-                runtime_profiles,
-                num_players,
-                cols_per_player,
-            ),
-        }
-    }
-}
-
-impl Default for GameplayNoteskinAssets {
-    fn default() -> Self {
-        Self {
-            noteskin: std::array::from_fn(|_| None),
-            mine_noteskin: std::array::from_fn(|_| None),
-            receptor_noteskin: std::array::from_fn(|_| None),
-            tap_explosion_noteskin: std::array::from_fn(|_| None),
-        }
-    }
-}
-
-fn noteskin_effects_from_assets(
-    assets: &GameplayNoteskinAssets,
-    runtime_profiles: &[profile_data::Profile; MAX_PLAYERS],
-    num_players: usize,
-    cols_per_player: usize,
-) -> GameplayNoteskinEffects {
-    let mut effects = GameplayNoteskinEffects::default();
-    let cols = cols_per_player.min(deadsync_core::input::MAX_COLS);
-    for player in 0..num_players.min(MAX_PLAYERS) {
-        let receptor_ns = assets.receptor_noteskin[player]
-            .as_deref()
-            .or_else(|| assets.noteskin[player].as_deref());
-        if let Some(ns) = receptor_ns {
-            effects.set_receptor_glow_behavior(
-                player,
-                gameplay_receptor_glow_behavior(ns.receptor_glow_behavior),
-            );
-            for col in 0..cols {
-                for window in RECEPTOR_STEP_WINDOWS {
-                    effects.set_receptor_step_behavior(
-                        player,
-                        col,
-                        window,
-                        gameplay_receptor_step_behavior(
-                            ns.receptor_step_behavior_for_col(col, window),
-                        ),
-                    );
-                }
-            }
-        }
-
-        let tap_ns = if runtime_profiles[player].tap_explosion_noteskin_hidden() {
-            None
-        } else {
-            assets.tap_explosion_noteskin[player]
-                .as_deref()
-                .or_else(|| assets.noteskin[player].as_deref())
-        };
-        if let Some(ns) = tap_ns {
-            for col in 0..cols {
-                for window in TAP_EXPLOSION_WINDOWS {
-                    for bright in [false, true] {
-                        effects.set_tap_explosion_duration(
-                            player,
-                            col,
-                            window,
-                            bright,
-                            ns.tap_explosion_for_col_with_bright(col, window, bright)
-                                .map(deadsync_noteskin::TapExplosion::duration),
-                        );
-                    }
-                }
-            }
-        }
-
-        let mine_duration = assets.mine_noteskin[player]
-            .as_deref()
-            .or_else(|| assets.noteskin[player].as_deref())
-            .and_then(|ns| ns.mine_hit_explosion.as_ref())
-            .map_or(
-                MINE_EXPLOSION_DURATION,
-                deadsync_noteskin::TapExplosion::duration,
-            );
-        effects.set_mine_explosion_duration(player, mine_duration);
-    }
-    effects
-}
-
-#[inline(always)]
-const fn gameplay_tween(tween: TweenType) -> GameplayTween {
-    match tween {
-        TweenType::Linear => GameplayTween::Linear,
-        TweenType::Accelerate => GameplayTween::Accelerate,
-        TweenType::Decelerate => GameplayTween::Decelerate,
-        TweenType::Smooth => GameplayTween::Smooth,
-    }
-}
-
-#[inline(always)]
-const fn gameplay_receptor_glow_behavior(
-    behavior: ReceptorGlowBehavior,
-) -> GameplayReceptorGlowBehavior {
-    GameplayReceptorGlowBehavior {
-        press_duration: behavior.press_duration,
-        press_alpha_start: behavior.press_alpha_start,
-        press_alpha_end: behavior.press_alpha_end,
-        press_zoom_start: behavior.press_zoom_start,
-        press_zoom_end: behavior.press_zoom_end,
-        press_tween: gameplay_tween(behavior.press_tween),
-        lift_finishes_press: behavior.lift_finishes_press,
-        lift_interrupts_press: behavior.lift_interrupts_press,
-        lift_alpha_start: behavior.lift_alpha_start,
-        lift_zoom_start: behavior.lift_zoom_start,
-        duration: behavior.duration,
-        alpha_start: behavior.alpha_start,
-        alpha_end: behavior.alpha_end,
-        zoom_start: behavior.zoom_start,
-        zoom_end: behavior.zoom_end,
-        tween: gameplay_tween(behavior.tween),
-        blend_add: behavior.blend_add,
-    }
-}
-
-#[inline(always)]
-const fn gameplay_receptor_step_behavior(
-    behavior: ReceptorStepBehavior,
-) -> GameplayReceptorStepBehavior {
-    GameplayReceptorStepBehavior {
-        duration: behavior.duration,
-        zoom_start: behavior.zoom_start,
-        zoom_end: behavior.zoom_end,
-        tween: gameplay_tween(behavior.tween),
-        interrupts: behavior.interrupts,
-    }
-}
-
-pub const SMX_SENSOR_PANEL_COUNT: usize = 9;
-
-/// Renderer-neutral sensor values prepared by the shell for one SMX panel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SmxSensorPanelView {
-    pub threshold: u16,
-    pub value: Option<u16>,
-}
-
-/// Renderer-neutral sensor snapshot prepared by the shell for one SMX pad.
-///
-/// `fsr` is retained so the shell can interpret later SDK samples without
-/// retaining backend config types in the concrete theme state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SmxSensorPadView {
-    pub fsr: bool,
-    pub panels: [SmxSensorPanelView; SMX_SENSOR_PANEL_COUNT],
-}
+use deadsync_theme::views::{
+    GameplayBackgroundWarningView, GameplayDifficultyView, GameplayHud, GameplayHudMotion,
+    GameplayLifeView, GameplayScoreView, GameplaySongMeterView, GameplayStageBadgeView,
+};
+pub use deadsync_theme::views::{SMX_SENSOR_PANEL_COUNT, SmxSensorPadView, SmxSensorPanelView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GameplayStepStatsMode {
@@ -649,196 +370,47 @@ pub struct GameplayFrameScratch {
     lobby_hud_cache: lobby_hud::LobbyHudCache,
     lobby_hud_status_scratch: String,
     bpm_text: GameplayBpmTextPlan,
+    score_counters: [[ScoreCounterCache; 2]; MAX_PLAYERS],
     presentation_skeleton: GameplayPresentationSkeleton,
 }
 
-const LIFE_BOUNCE_S: f32 = 0.1;
-const LIFE_SMOOTH_S: f32 = 0.2;
-const LIFE_PERCENT_FADE_S: f32 = 1.0;
+use deadsync_assets::gameplay_presentation::life::{LifeMeterVisual, finite_nonnegative, visible_life};
+#[cfg(test)]
+use deadsync_assets::gameplay_presentation::life::{
+    LIFE_BOUNCE_S, LIFE_PERCENT_FADE_S, LIFE_SMOOTH_S, LifePercentVisual,
+};
 
-#[derive(Clone, Copy, Debug)]
-struct LifeMeterVisual {
-    from_life: f32,
-    target_life: f32,
-    tween_age: f32,
-    hot_age: f32,
-    is_hot: bool,
-    vertical_swoosh_alpha: f32,
-}
+pub type State = GameplayHost<GameplayLobbySession, GameplayPresentation>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct LifePercentVisual {
-    outer_w: f32,
-    inner_w: f32,
-    alpha: f32,
-}
-
-impl LifeMeterVisual {
-    fn new(life: f32, dead: bool) -> Self {
-        let target_life = visible_life(life, dead);
-        let is_hot = !dead && target_life >= 1.0;
-        Self {
-            from_life: target_life,
-            target_life,
-            tween_age: LIFE_SMOOTH_S,
-            hot_age: 0.0,
-            is_hot,
-            vertical_swoosh_alpha: 0.2,
-        }
-    }
-
-    fn update(&mut self, life: f32, dead: bool, delta_time: f32) {
-        let target_life = visible_life(life, dead);
-        let is_hot = !dead && target_life >= 1.0;
-        let delta_time = finite_nonnegative(delta_time);
-
-        if target_life != self.target_life {
-            self.from_life = self.target_life;
-            self.vertical_swoosh_alpha = if target_life > self.target_life || target_life >= 1.0 {
-                1.0
-            } else {
-                0.2
-            };
-            self.target_life = target_life;
-            self.tween_age = 0.0;
-        } else {
-            self.tween_age += delta_time;
-        }
-
-        if is_hot != self.is_hot {
-            self.is_hot = is_hot;
-            self.hot_age = 0.0;
-        } else {
-            self.hot_age += delta_time;
-        }
-    }
-
-    fn rendered_life(self, lifemeter_type: profile_data::LifeMeterType) -> f32 {
-        let (duration, progress) = match lifemeter_type {
-            profile_data::LifeMeterType::Surround => {
-                (LIFE_SMOOTH_S, smooth_life_p(self.tween_age / LIFE_SMOOTH_S))
-            }
-            profile_data::LifeMeterType::Standard | profile_data::LifeMeterType::Vertical => (
-                LIFE_BOUNCE_S,
-                deadlib_present::anim::bouncebegin_p(self.tween_age / LIFE_BOUNCE_S),
-            ),
-        };
-        if self.tween_age >= duration {
-            self.target_life
-        } else {
-            (self.target_life - self.from_life).mul_add(progress, self.from_life)
-        }
-    }
-
-    fn percent_visual(self) -> LifePercentVisual {
-        if !self.is_hot {
-            return LifePercentVisual {
-                outer_w: 44.0,
-                inner_w: 42.0,
-                alpha: 1.0,
-            };
-        }
-        let t = (self.hot_age / LIFE_PERCENT_FADE_S).clamp(0.0, 1.0);
-        LifePercentVisual {
-            outer_w: 52.0,
-            inner_w: 50.0,
-            alpha: 1.0 - t * t,
-        }
-    }
-}
-
-#[inline]
-const fn visible_life(life: f32, dead: bool) -> f32 {
-    if dead || !life.is_finite() {
-        0.0
-    } else {
-        life.clamp(0.0, 1.0)
-    }
-}
-
-#[inline]
-const fn finite_nonnegative(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
-}
-
-#[inline]
-fn smooth_life_p(value: f32) -> f32 {
-    let t = value.clamp(0.0, 1.0);
-    if t <= 0.5 {
-        2.0 * t * t
-    } else {
-        (2.0 * (1.0 - t)).mul_add(-(1.0 - t), 1.0)
-    }
-}
-
-/// Held physical inputs survive a song-requested ScreenGameplay reload.
-#[derive(Default)]
-pub struct SongLuaHeldInputs(Vec<(InputEvent, Option<deadsync_input::PhysicalInput>, f32)>);
-
-pub struct State {
-    pub gameplay: GameplayCoreState,
-    /// One initialized song VM owned by the screen, transferred from the load
-    /// worker. Its fixed pose bindings and render plan live until screen exit.
-    pub song_lua: Option<deadsync_song_lua::SongLuaLiveScene>,
-    song_lua_last_input: Option<InputEvent>,
-    song_lua_pending_inputs: Vec<(InputEvent, Option<deadsync_input::PhysicalInput>)>,
-    song_lua_held_inputs: SongLuaHeldInputs,
-    song_lua_output: deadsync_song_lua::SongLuaLiveOutput,
-    song_lua_out: Option<SongLuaOut>,
-    song_lua_ended: bool,
-    song_lua_draw_reload_pending: bool,
+pub struct GameplayPresentation {
+    #[cfg(feature = "test-support")]
+    pub(crate) arrow_tipsy_clock_inputs: [Option<f64>; MAX_PLAYERS],
     judgment_palettes: [deadsync_theme::color::JudgmentPalette; MAX_PLAYERS],
     /// Game-thread, song-lifetime identity for the fixed two HUD slots. Built
     /// during gameplay setup, read immutably thereafter, and dropped with the
     /// screen; there are no misses, eviction, synchronization, allocations, or
     /// per-frame maintenance.
     hud_snapshot: profile_data::GameplayHudSnapshot,
-    pub noteskin_assets: GameplayNoteskinAssets,
     pub density_graph: DensityGraphRenderState,
     pub step_stats_extra_resolved: [crate::step_stats_gifs::ResolvedStepStatsExtra; MAX_PLAYERS],
     pub song_full_title: Arc<str>,
     pub stage_intro_text: Arc<str>,
+    stage_round: Option<usize>,
     pub hide_song_intro: bool,
     pub replay_status_text: Option<Arc<str>>,
     pub course_display_info: Option<CourseDisplayInfo>,
     pub(crate) gameplay_stats_text: gameplay_stats::GameplayStatsTextPlan,
-    pub pack_group: Arc<str>,
+    pub(crate) pack_label: Arc<str>,
     pub pack_banner_path: Option<PathBuf>,
-    pub scorebox_profile_snapshot: [score_data::GameplayScoreboxProfileSnapshot; MAX_PLAYERS],
+    scorebox_visible: [bool; MAX_PLAYERS],
     pub scorebox_side_snapshot: [Option<score_data::CachedPlayerLeaderboardData>; MAX_PLAYERS],
-    rival_score_types: [Option<profile_data::MiniIndicatorScoreType>; MAX_PLAYERS],
-    missed_target_handled: [bool; MAX_PLAYERS],
     scorebox_plans: [gs_scorebox::GameplayScoreboxPlan; MAX_PLAYERS],
-    /// Whether an active scorebox still has an asynchronous leaderboard load
-    /// to poll. The game thread updates this two-entry reduction only when a
-    /// score snapshot changes; completed songs pay one boolean test per frame.
-    scorebox_refresh_pending: bool,
     itl_cmod_warning: [bool; MAX_PLAYERS],
     runtime_view: GameplayRuntimeView,
-    live_lobby_runtime: bool,
     lobby_hud_visibility: GameplayLobbyHudVisibility,
-    pub lobby_music_started: bool,
-    pub lobby_ready_p1: bool,
-    pub lobby_ready_p2: bool,
-    pub lobby_disconnect_hold_p1: Option<Instant>,
-    pub lobby_disconnect_hold_p2: Option<Instant>,
     step_stats_mode: GameplayStepStatsMode,
     pub(crate) song_banner_key: Option<Arc<str>>,
     pub(crate) pack_banner_key: Option<Arc<str>>,
-    /// Immutable song background texture identity resolved at screen entry.
-    /// `SongBgWithMovieViz` frames clone this handle instead of allocating a new
-    /// path string. There are no misses, growth, eviction, or gameplay-thread
-    /// destruction; the single optional entry is released with the screen.
-    song_background_key: Option<Arc<str>>,
-    pub(crate) notefield_model_cache: [RefCell<ModelMeshCache>; MAX_PLAYERS],
-    pub(crate) notefield_hold_mesh_scratch: [RefCell<HoldMeshScratch>; MAX_PLAYERS],
-    notefield_hold_emitters:
-        [RefCell<[deadsync_notefield::HoldEmitterState; MAX_COLS]>; MAX_PLAYERS],
-    pub(crate) notefield_capture_scratch: [RefCell<CapturedActorScratch>; MAX_PLAYERS],
     notefield_broken_run_lookup: [BrokenRunLookup; MAX_PLAYERS],
     notefield_stream_progress_lookup: [StreamProgressLookup; MAX_PLAYERS],
     /// Fixed song-lifetime width derived at screen entry from immutable noteskin
@@ -866,6 +438,9 @@ pub struct State {
     /// construction reads it without allocation, synchronization, misses,
     /// eviction, or maintenance beyond constant work per active player.
     life_meter_visuals: [LifeMeterVisual; MAX_PLAYERS],
+    /// The warning animation only advances while its player's low-life cue is active.
+    warning_seconds: [f32; MAX_PLAYERS],
+    hud: Option<GameplayHud<Actor>>,
     /// One song-static logical width for the Stage/Event label. The game thread
     /// warms it during the transition, reads it without synchronization during
     /// gameplay, and drops it with the screen. There is no growth or eviction;
@@ -879,44 +454,54 @@ pub struct State {
     /// live frames borrow text without formatting, invalidation, or growth.
     practice_timing_labels: [Box<[deadsync_notefield::TimingSegmentLabel]>; MAX_PLAYERS],
     sync_overlay_text_cache: RefCell<SyncOverlayTextCache>,
-    pub background_path_dirty: bool,
-    pub background_changes: Vec<SongBackgroundChange>,
-    /// Song-lifetime beat-to-seconds results parallel to `background_changes`.
-    /// Built exactly once at screen entry so video timing never walks the chart
-    /// timing map during a live frame. The two vectors have identical lengths
-    /// and are immutable until screen destruction.
-    background_change_start_seconds: Vec<f32>,
-    pub next_background_change_ix: usize,
-    /// Song-lifetime layer-2 timeline compiled at screen entry and owned by the
-    /// gameplay thread. Capacity is exact and immutable; steady frames advance
-    /// the adjacent cursor without misses, growth, pruning, or allocation.
-    /// Backward seeks walk only crossed events. Storage is freed with the
-    /// screen.
-    song_layer2_events: Vec<SongLayer2Event>,
-    next_song_layer2_event_ix: Cell<usize>,
-    pub current_background_path: Option<PathBuf>,
-    pub current_background_key: Option<Arc<str>>,
-    pub background_allow_video: bool,
-    pub background_texture_key: Arc<str>,
-    pub previous_background_texture_key: Option<Arc<str>>,
-    /// Screen-owned compiled transition state. Names are parsed when the shell
-    /// changes the background; gameplay frames perform no lookup or allocation.
-    /// Expiry saturates to one comparison and rewinds can reactivate it. There
-    /// is no eviction or growth, and destruction happens with the screen.
-    background_transition: Option<BackgroundTransition>,
-    background_transition_expired: Cell<bool>,
-    background_transition_start_time: f32,
-    pub song_media: deadsync_song_lua::playback::SongMedia,
+    pub background: GameplayBackground,
     smx_sensor_views: [Option<SmxSensorPadView>; 2],
     pub heart_rate_view: HeartRateView,
     heart_rate_generation: (u64, u64),
     pub(crate) heart_rate_text: heart_rate::HeartRateTextPlan,
     // Time banked toward the next shell-owned sensor refresh. Seeded to fire on
     // the first frame.
-    smx_sensor_refresh_accum: f32,
     pub frame_scratch: Option<Box<GameplayFrameScratch>>,
-    pub song_scratch: Option<Box<deadsync_song_lua::playback::FrameScratch>>,
-    actor_resources: ActorResourceArena,
+}
+
+/// Read-only access shared by gameplay rendering and screen prewarm.
+pub trait GameplayScreenView: Deref<Target = ActiveGameplayStage> {
+    fn presentation(&self) -> &GameplayPresentation;
+    fn lobby(&self) -> &GameplayLobbySession;
+}
+
+struct GameplayPresenter<'a> {
+    stage: &'a ActiveGameplayStage,
+    lobby: &'a GameplayLobbySession,
+    presentation: &'a GameplayPresentation,
+}
+
+impl Deref for GameplayPresenter<'_> {
+    type Target = ActiveGameplayStage;
+
+    fn deref(&self) -> &Self::Target {
+        self.stage
+    }
+}
+
+impl GameplayScreenView for GameplayPresenter<'_> {
+    fn presentation(&self) -> &GameplayPresentation {
+        self.presentation
+    }
+
+    fn lobby(&self) -> &GameplayLobbySession {
+        self.lobby
+    }
+}
+
+impl GameplayScreenView for State {
+    fn presentation(&self) -> &GameplayPresentation {
+        &self.presentation
+    }
+
+    fn lobby(&self) -> &GameplayLobbySession {
+        &self.lobby_session
+    }
 }
 
 const STATIC_FILTER: usize = 0;
@@ -980,227 +565,149 @@ impl GameplayPresentationSkeleton {
     }
 }
 
-impl State {
-    /// Transfer authored callbacks from the loading worker to the gameplay screen.
-    pub fn attach_song_lua(&mut self, mut scene: deadsync_song_lua::SongLuaLiveScene) -> Result<(), String> {
-        scene.write_visuals(&mut self.gameplay.mods.song_lua_visuals)?;
-        scene.prepare_gameplay_player_options(&mut self.gameplay)
-            .map_err(|error| error.to_string())?;
-        // Simply Love's Player metric is -1; Player.cpp compares it unsigned.
-        scene.install_note_field_tap_callback(&mut self.gameplay, u32::MAX)
-            .map_err(|error| error.to_string())?;
-        scene.install_tap_row_judgment_callback(&mut self.gameplay)
-            .map_err(|error| error.to_string())?;
-        scene.install_step_callback(&mut self.gameplay)
-            .map_err(|error| error.to_string())?;
-        scene.install_hold_judgment_callback(&mut self.gameplay)
-            .map_err(|error| error.to_string())?;
-        scene.install_avoided_mine_judgment_callback(&mut self.gameplay)
-            .map_err(|error| error.to_string())?;
-        if let Some(scratch) = &mut self.song_scratch { scratch.enable_dynamic_scene(); }
-        self.song_lua_output = scene.take_startup_output();
-        if !self.song_lua_output.errors.is_empty() {
-            self.gameplay.mods.song_lua_compile_succeeded = false;
-        }
-        scene.apply_output_player_writes(&self.song_lua_output, &mut self.gameplay);
-        self.song_lua = Some(scene);
-        Ok(())
-    }
+#[must_use]
+pub fn from_gameplay(
+    gameplay: GameplayCoreState,
+    noteskin_assets: GameplayNoteskinAssets,
+) -> State {
+    present_stage(
+        PreparedGameplayStage::from_gameplay(gameplay, noteskin_assets),
+        Arc::from("EVENT"),
+        None,
+        None,
+        None,
+        GameplayInitView::default(),
+    )
+}
 
-    fn end_song_lua(&mut self) -> Result<(), String> {
-        if self.song_lua_ended { return Ok(()); }
-        let Some(scene) = &mut self.song_lua else { return Ok(()); };
-        // ScreenGameplay saves final accounting when leaving the screen,
-        // after normal Player updates have finished the out transition.
-        if self.gameplay.progress.stage.song_completed_naturally
-            && self.gameplay.current_music_time_ns() >= self.gameplay.music_end_time_ns()
-        {
-            self.gameplay.finalize_completed_mines();
-        }
-        let output = scene.end().map_err(|error| error.to_string())?;
-        scene.apply_output_player_writes(&output, &mut self.gameplay);
-        self.song_lua_output.append(output);
-        self.song_lua_ended = true;
-        self.gameplay.note_field_tap_callback = None;
-        self.gameplay.tap_row_judgment_callback = None;
-        self.gameplay.hold_judgment_callback = None;
-        self.gameplay.avoided_mine_judgment_callback = None;
-        self.gameplay.chart_runtime.mine_scan.pending_avoided_mine_judgments.clear();
-        Ok(())
-    }
+pub fn present_stage(
+    mut prepared: PreparedGameplayStage,
+    stage_intro_text: Arc<str>,
+    replay_status_text: Option<Arc<str>>,
+    course_display_info: Option<CourseDisplayInfo>,
+    course_banner_path: Option<PathBuf>,
+    init_view: GameplayInitView,
+) -> State {
+    prepared.configure_density_graph(crate::step_stats::density_graph_layout);
+    let (stage, assets) = prepared.into_parts();
+    from_stage(
+        stage,
+        assets,
+        stage_intro_text,
+        replay_status_text,
+        course_display_info,
+        course_banner_path,
+        init_view,
+    )
+}
 
-    /// The shell drains sounds and requests once after each gameplay frame.
-    /// Broadcast listeners have already run in the retained Lua scene.
-    pub fn take_song_lua_output(&mut self) -> deadsync_song_lua::SongLuaLiveOutput {
-        if !self.song_lua_output.errors.is_empty() {
-            self.gameplay.mods.song_lua_compile_succeeded = false;
-        }
-        std::mem::take(&mut self.song_lua_output)
+pub fn from_stage(
+    stage: ActiveGameplayStage,
+    assets: GameplayStageAssets,
+    stage_intro_text: Arc<str>,
+    replay_status_text: Option<Arc<str>>,
+    course_display_info: Option<CourseDisplayInfo>,
+    course_banner_path: Option<PathBuf>,
+    init_view: GameplayInitView,
+) -> State {
+    let pack_group = assets.score_pack_group(
+        course_display_info.as_ref().map(|course| &course.name),
+    );
+    let runtime = &init_view.runtime;
+    let lobby_session = GameplayLobbySession::new(
+        Default::default(),
+        runtime.joined,
+        runtime.player_side,
+    );
+    let presentation = GameplayPresentation::from_stage(
+        &stage,
+        assets,
+        stage_intro_text,
+        replay_status_text,
+        course_display_info,
+        course_banner_path,
+        init_view,
+    );
+    State {
+        stage,
+        lobby_session,
+        pack_group,
+        score_refresh: Default::default(),
+        presentation,
+    }
+}
+
+impl GameplayPresentation {
+    /// Borrow the life animation cache for a game-owned update.
+    pub fn life_meter_update(&mut self) -> impl FnOnce(&GameplayCoreState, f32) + '_ {
+        let visuals = &mut self.life_meter_visuals;
+        let warning = self
+            .hud
+            .as_ref()
+            .map(|hud| (hud.danger_threshold, &mut self.warning_seconds));
+        move |game, delta| update_life_meter_visuals(game, visuals, warning, delta)
     }
 
     #[cfg(feature = "test-support")]
-    pub fn song_lua_draw_frames(&self) -> &[deadsync_song_lua::SongLuaDrawFrame] {
-        &self.song_lua_output.draw_frames
+    pub fn set_notefield_tipsy_clock_inputs(&mut self, tipsy: [Option<f64>; MAX_PLAYERS]) {
+        assert!(
+            tipsy.iter().flatten().all(|time| time.is_finite() && *time >= 0.0),
+            "native ArrowEffects clocks must be finite and nonnegative"
+        );
+        self.arrow_tipsy_clock_inputs = tipsy;
     }
 
-    fn advance_song_lua(&mut self, delta: f32, uptime_seconds: Option<f64>, effects: &mut Vec<ThemeEffect>) -> Result<(), String> {
-        let Some(scene) = &mut self.song_lua else { return Ok(()); };
-        scene.apply_pending_player_writes(&mut self.gameplay);
-        let mut frame = deadsync_song_lua::SongLuaLiveFrame::from_gameplay(&self.gameplay, delta);
-        frame.uptime_seconds = uptime_seconds;
-        let outro_before_actors = frame.gameplay_outro;
-        let output = scene.update(frame).map_err(|error| error.to_string())?;
-        scene.apply_output_player_writes(&output, &mut self.gameplay);
-        scene.prepare_gameplay_player_options(&mut self.gameplay)
-            .map_err(|error| error.to_string())?;
-        // Native ScreenGameplay checks failure after updating its actor tree.
-        // Lua can drain life during this update, after the core's earlier check.
-        if !outro_before_actors && self.gameplay.finish_gameplay_if_ready(false).is_some() {
-            scene.note_gameplay_outro_after_actors();
-        }
-        let request = output.request.as_ref().or(self.song_lua_output.request.as_ref());
-        if matches!(request, Some(deadsync_song_lua::SongLuaLiveRequest::Transition(message)) if message == "SM_DoNextScreen")
-            && self.song_lua_out.is_none()
-        {
-            self.gameplay.progress.stage.song_completed_naturally = true;
-            self.song_lua_out = Some(SongLuaOut { phase: 0, left: TRANSITION_OUT_DELAY });
-        }
-        if self.song_lua_draw_reload_pending
-            || matches!(request, Some(deadsync_song_lua::SongLuaLiveRequest::NewScreen(screen)) if screen == "ScreenGameplay") {
-            effects.push(ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::ReloadSongLua));
-            self.song_lua_draw_reload_pending = false;
-        }
-        // Entry events precede the first real update and must reach the shell
-        // exactly once. The shell drains this buffer every frame.
-        self.song_lua_output.append(output);
-        scene.write_visuals(&mut self.gameplay.mods.song_lua_visuals)?;
-        // ScreenGameplay owns a separate Failed transition. Its completion
-        // can pop the screen while an authored Out transition is still active.
-        let failed_out = scene.outro_off_dispatched() && scene.failed_outro()
-            && self.song_lua_out.as_ref().is_some_and(|out| out.phase != 2);
-        if scene.outro_off_dispatched() && (self.song_lua_out.is_none() || failed_out) {
-            // ScreenGameplay handles LeaveGameplay after its actor Update.
-            // The newly started Transition receives its first delta next frame.
-            self.song_lua_out = Some(if scene.failed_outro() {
-                // The fallback ScreenGameplay failed actor is _blank. Native
-                // Transition dispatches completion on its following update.
-                SongLuaOut { phase: 2, left: 0.0 }
-            } else {
-                SongLuaOut { phase: 0, left: TRANSITION_OUT_DELAY }
-            });
-        } else if self.song_lua_out.as_mut().is_some_and(|out| out.advance(delta)) {
-            let target = scene.next_screen_name().map_err(|error| error.to_string())?;
-            let destination = song_lua_transition_screen(target.as_deref())?;
-            self.end_song_lua()?;
-            if destination == crate::screens::SimplyLoveScreen::Gameplay {
-                effects.push(ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::ReloadSongLua));
-            } else {
-                effects.push(ThemeEffect::NavigateNoFade(destination));
-            }
-        }
-        Ok(())
+    pub fn set_itl_cmod_warning(&mut self, warnings: [bool; MAX_PLAYERS]) {
+        self.itl_cmod_warning = warnings;
     }
 
-    fn draw_song_lua(&mut self) -> Result<(), String> {
-        if self.song_lua_ended { return Ok(()); }
-        let Some(scene) = &mut self.song_lua else { return Ok(()); };
-        if !scene.has_custom_draw().map_err(|error| error.to_string())? { return Ok(()); }
-        let output = scene.draw().map_err(|error| error.to_string())?;
-        scene.apply_output_player_writes(&output, &mut self.gameplay);
-        scene.prepare_gameplay_player_options(&mut self.gameplay)
-            .map_err(|error| error.to_string())?;
-        match output.request.as_ref() {
-            Some(deadsync_song_lua::SongLuaLiveRequest::Transition(message))
-                if message == "SM_DoNextScreen" && self.song_lua_out.is_none() => {
-                    self.gameplay.progress.stage.song_completed_naturally = true;
-                    self.song_lua_out = Some(SongLuaOut { phase: 0, left: TRANSITION_OUT_DELAY });
-                }
-            Some(deadsync_song_lua::SongLuaLiveRequest::NewScreen(screen)) if screen == "ScreenGameplay" => {
-                // Draw follows ScreenManager::Update: its delayed screen load
-                // is processed after the next update, not during this draw.
-                self.song_lua_draw_reload_pending = true;
-            }
-            _ => {}
-        }
-        self.song_lua_output.append(output);
-        scene.write_visuals(&mut self.gameplay.mods.song_lua_visuals)
+    pub(crate) fn set_practice_timing_labels(
+        &mut self,
+        labels: [Box<[deadsync_notefield::TimingSegmentLabel]>; MAX_PLAYERS],
+    ) {
+        self.practice_timing_labels = labels;
     }
 
-    pub const fn machine_font(&self) -> deadsync_config::theme::MachineFont {
-        self.runtime_view.policy.machine_font
-    }
-
-    #[inline(always)]
-    pub fn judgment_palette(&self, player: usize) -> deadsync_theme::color::JudgmentPalette {
-        self.judgment_palettes[player.min(MAX_PLAYERS - 1)]
-    }
-
-    /// Song-lifetime ITL warning state prepared by the shell on gameplay entry.
-    /// Live score polling reuses this snapshot instead of re-reading profile or
-    /// song-catalog runtime state every frame.
-    #[inline(always)]
-    pub const fn itl_cmod_warning_snapshot(&self) -> [bool; MAX_PLAYERS] {
-        self.itl_cmod_warning
-    }
-
-    #[must_use]
-    pub fn from_gameplay(
-        gameplay: GameplayCoreState,
-        noteskin_assets: GameplayNoteskinAssets,
-    ) -> Self {
-        let GameplayInitView {
-            runtime,
-            hud,
-            judgment_palettes,
-            scores,
-            background_changes,
-        } = GameplayInitView::default();
-        Self::from_gameplay_with_screen_data(
-            gameplay,
-            noteskin_assets,
-            Vec::new(),
-            background_changes,
-            Arc::from("EVENT"),
-            None,
-            None,
-            Arc::from(""),
-            None,
-            scores.scorebox_profiles,
-            scores.scorebox_snapshots,
-            scores.rival_score_types,
-            runtime,
-            hud,
-            judgment_palettes,
-        )
-    }
-
-    fn from_gameplay_with_screen_data(
-        mut gameplay: GameplayCoreState,
-        noteskin_assets: GameplayNoteskinAssets,
-        song_lua_sound_paths: Vec<PathBuf>,
-        background_changes: Vec<SongBackgroundChange>,
+    /// Prepare the HUD for a stage supplied by the game host.
+    pub fn from_stage(
+        stage: &ActiveGameplayStage,
+        assets: GameplayStageAssets,
         stage_intro_text: Arc<str>,
         replay_status_text: Option<Arc<str>>,
         course_display_info: Option<CourseDisplayInfo>,
-        pack_group: Arc<str>,
-        pack_banner_path: Option<PathBuf>,
-        scorebox_profile_snapshot: [score_data::GameplayScoreboxProfileSnapshot; MAX_PLAYERS],
-        scorebox_side_snapshot: [Option<score_data::CachedPlayerLeaderboardData>; MAX_PLAYERS],
-        rival_score_types: [Option<profile_data::MiniIndicatorScoreType>; MAX_PLAYERS],
-        runtime_view: GameplayRuntimeView,
-        hud_snapshot: profile_data::GameplayHudSnapshot,
-        judgment_palettes: [deadsync_theme::color::JudgmentPalette; MAX_PLAYERS],
+        course_banner_path: Option<PathBuf>,
+        init_view: GameplayInitView,
     ) -> Self {
-        // Simply Love overrides MusicFadeOutSeconds; OutTransitionLength is
-        // inherited from the native fallback metrics.
-        gameplay.set_music_end_fade_timing(0.25, 5.0);
-        let density_graph = DensityGraphRenderState::from_gameplay(&gameplay);
+        let GameplayStageAssets {
+            hide_song_intro,
+            pack_group,
+            pack_banner_path,
+        } = assets;
+        let pack_label = course_display_info
+            .as_ref()
+            .map_or(pack_group, |course| Arc::clone(&course.name));
+        let pack_banner_path = if course_display_info.is_some() {
+            course_banner_path
+        } else {
+            pack_banner_path
+        };
+        let GameplayInitView {
+            runtime: runtime_view,
+            hud: hud_snapshot,
+            judgment_palettes,
+            scores,
+        } = init_view;
+        let gameplay = &stage.gameplay;
+        let noteskin_assets = &stage.noteskin_assets;
+        let scorebox_visible = scores.scorebox_visible;
+        let scorebox_side_snapshot = scores.scorebox_snapshots;
+        let density_graph = DensityGraphRenderState::from_gameplay(gameplay);
         let step_stats_profiles =
             std::array::from_fn(|player| gameplay.profiles()[player].0.clone());
         let step_stats_extra_resolved =
             step_stats_gifs::resolve_random_extras(&step_stats_profiles);
         let gameplay_stats_text = gameplay_stats::GameplayStatsTextPlan::from_gameplay(
-            &gameplay,
+            gameplay,
             course_display_info.is_some(),
         );
         let notefield_judgment_assets = std::array::from_fn(|player| {
@@ -1218,16 +725,11 @@ impl State {
         let scorebox_plans = std::array::from_fn(|side| {
             gs_scorebox::GameplayScoreboxPlan::new_with_palette(
                 scorebox_side_snapshot[side].as_ref(),
-                &scorebox_profile_snapshot[side],
+                scorebox_visible[side],
                 runtime_view.policy.scorebox_pane_filter,
                 judgment_palettes[side],
             )
         });
-        let scorebox_refresh_pending = scorebox_refresh_pending_from(
-            &scorebox_profile_snapshot,
-            &scorebox_side_snapshot,
-            &rival_score_types,
-        );
         let song = gameplay.song();
         let song_full_title: Arc<str> =
             Arc::from(song.display_full_title(runtime_view.policy.translated_titles));
@@ -1238,32 +740,15 @@ impl State {
         let pack_banner_key = pack_banner_path
             .as_deref()
             .map(deadlib_assets::media_path_key);
-        let song_background_key = song
-            .background_path
-            .as_deref()
-            .map(deadlib_assets::media_path_key);
-        let notefield_model_cache =
-            notefield_model_cache_from_assets(&noteskin_assets, gameplay.num_players());
-        let notefield_hold_mesh_scratch = std::array::from_fn(|player| {
-            let columns = usize::from(player < gameplay.num_players()) * gameplay.cols_per_player();
-            RefCell::new(HoldMeshScratch::with_columns(columns))
-        });
-        let notefield_capture_scratch = std::array::from_fn(|player| {
-            let active = player < gameplay.num_players();
-            RefCell::new(CapturedActorScratch::with_capacities(
-                usize::from(active) * NOTEFIELD_ACTOR_SCRATCH_CAPACITY,
-                usize::from(active) * NOTEFIELD_HUD_ACTOR_SCRATCH_CAPACITY,
-            ))
-        });
         let notefield_broken_run_lookup = std::array::from_fn(|player| {
             BrokenRunLookup::new(gameplay.measure_counter_segments(player))
         });
         let notefield_stream_progress_lookup = std::array::from_fn(|player| {
             StreamProgressLookup::new(gameplay.mini_indicator_stream_segments(player))
         });
-        let notefield_widths = gameplay_notefield_widths(&gameplay, &noteskin_assets);
+        let notefield_widths = gameplay_notefield_widths(gameplay, noteskin_assets);
         let display_mods_text =
-            std::array::from_fn(|player| notefield::preferred_mods_text(&gameplay, player));
+            std::array::from_fn(|player| notefield::preferred_mods_text(gameplay, player));
         let rate_text = cached_rate_text(gameplay.music_rate());
         let bpm_text = GameplayBpmTextPlan::new(
             display_bpm(gameplay.current_bpm_display(), gameplay.music_rate()),
@@ -1274,11 +759,9 @@ impl State {
             let player = &gameplay.players()[player];
             LifeMeterVisual::new(player.life, player.is_failing || player.life <= 0.0)
         });
-        let actor_resources = ActorResourceArena::default();
-        notefield::prewarm_actor_resources(
-            &actor_resources,
-            &noteskin_assets,
-            &step_stats_profiles,
+        notefield::prewarm_hud_actor_resources(
+            stage.actor_resources(),
+            step_stats_profiles.each_ref(),
             gameplay.num_players(),
         );
         for assets in notefield_judgment_assets
@@ -1287,81 +770,44 @@ impl State {
         {
             assets.prewarm();
         }
-        let background_transition_start_time = gameplay.current_music_time_display();
-        let next_background_change_ix = background_changes
-            .iter()
-            .take_while(|change| change.start_beat <= gameplay.current_beat())
-            .count();
-        let background_change_start_seconds = background_changes
-            .iter()
-            .map(|change| gameplay.music_time_for_beat(change.start_beat))
-            .collect();
-        let song_layer2_events = build_song_layer2_events(&gameplay);
-        let next_song_layer2_event_ix = song_layer2_events
-            .partition_point(|event| event.start_second <= gameplay.current_music_time_display());
-        let song_scratch = Box::new(deadsync_song_lua::playback::FrameScratch::new(&gameplay));
         let frame_scratch = GameplayFrameScratch {
             lobby_hud_cache: lobby_hud::LobbyHudCache::default(),
             lobby_hud_status_scratch: String::with_capacity(128),
             bpm_text,
+            score_counters: Default::default(),
             presentation_skeleton: GameplayPresentationSkeleton::default(),
         };
-        let song_media =
-            deadsync_song_lua::playback::SongMedia::new(&gameplay, song_lua_sound_paths);
         let step_stats_mode = gameplay_step_stats_mode(
             hud_snapshot.play_style,
             gameplay.num_cols(),
             !step_stats_profiles[0].step_statistics.is_empty(),
             !step_stats_profiles[1].step_statistics.is_empty(),
         );
-        let state = Self {
-            gameplay,
-            song_lua: None,
-            song_lua_last_input: None,
-            song_lua_pending_inputs: Vec::new(),
-            song_lua_held_inputs: SongLuaHeldInputs::default(),
-            song_lua_output: deadsync_song_lua::SongLuaLiveOutput::default(),
-            song_lua_out: None,
-            song_lua_ended: false,
-            song_lua_draw_reload_pending: false,
+        Self {
+            #[cfg(feature = "test-support")]
+            arrow_tipsy_clock_inputs: [None; MAX_PLAYERS],
             judgment_palettes,
             hud_snapshot,
-            noteskin_assets,
             density_graph,
             step_stats_extra_resolved,
             song_full_title,
             stage_intro_text,
-            hide_song_intro: false,
+            stage_round: None,
+            hide_song_intro,
             replay_status_text,
             course_display_info,
             gameplay_stats_text,
-            pack_group,
+            pack_label,
             pack_banner_path,
-            scorebox_profile_snapshot,
+            scorebox_visible,
             scorebox_side_snapshot,
-            rival_score_types,
-            missed_target_handled: [false; MAX_PLAYERS],
             scorebox_plans,
-            scorebox_refresh_pending,
             itl_cmod_warning: [false; MAX_PLAYERS],
-            live_lobby_runtime: runtime_view.lobby.snapshot.joined_lobby.is_some(),
             lobby_hud_visibility: GameplayLobbyHudVisibility::default(),
             runtime_view,
-            lobby_music_started: false,
-            lobby_ready_p1: false,
-            lobby_ready_p2: false,
-            lobby_disconnect_hold_p1: None,
-            lobby_disconnect_hold_p2: None,
             step_stats_mode,
             song_banner_key,
             pack_banner_key,
-            song_background_key,
-            notefield_model_cache,
-            notefield_hold_mesh_scratch,
-            notefield_hold_emitters: std::array::from_fn(|_| {
-                RefCell::new([deadsync_notefield::HoldEmitterState::default(); MAX_COLS])
-            }),
-            notefield_capture_scratch,
             notefield_broken_run_lookup,
             notefield_stream_progress_lookup,
             notefield_widths,
@@ -1369,37 +815,21 @@ impl State {
             rate_text,
             life_percent_text,
             life_meter_visuals,
+            warning_seconds: [0.0; MAX_PLAYERS],
+            hud: None,
             intro_text_width: Cell::new(None),
             notefield_judgment_assets,
             notefield_combo_assets,
             notefield_plans,
             practice_timing_labels: std::array::from_fn(|_| Box::default()),
             sync_overlay_text_cache: RefCell::new(SyncOverlayTextCache::default()),
-            background_path_dirty: true,
-            background_changes,
-            background_change_start_seconds,
-            next_background_change_ix,
-            song_layer2_events,
-            next_song_layer2_event_ix: Cell::new(next_song_layer2_event_ix),
-            current_background_path: None,
-            current_background_key: None,
-            background_allow_video: false,
-            background_texture_key: Arc::from("__black"),
-            previous_background_texture_key: None,
-            background_transition: None,
-            background_transition_expired: Cell::new(false),
-            background_transition_start_time,
-            song_media,
+            background: GameplayBackground::new(stage),
             smx_sensor_views: [None, None],
             heart_rate_view: HeartRateView::default(),
             heart_rate_generation: (u64::MAX, u64::MAX),
             heart_rate_text: heart_rate::HeartRateTextPlan::default(),
-            smx_sensor_refresh_accum: SMX_SENSOR_REFRESH_INTERVAL,
             frame_scratch: Some(Box::new(frame_scratch)),
-            song_scratch: Some(song_scratch),
-            actor_resources,
-        };
-        state
+        }
     }
 
     #[inline(always)]
@@ -1418,37 +848,64 @@ impl State {
         &self.notefield_plans[player_idx]
     }
 
-    pub(crate) fn set_practice_timing_labels(
+    pub fn compose_frame(
         &mut self,
-        labels: [Box<[deadsync_notefield::TimingSegmentLabel]>; MAX_PLAYERS],
-    ) {
-        self.practice_timing_labels = labels;
+        stage: &ActiveGameplayStage,
+        lobby: &GameplayLobbySession,
+        song: &mut deadsync_song_lua::playback::FrameScratch,
+        actors: &mut Vec<Actor>,
+        context: FramePresentationContext<
+            '_,
+            ActorViewOverride,
+            crate::views::SimplyLoveVisualPolicyView,
+        >,
+        song_content: SongFrameContent,
+    ) -> deadsync_song_lua::playback::GameplayActorSegments {
+        let mut presentation = self.frame_scratch.take().expect("theme frame scratch");
+        let segments = compose_stage_frame(
+            actors,
+            stage,
+            &GameplayPresenter {
+                stage,
+                lobby,
+                presentation: self,
+            },
+            GameplayFrameBuffers {
+                song,
+                presentation: &mut presentation,
+            },
+            context,
+            song_content,
+        );
+        self.frame_scratch = Some(presentation);
+        segments
     }
 
-    /// Borrows this frame's offscreen passes in song-layer dependency order.
-    pub fn song_frame(&self) -> &deadsync_song_lua::playback::FrameScratch {
-        self.song_scratch
-            .as_deref()
-            .expect("song frame restored after composition")
+    pub const fn machine_font(&self) -> deadsync_config::theme::MachineFont {
+        self.runtime_view.policy.machine_font
     }
 
-    pub fn render_targets(&self) -> &[deadlib_present::actors::RenderTarget] {
-        self.song_scratch
-            .as_ref()
-            .map_or(&[], |scratch| scratch.render_targets())
+    pub fn set_hud(&mut self, hud: GameplayHud<Actor>) {
+        for plan in &mut self.notefield_plans {
+            plan.install_feedback(hud.field_feedback, hud.default_tap_atlas, hud.default_hold_atlas);
+        }
+        self.hud = Some(hud);
+        if let Some(scratch) = &mut self.frame_scratch {
+            // A replacement HUD also replaces fragments retained during prewarm.
+            scratch.presentation_skeleton.initialized = false;
+        }
     }
 
-    #[inline(always)]
-    pub const fn actor_resources(&self) -> &ActorResourceArena {
-        &self.actor_resources
+    pub const fn has_hud(&self) -> bool {
+        self.hud.is_some()
     }
 
-    #[inline(always)]
-    pub fn active_background_start_sec(&self) -> Option<f32> {
-        active_background_start_sec(
-            &self.background_change_start_seconds,
-            self.next_background_change_ix,
-        )
+    pub fn prewarm_combo_milestones(&self, visual_policy: crate::views::SimplyLoveVisualPolicyView) {
+        self.notefield_combo_assets.prewarm(&visual_policy.assets.effects);
+    }
+
+    pub fn judgment_palette(&self, player: usize) -> deadsync_theme::color::JudgmentPalette {
+        self.judgment_palettes[player.min(MAX_PLAYERS - 1)]
     }
 
     #[inline(always)]
@@ -1458,48 +915,239 @@ impl State {
             .copied()
             .unwrap_or(DEFAULT_NOTEFIELD_WIDTH)
     }
+}
 
-    pub fn twitch_chat_layout(&self) -> super::components::shared::twitch_chat::GameplayLayout {
-        let style = self.hud_snapshot.play_style;
-        let p2 = self.hud_snapshot.player_side == profile_data::PlayerSide::P2;
-        let centered = style.is_double() || self.runtime_view.policy.center_single_notefield;
-        let sign = if p2 { 1.0 } else { -1.0 };
-        let w = screen_width();
-        let center = w * 0.5
-            + if centered {
-                0.0
-            } else {
-                sign * w.clamp(640.0, 854.0) * 0.25
-            }
-            + sign * self.profiles()[0].note_field_offset_x.clamp(0, 50) as f32;
-        let half_width = self.notefield_width(0) * self.field_zoom_for_player(0) * 0.5;
-        super::components::shared::twitch_chat::GameplayLayout {
-            two_players: self.num_players() > 1,
-            p2,
-            centered,
-            field_left: center - half_width,
-            field_right: center + half_width,
-            statistics: self.step_stats_mode != GameplayStepStatsMode::Hidden,
+pub fn compose_frame(
+    state: &mut State,
+    actors: &mut Vec<Actor>,
+    context: FramePresentationContext<
+        '_,
+        ActorViewOverride,
+        crate::views::SimplyLoveVisualPolicyView,
+    >,
+    song_content: SongFrameContent,
+) -> deadsync_song_lua::playback::GameplayActorSegments {
+    state.compose_gameplay_frame(actors, context, song_content)
+}
+
+impl GameplayStagePresenter<GameplayLobbySession> for GameplayPresentation {
+    type View = ActorViewOverride;
+    type Policy = crate::views::SimplyLoveVisualPolicyView;
+
+    fn compose_stage_frame(
+        &mut self,
+        stage: &ActiveGameplayStage,
+        lobby: &GameplayLobbySession,
+        song: &mut deadsync_song_lua::playback::FrameScratch,
+        actors: &mut Vec<Actor>,
+        context: FramePresentationContext<'_, Self::View, Self::Policy>,
+        content: SongFrameContent,
+    ) -> deadsync_song_lua::playback::GameplayActorSegments {
+        self.compose_frame(stage, lobby, song, actors, context, content)
+    }
+
+    fn append_song_lua_exit(&self, actors: &mut Vec<Actor>, fade_progress: f32) {
+        push_song_lua_fade(actors, fade_progress);
+    }
+}
+
+impl deadsync_theme::views::GameplayLivePresentation<GameplayCoreState> for GameplayPresentation {
+    fn update_gameplay_visuals(&mut self, game: &GameplayCoreState, delta_time: f32) {
+        self.life_meter_update()(game, delta_time);
+    }
+
+    fn sync_leaderboards(&mut self, updates: [Option<score_data::CachedPlayerLeaderboardData>; MAX_PLAYERS]) {
+        GameplayPresentation::sync_scoreboxes(self, updates);
+    }
+
+    fn sync_itl_cmod_warning(&mut self, warnings: [bool; MAX_PLAYERS]) {
+        self.set_itl_cmod_warning(warnings);
+    }
+
+    fn toggle_lobby_hud(&mut self) {
+        self.lobby_hud_visibility.toggle();
+    }
+
+    fn sync_smx_sensors(&mut self, views: [Option<SmxSensorPadView>; MAX_PLAYERS]) {
+        self.smx_sensor_views = views;
+    }
+
+    fn sync_heart_rate(&mut self, generation: (u64, u64), view: HeartRateView) {
+        self.heart_rate_text.sync(view);
+        self.heart_rate_view = view;
+        self.heart_rate_generation = generation;
+    }
+}
+
+pub fn twitch_chat_layout(state: &impl GameplayScreenView) -> deadsync_theme::views::GameplayChatLayout {
+    let style = state.presentation().hud_snapshot.play_style;
+    let p2 = state.presentation().hud_snapshot.player_side == profile_data::PlayerSide::P2;
+    let centered = style.is_double() || state.presentation().runtime_view.policy.center_single_notefield;
+    let sign = if p2 { 1.0 } else { -1.0 };
+    let w = screen_width();
+    let center = w * 0.5
+        + if centered {
+            0.0
+        } else {
+            sign * w.clamp(640.0, 854.0) * 0.25
+        }
+        + sign * state.profiles()[0].note_field_offset_x.clamp(0, 50) as f32;
+    let half_width = state.presentation().notefield_width(0) * state.field_zoom_for_player(0) * 0.5;
+    deadsync_theme::views::GameplayChatLayout {
+        two_players: state.num_players() > 1,
+        p2,
+        centered,
+        field_left: center - half_width,
+        field_right: center + half_width,
+        statistics: state.presentation().step_stats_mode != GameplayStepStatsMode::Hidden,
+    }
+}
+
+impl GameplayFramePresenter for GameplayPresenter<'_> {
+    type Profile = GameplayProfile;
+    type Slot = noteskin::SpriteSlot;
+    type View = ActorViewOverride;
+    type Policy = crate::views::SimplyLoveVisualPolicyView;
+    type Scratch = Box<GameplayFrameScratch>;
+
+    fn draw_layers<'a>(
+        &'a self,
+        scratch: &'a mut Self::Scratch,
+        context: FramePresentationContext<'a, Self::View, Self::Policy>,
+    ) -> impl FnMut(
+        deadsync_song_lua::playback::ScreenLayer,
+        &mut Vec<Actor>,
+        deadsync_song_lua::playback::FieldLayout,
+    ) + 'a {
+        frame_layers(self, scratch, context.assets, context.view, context.policy)
+    }
+
+    fn field_presentation(
+        &self,
+        _context: FramePresentationContext<'_, Self::View, Self::Policy>,
+        player: usize,
+    ) -> FieldPresentation<'_> {
+        let plan = self.presentation.notefield_plan(player);
+        FieldPresentation {
+            hud_style: plan.hud_style,
+            hud_options: plan.options,
+            center_one_player: self.presentation.runtime_view.policy.center_single_notefield,
+            timing_labels: &self.presentation.practice_timing_labels[player],
+            edit_measure_text_slot_base: FRAME_TEXT_EDIT_MEASURE_BASE
+                + player as u8 * deadsync_notefield::EDIT_MEASURE_TEXT_SLOTS_PER_PLAYER,
+            countdown_font: plan.small_combo_font,
+            countdown_text_slot: FRAME_TEXT_COUNTDOWN_BASE
+                + player as u8 * deadsync_notefield::COLUMN_COUNTDOWN_SLOTS_PER_PLAYER,
         }
     }
 
-    #[inline(always)]
-    const fn display_mods_text(&self, player: usize) -> &Arc<str> {
-        &self.display_mods_text[player]
+    #[cfg(feature = "test-support")]
+    fn arrow_tipsy_clock_input(&self, player: usize) -> Option<f64> {
+        self.presentation.arrow_tipsy_clock_inputs[player]
+    }
+
+    fn draw_field_hud(
+        &self,
+        context: FramePresentationContext<'_, Self::View, Self::Policy>,
+        gameplay: &GameplayCoreState,
+        frame: &deadsync_song_lua::playback::FieldFrame<'_>,
+        request: &deadsync_notefield::NotefieldComposeRequest<'_, Self::Slot>,
+        prepared: &deadsync_notefield::PreparedNotefield<'_, Self::Slot>,
+        buffers: FieldHudBuffers<'_>,
+    ) -> deadsync_notefield::NotefieldHudComposeResult {
+        let player = frame.player;
+        notefield::compose_hud(
+            gameplay,
+            self.presentation.notefield_judgment_assets(player),
+            &self.presentation.notefield_combo_assets,
+            self.presentation.notefield_plan(player),
+            frame,
+            request,
+            prepared,
+            &context.policy.assets.effects,
+            context.assets.texture_context(),
+            &self.presentation.notefield_broken_run_lookup[player],
+            &self.presentation.notefield_stream_progress_lookup[player],
+            self.presentation.itl_cmod_warning[player],
+            &self.presentation.display_mods_text[player],
+            buffers,
+        )
     }
 }
 
-impl Deref for State {
-    type Target = GameplayCoreState;
+struct GameplayEffects<'a>(&'a mut State);
 
-    fn deref(&self) -> &Self::Target {
-        &self.gameplay
+impl GameplayLobbyHost for GameplayEffects<'_> {
+    type Profile = GameplayProfile;
+    type OverlayActor = <Self as SongLuaGameplayHost>::OverlayActor;
+    type CapturedActor = <Self as SongLuaGameplayHost>::CapturedActor;
+    type StateDelta = <Self as SongLuaGameplayHost>::StateDelta;
+    type Effect = ThemeEffect;
+
+    fn lobby_parts(&mut self) -> (&mut GameplayCoreState, &mut GameplayLobbySession) {
+        let (stage, lobby) = self.0.stage_and_lobby();
+        (&mut stage.gameplay, lobby)
+    }
+
+    fn lobby_session(&self) -> &GameplayLobbySession {
+        &self.0.lobby_session
+    }
+
+    fn lobby_effect(action: GameplayLobbyAction) -> ThemeEffect {
+        let request = match action {
+            GameplayLobbyAction::Disconnect => crate::SimplyLoveLobbyRequest::Disconnect,
+            GameplayLobbyAction::UpdateMachineStats {
+                p1_ready,
+                p2_ready,
+                p1_stats,
+                p2_stats,
+            } => crate::SimplyLoveLobbyRequest::UpdateMachineStats {
+                screen_name: gameplay_lobby::GAMEPLAY_SCREEN_NAME,
+                p1_ready,
+                p2_ready,
+                p1_stats,
+                p2_stats,
+            },
+        };
+        crate::effects::lobby(request)
     }
 }
 
-impl DerefMut for State {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.gameplay
+impl SongLuaGameplayHost for GameplayEffects<'_> {
+    type Profile = GameplayProfile;
+    type OverlayActor = deadsync_song_lua::SongLuaOverlayActor<
+        deadsync_song_lua::SongLuaOverlayKind<
+            noteskin::SpriteSlot,
+            deadlib_render_core::TexturedMeshVertex,
+            deadlib_present::actors::TextAttribute,
+        >,
+    >;
+    type CapturedActor = deadsync_song_lua::SongLuaCapturedActor;
+    type StateDelta = deadsync_song_lua::gameplay::SongLuaRuntimeOverlayStateDelta;
+    type Effect = ThemeEffect;
+
+    fn gameplay_parts(&mut self) -> (&mut GameplayCoreState, &mut SongLuaGameplaySession) {
+        (&mut self.0.stage.gameplay, &mut self.0.stage.song_lua)
+    }
+
+    fn update_gameplay_visuals(&mut self, delta_time: f32) {
+        self.0.presentation.life_meter_update()(&self.0.stage.gameplay, delta_time);
+    }
+
+    fn gameplay_effect(action: GameplayAction) -> ThemeEffect {
+        match action {
+            GameplayAction::None => ThemeEffect::None,
+            action => ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::GameplayAction(action)),
+        }
+    }
+
+    fn reload_song_lua_effect() -> ThemeEffect {
+        ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::ReloadSongLua)
+    }
+
+    fn next_screen_effect(name: Option<&str>) -> Result<ThemeEffect, String> {
+        let destination = song_lua_transition_screen(name)?;
+        Ok(ThemeEffect::NavigateNoFade(destination))
     }
 }
 
@@ -1532,7 +1180,14 @@ fn banner_visibility(
 }
 
 /// Video banner sources that the current Gameplay Step Statistics layout will draw.
-pub fn visible_banner_paths(state: &State) -> [Option<&Path>; 2] {
+pub fn visible_banner_paths(state: &impl GameplayScreenView) -> [Option<&Path>; 2] {
+    visible_banner_paths_for(state, state.presentation())
+}
+
+fn visible_banner_paths_for<'a>(
+    state: &'a ActiveGameplayStage,
+    presentation: &'a GameplayPresentation,
+) -> [Option<&'a Path>; 2] {
     let first_mask = state
         .profiles()
         .first()
@@ -1546,7 +1201,7 @@ pub fn visible_banner_paths(state: &State) -> [Option<&Path>; 2] {
             p.step_statistics
         });
     let (song_visible, pack_visible) = banner_visibility(
-        state.runtime_view.play_style,
+        presentation.runtime_view.play_style,
         state.num_cols(),
         is_wide(),
         screen_width() / screen_height().max(1.0) > (21.0 / 9.0),
@@ -1561,214 +1216,28 @@ pub fn visible_banner_paths(state: &State) -> [Option<&Path>; 2] {
             None
         },
         if pack_visible {
-            state.pack_banner_path.as_deref()
+            presentation.pack_banner_path.as_deref()
         } else {
             None
         },
     ]
 }
 
-pub(crate) fn gameplay_crossover_annotations_for_player(
-    notes: &[Note],
-    note_range: (usize, usize),
-    timing_segments: &TimingSegments,
-    cols_per_player: usize,
-    col_start: usize,
-) -> Vec<CrossoverRow> {
-    let (start, end) = note_range;
-    if start >= end {
-        return Vec::new();
-    }
-    let annotations = match cols_per_player {
-        4 => {
-            let (rows, row_to_beat, _) = build_crossover_rows::<4>(notes, note_range, col_start);
-            deadsync_simfile::timing::crossover_annotations::<4>(
-                &rows,
-                &row_to_beat,
-                timing_segments,
-            )
-        }
-        8 => {
-            let (rows, row_to_beat, _) = build_crossover_rows::<8>(notes, note_range, col_start);
-            deadsync_simfile::timing::crossover_annotations::<8>(
-                &rows,
-                &row_to_beat,
-                timing_segments,
-            )
-        }
-        _ => return Vec::new(),
-    };
-    annotations
-        .iter()
-        .map(|annotation| CrossoverRow {
-            beat: annotation.beat,
-            column_mask: annotation.column_mask,
-            crossover: annotation.crossover,
-            bracket: annotation.bracket,
-        })
-        .collect()
-}
-
-fn prewarm_notefield_model_cache_slots(
-    cache: &[RefCell<ModelMeshCache>; MAX_PLAYERS],
-    assets: &GameplayNoteskinAssets,
-    num_players: usize,
-) {
-    for player in 0..num_players.min(MAX_PLAYERS) {
-        let mut cache = cache[player].borrow_mut();
-        for skin in [
-            assets.noteskin[player].as_ref(),
-            assets.mine_noteskin[player].as_ref(),
-            assets.receptor_noteskin[player].as_ref(),
-            assets.tap_explosion_noteskin[player].as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            skin.for_each_slot(|slot| {
-                // Prewarming is required in optimized builds too. Keep the
-                // side effect outside `debug_assert!`, which does not evaluate
-                // its condition when debug assertions are disabled.
-                let retained = cache.prewarm_slot(slot);
-                debug_assert!(
-                    retained,
-                    "noteskin slot frame cache was sealed before prewarming completed"
-                );
-            });
-        }
-        cache.seal();
-        cache.reset_stats();
-    }
-}
-
-fn notefield_model_cache_slot_count(assets: &GameplayNoteskinAssets, player: usize) -> usize {
-    let mut stable_ids = HashSet::new();
-    for skin in [
-        assets.noteskin[player].as_ref(),
-        assets.mine_noteskin[player].as_ref(),
-        assets.receptor_noteskin[player].as_ref(),
-        assets.tap_explosion_noteskin[player].as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        skin.for_each_slot(|slot| {
-            stable_ids.insert(slot.stable_id());
-        });
-    }
-    stable_ids.len()
-}
-
+/// Compatibility entry point for callers prewarming noteskin components.
 pub fn notefield_model_cache_from_assets(
     assets: &GameplayNoteskinAssets,
     num_players: usize,
 ) -> [RefCell<ModelMeshCache>; MAX_PLAYERS] {
-    let cache: [RefCell<ModelMeshCache>; MAX_PLAYERS] = std::array::from_fn(|player| {
+    std::array::from_fn(|player| {
         RefCell::new(if player < num_players {
-            ModelMeshCache::with_capacity(notefield_model_cache_slot_count(assets, player))
+            ModelMeshCache::for_noteskins(assets.components_for_player(player))
         } else {
             ModelMeshCache::default()
         })
-    });
-    prewarm_notefield_model_cache_slots(&cache, assets, num_players);
-    cache
+    })
 }
 
-pub fn gameplay_noteskin_assets(
-    cols_per_player: usize,
-    num_players: usize,
-    runtime_profiles: &[profile_data::Profile; MAX_PLAYERS],
-    song_dir: &std::path::Path,
-    song_skins: &[Option<String>; MAX_PLAYERS],
-    first_beat: f32,
-) -> GameplayNoteskinAssets {
-    use deadsync_noteskin::runtime::SkinPart;
-    let style = Style {
-        num_cols: cols_per_player,
-        num_players: 1,
-    };
-    // Compose once on the song-load worker. The selected slots then share the
-    // existing prewarm, upload and song-lifetime ownership paths.
-    let mut noteskin: [Option<Arc<Noteskin>>; MAX_PLAYERS] = std::array::from_fn(|player| {
-        if player >= num_players {
-            return None;
-        }
-        if let Some(skin) = &song_skins[player] {
-            match noteskin::load_song_skin(
-                &style,
-                song_dir,
-                skin,
-                &runtime_profiles[player].scroll_option.to_string(),
-            ) {
-                Ok(skin) => return Some(skin),
-                Err(error) => log::warn!(
-                    "Cannot load chart noteskin '{skin}': {error}; keeping the player's skin"
-                ),
-            }
-        }
-        let profile = &runtime_profiles[player];
-        let mut options = profile.current_player_options();
-        profile_data::migrate_noteskin_parts(&mut options);
-        let skin = options.noteskin.as_str();
-        let mut result = noteskin::load_itg_skin_cached(&style, skin)
-            .or_else(|error| {
-                log::warn!("Cannot load noteskin '{skin}': {error}; using the bundled default");
-                noteskin::load_itg_skin_cached(&style, profile_data::NoteSkin::DEFAULT_NAME)
-            })
-            .ok()?;
-        for (part, selection) in [
-            (SkinPart::Arrows, &options.arrow_noteskin),
-            (SkinPart::Receptors, &options.receptor_noteskin),
-            (SkinPart::HoldActive, &options.hold_active_noteskin),
-            (SkinPart::HoldInactive, &options.hold_inactive_noteskin),
-            (SkinPart::RollActive, &options.roll_active_noteskin),
-            (SkinPart::RollInactive, &options.roll_inactive_noteskin),
-            (SkinPart::TapExplosions, &options.tap_explosion_noteskin),
-            (SkinPart::HoldExplosions, &options.hold_explosion_noteskin),
-            (SkinPart::Mines, &options.mine_noteskin),
-            (SkinPart::Lifts, &options.lift_noteskin),
-        ] {
-            let Some(selection) = selection else { continue };
-            if selection.is_none_choice() {
-                continue;
-            }
-            match noteskin::load_itg_skin_cached(&style, selection.as_str()) {
-                Ok(source) => Arc::make_mut(&mut result).apply_part(&source, part),
-                Err(error) => log::warn!(
-                    "Cannot load {part:?} from '{selection}': {error}; using the base component"
-                ),
-            }
-        }
-        Some(result)
-    });
-    for skin in noteskin.iter_mut().flatten() {
-        if skin
-            .receptor_off
-            .iter()
-            .any(|slot| slot.beat_receptor_start.is_some())
-        {
-            for slot in &mut Arc::make_mut(skin).receptor_off {
-                if slot.beat_receptor_start.is_some() {
-                    slot.beat_receptor_start = Some(first_beat - 8.0);
-                }
-            }
-        }
-    }
-    let tap_explosion_noteskin = std::array::from_fn(|player| {
-        if runtime_profiles[player].tap_explosion_noteskin_hidden() {
-            None
-        } else {
-            noteskin[player].clone()
-        }
-    });
-    GameplayNoteskinAssets {
-        mine_noteskin: noteskin.clone(),
-        receptor_noteskin: noteskin.clone(),
-        tap_explosion_noteskin,
-        noteskin,
-    }
-}
-
+/// Compatibility constructor for callers that initialize and present a stage together.
 pub fn init(
     song: Arc<SongData>,
     charts: [Arc<ChartData>; MAX_PLAYERS],
@@ -1794,189 +1263,60 @@ pub fn init(
     course_display_info: Option<CourseDisplayInfo>,
     course_banner_path: Option<PathBuf>,
     combo_carry: [u32; MAX_PLAYERS],
-    mut song_lua_data: PreparedGameplaySongLua,
+    song_lua_data: PreparedGameplaySongLua,
     init_view: GameplayInitView,
 ) -> State {
-    let GameplayInitView {
-        runtime,
-        hud,
-        judgment_palettes,
-        scores,
-        background_changes,
-    } = init_view;
-    let cols_per_player = session.play_style.cols_per_player();
-    let num_players = session.play_style.player_count();
-    let runtime_profile_data = gameplay_runtime_profile_data(&player_profiles, &session);
-    let startup = song_lua_data.startup();
-    let live_scene = song_lua_data.take_live_scene().unwrap_or_else(|error| {
-        log::warn!("Cannot attach song Lua for '{}': {error}", song.title);
-        None
+    let (prepared, scene) = prepare_gameplay_stage(GameplayStageInput {
+        song,
+        charts,
+        gameplay_charts,
+        viewport,
+        session,
+        config,
+        active_color_index,
+        music_rate,
+        scroll_speed,
+        player_profiles,
+        replay_edges,
+        replay_offsets,
+        lead_in_timing,
+        course_display_carry,
+        course_display_totals,
+        course_display_timing,
+        course_modifiers,
+        course_life_config,
+        include_post_fail_passes,
+        combo_carry,
+        song_lua_data,
+        mini_indicator: Default::default(),
     });
-    let noteskin_assets = gameplay_noteskin_assets(
-        cols_per_player,
-        num_players,
-        &runtime_profile_data,
-        song.simfile_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new(".")),
-        &startup.noteskins,
-        gameplay_charts[0]
-            .timing
-            .get_beat_for_time(song.first_second),
-    );
-    let lead_in_timing = startup
-        .min_seconds_to_music
-        .map_or(lead_in_timing, |seconds| {
-            let mut timing = lead_in_timing.unwrap_or_default();
-            timing.min_seconds_to_music = timing.min_seconds_to_music.max(seconds);
-            Some(timing)
-        });
-    let noteskin_data =
-        noteskin_assets.gameplay_data(cols_per_player, num_players, &runtime_profile_data);
-    let player_profiles = player_profiles.map(GameplayProfile::from);
-    let song_lua_sound_paths = song_lua_sound_paths(&song_lua_data);
-    let pack_data = gameplay_pack_data(
-        &song,
-        course_display_info.as_ref().map(|info| &info.name),
-        course_banner_path.as_ref(),
-    );
-    let pack_group = pack_data.pack_group;
-    let pack_banner_path = pack_data.pack_banner_path;
-    let pack_sync_pref = pack_data.sync_pref;
-    let mut state = State::from_gameplay_with_screen_data(
-        deadsync_gameplay::init_gameplay_runtime(
-            song,
-            charts,
-            gameplay_charts,
-            viewport,
-            session,
-            config,
-            pack_sync_pref,
-            scores.mini_indicator,
-            noteskin_data,
-            song_lua_data,
-            gameplay_crossover_annotations_for_player,
-            active_color_index,
-            music_rate,
-            scroll_speed,
-            player_profiles,
-            replay_edges,
-            replay_offsets,
-            lead_in_timing,
-            course_display_carry,
-            course_display_totals,
-            course_display_timing,
-            course_modifiers,
-            course_life_config,
-            include_post_fail_passes,
-            combo_carry,
-        ),
-        noteskin_assets,
-        song_lua_sound_paths,
-        background_changes,
+    let mut state = present_stage(
+        prepared,
         stage_intro_text,
         replay_status_text,
         course_display_info,
-        pack_group,
-        pack_banner_path,
-        scores.scorebox_profiles,
-        scores.scorebox_snapshots,
-        scores.rival_score_types,
-        runtime,
-        hud,
-        judgment_palettes,
+        course_banner_path,
+        init_view,
     );
-    state.hide_song_intro = startup.hide_in;
-    if let Some(scene) = live_scene {
-        if let Err(error) = state.attach_song_lua(scene) {
-            state.gameplay.mods.song_lua_compile_succeeded = false;
-            log::warn!("Cannot attach prepared song Lua: {error}");
-        }
-    }
+    let (gameplay, session, warm_dynamic_scene) = state.song_lua_attachment_parts();
+    attach_prepared_song_lua(gameplay, session, scene, warm_dynamic_scene);
     state
-}
-
-#[inline(always)]
-const fn screen_for_exit(exit: GameplayExit) -> Screen {
-    match exit {
-        GameplayExit::Complete => Screen::Evaluation,
-        GameplayExit::Cancel => Screen::SelectMusic,
-    }
-}
-
-#[inline(always)]
-const fn map_gameplay_action(action: GameplayAction) -> ThemeEffect {
-    match action {
-        GameplayAction::None => ThemeEffect::None,
-        GameplayAction::Navigate(exit) => ThemeEffect::Navigate(screen_for_exit(exit)),
-        GameplayAction::NavigateNoFade(exit) => ThemeEffect::NavigateNoFade(screen_for_exit(exit)),
-    }
-}
-
-fn local_lobby_side_is_active(state: &State, side: profile_data::PlayerSide) -> bool {
-    let [p1_joined, p2_joined] = state.runtime_view.joined;
-    if !(p1_joined || p2_joined) {
-        return state.runtime_view.player_side == side;
-    }
-    match side {
-        profile_data::PlayerSide::P1 => p1_joined,
-        profile_data::PlayerSide::P2 => p2_joined,
-    }
 }
 
 #[derive(Debug)]
 struct GameplayLobbyHudVisibility {
     visible: bool,
-    menu_lr_chord: screen_input::MenuLrChordTracker,
 }
 
 impl Default for GameplayLobbyHudVisibility {
     fn default() -> Self {
-        Self {
-            visible: true,
-            menu_lr_chord: screen_input::MenuLrChordTracker::default(),
-        }
+        Self { visible: true }
     }
 }
 
 impl GameplayLobbyHudVisibility {
-    fn handle_input(
-        &mut self,
-        ev: &InputEvent,
-        joined_lobby: bool,
-        waiting: bool,
-        joined_sides: [bool; 2],
-        fallback_side: profile_data::PlayerSide,
-    ) -> bool {
-        if !joined_lobby || waiting {
-            self.menu_lr_chord = screen_input::MenuLrChordTracker::default();
-            return false;
-        }
-        // Keep gameplay arrows available to the chart. Only explicitly mapped
-        // menu buttons participate in the lobby-HUD chord.
-        let side = match ev.action {
-            VirtualAction::p1_menu_left | VirtualAction::p1_menu_right => {
-                profile_data::PlayerSide::P1
-            }
-            VirtualAction::p2_menu_left | VirtualAction::p2_menu_right => {
-                profile_data::PlayerSide::P2
-            }
-            _ => return false,
-        };
-        let [p1_joined, p2_joined] = joined_sides;
-        let side_is_active = if p1_joined || p2_joined {
-            match side {
-                profile_data::PlayerSide::P1 => p1_joined,
-                profile_data::PlayerSide::P2 => p2_joined,
-            }
-        } else {
-            side == fallback_side
-        };
-        if !side_is_active || self.menu_lr_chord.update(ev).is_none() {
-            return false;
-        }
+    const fn toggle(&mut self) {
         self.visible = !self.visible;
-        true
     }
 
     #[inline(always)]
@@ -1985,7 +1325,7 @@ impl GameplayLobbyHudVisibility {
     }
 }
 
-fn intro_text_width_for_font(asset_manager: &AssetManager, font_key: &str, text: &str) -> f32 {
+fn intro_text_width_for_font(asset_manager: &dyn AssetView, font_key: &str, text: &str) -> f32 {
     asset_manager.with_fonts(|all_fonts| {
         asset_manager
             .with_font(font_key, |f| {
@@ -1996,10 +1336,10 @@ fn intro_text_width_for_font(asset_manager: &AssetManager, font_key: &str, text:
     })
 }
 
-fn intro_text_width(asset_manager: &AssetManager, state: &State, text: &str) -> f32 {
+fn intro_text_width(asset_manager: &dyn AssetView, state: &impl GameplayScreenView, text: &str) -> f32 {
     intro_text_width_for_font(
         asset_manager,
-        machine_font_key(state.machine_font(), FontRole::Header),
+        machine_font_key(state.presentation().machine_font(), FontRole::Header),
         text,
     )
 }
@@ -2015,8 +1355,8 @@ fn cached_intro_text_width(cache: &Cell<Option<f32>>, measure: impl FnOnce() -> 
 }
 
 fn intro_text_target_x(
-    state: &State,
-    asset_manager: &AssetManager,
+    state: &impl GameplayScreenView,
+    asset_manager: &dyn AssetView,
     text: &str,
     play_style: profile_data::PlayStyle,
     player_side: profile_data::PlayerSide,
@@ -2035,7 +1375,7 @@ fn intro_text_target_x(
         profile_data::PlayerSide::P2 => 1.0,
     };
     let notefield_width = state.cols_per_player() as f32 * 64.0;
-    let text_width = cached_intro_text_width(&state.intro_text_width, || {
+    let text_width = cached_intro_text_width(&state.presentation().intro_text_width, || {
         intro_text_width(asset_manager, state, text)
     });
     text_width
@@ -2043,11 +1383,30 @@ fn intro_text_target_x(
         .mul_add(side_sign, screen_center_x())
 }
 
-fn push_stage_label(actors: &mut Vec<Actor>, state: &State, asset_manager: &AssetManager) {
-    let intro_text = state.stage_intro_text.as_ref();
-    let is_restart_label = intro_text.starts_with("RESTART ");
-    if intro_text.is_empty()
-        || (!is_restart_label && state.total_elapsed_in_screen() < INTRO_TEXT_SETTLE_SECONDS)
+fn push_stage_label(
+    actors: &mut Vec<Actor>,
+    state: &impl GameplayScreenView,
+    asset_manager: &dyn AssetView,
+    motion: GameplayHudMotion,
+) {
+    let presentation = state.presentation();
+    let intro_text = presentation.stage_intro_text.as_ref();
+    if intro_text.is_empty() {
+        return;
+    }
+    if let Some(hud) = &presentation.hud {
+        (hud.stage_badge)(
+            actors,
+            GameplayStageBadgeView {
+                text: &presentation.stage_intro_text,
+                round: presentation.stage_round,
+                motion,
+            },
+        );
+        return;
+    }
+    if !intro_text.starts_with("RESTART ")
+        && state.total_elapsed_in_screen() < INTRO_TEXT_SETTLE_SECONDS
     {
         return;
     }
@@ -2055,12 +1414,12 @@ fn push_stage_label(actors: &mut Vec<Actor>, state: &State, asset_manager: &Asse
         state,
         asset_manager,
         intro_text,
-        state.hud_snapshot.play_style,
-        state.hud_snapshot.player_side,
-        state.runtime_view.policy.center_single_notefield,
+        state.presentation().hud_snapshot.play_style,
+        state.presentation().hud_snapshot.player_side,
+        state.presentation().runtime_view.policy.center_single_notefield,
     );
     actors.push(act!(text:
-        font(machine_font_key(state.machine_font(), FontRole::Header)): settext(state.stage_intro_text.clone()):
+        font(machine_font_key(state.presentation().machine_font(), FontRole::Header)): settext(state.presentation().stage_intro_text.clone()):
         align(0.5, 0.5): xy(text_x, screen_height() - 30.0):
         zoom(0.4):
         shadowlength(1.0):
@@ -2092,11 +1451,11 @@ fn system_footer_player(
 
 fn push_system_profile_footer(
     actors: &mut Vec<Actor>,
-    state: &State,
+    state: &impl GameplayScreenView,
     visual_policy: crate::views::SimplyLoveVisualPolicyView,
     presentation_skeleton: &mut GameplayPresentationSkeleton,
 ) {
-    let hud = &state.hud_snapshot;
+    let hud = &state.presentation().hud_snapshot;
     let p1_footer = system_footer_player(&hud.p1);
     let p2_footer = system_footer_player(&hud.p2);
     let (left_text, right_text, left_avatar, right_avatar) = if hud.play_style.is_versus() {
@@ -2123,6 +1482,12 @@ fn push_system_profile_footer(
         }
     };
     presentation_skeleton.push(STATIC_FOOTER, actors, |actors| {
+        if let Some(draw) = state.presentation().hud.as_ref().and_then(|hud| hud.profile_footer) {
+            draw(actors, deadsync_theme::views::GameplayProfileFooterView {
+                player_names: [left_text, right_text],
+            });
+            return;
+        }
         let mut footer = screen_bar::build_no_background(ScreenBarParams {
             visual_policy,
             title: "",
@@ -2146,16 +1511,6 @@ fn push_system_profile_footer(
         }
         actors.push(footer);
     });
-}
-
-fn gameplay_player_index_for_side(state: &State, side: profile_data::PlayerSide) -> Option<usize> {
-    if state.num_players() >= 2 {
-        return Some(profile_data::player_side_index(side));
-    }
-    if state.num_players() == 0 || state.runtime_view.player_side != side {
-        return None;
-    }
-    Some(0)
 }
 
 #[derive(Clone, Copy)]
@@ -2300,7 +1655,7 @@ fn saved_targets_hit_meter(profile: &profile_data::Profile, num_cols: usize, met
 }
 
 fn difficulty_meter_hits_targets(
-    state: &State,
+    state: &impl GameplayScreenView,
     profile: &profile_data::Profile,
     player_idx: usize,
     field_x: f32,
@@ -2341,7 +1696,7 @@ fn side_difficulty_meter_x(player_side: profile_data::PlayerSide) -> f32 {
 }
 
 fn difficulty_meter_x(
-    state: &State,
+    state: &impl GameplayScreenView,
     profile: &profile_data::Profile,
     player_idx: usize,
     player_side: profile_data::PlayerSide,
@@ -2363,139 +1718,6 @@ fn difficulty_meter_x(
     } else {
         resting_x
     }
-}
-
-fn gameplay_lobby_player_stats(
-    state: &State,
-    side: profile_data::PlayerSide,
-) -> Option<lobby_data::MachinePlayerStats> {
-    let player_idx = gameplay_player_index_for_side(state, side)?;
-    let blue_window_ms = player_blue_window_ms(state, player_idx);
-    let ex_data = state.display_ex_score_data(player_idx, blue_window_ms);
-    let judgments = lobby_data::LobbyJudgments {
-        fantastic_plus: ex_data.counts.w0,
-        fantastics: ex_data.counts.w1,
-        excellents: ex_data.counts.w2,
-        greats: ex_data.counts.w3,
-        decents: ex_data.counts.w4,
-        way_offs: ex_data.counts.w5,
-        misses: ex_data.counts.miss,
-        total_steps: ex_data.total_steps,
-        mines_hit: ex_data.mines_hit,
-        total_mines: ex_data.mines_total,
-        holds_held: ex_data.holds_held,
-        total_holds: ex_data.holds_total,
-        rolls_held: ex_data.rolls_held,
-        total_rolls: ex_data.rolls_total,
-    };
-    Some(lobby_data::MachinePlayerStats {
-        judgments: Some(judgments),
-        // Each participant's own score, like its judgments and EX score.
-        score: Some((state.participant_display_itg_score_percent(player_idx) * 100.0) as f32),
-        ex_score: Some(state.display_ex_score_percent(player_idx, blue_window_ms) as f32),
-    })
-}
-
-fn append_lobby_machine_state(state: &State, effects: &mut Vec<ThemeEffect>) {
-    if !lobby_data::can_update_machine_state(&state.runtime_view.lobby.snapshot) {
-        return;
-    }
-
-    let (p1_ready, p2_ready) = local_lobby_ready_tuple(state);
-    effects.push(crate::effects::lobby(
-        crate::SimplyLoveLobbyRequest::UpdateMachineStats {
-            screen_name: "ScreenGameplay",
-            p1_ready,
-            p2_ready,
-            p1_stats: gameplay_lobby_player_stats(state, profile_data::PlayerSide::P1),
-            p2_stats: gameplay_lobby_player_stats(state, profile_data::PlayerSide::P2),
-        },
-    ));
-}
-
-fn local_lobby_ready_tuple(state: &State) -> (bool, bool) {
-    (
-        local_lobby_side_is_active(state, profile_data::PlayerSide::P1) && state.lobby_ready_p1,
-        local_lobby_side_is_active(state, profile_data::PlayerSide::P2) && state.lobby_ready_p2,
-    )
-}
-
-fn local_lobby_players_ready(state: &State) -> bool {
-    let (p1_ready, p2_ready) = local_lobby_ready_tuple(state);
-    let mut any_active = false;
-    let mut all_ready = true;
-    if local_lobby_side_is_active(state, profile_data::PlayerSide::P1) {
-        any_active = true;
-        all_ready &= p1_ready;
-    }
-    if local_lobby_side_is_active(state, profile_data::PlayerSide::P2) {
-        any_active = true;
-        all_ready &= p2_ready;
-    }
-    any_active && all_ready
-}
-
-fn set_all_local_lobby_players_ready(state: &mut State, ready: bool) {
-    state.lobby_ready_p1 = local_lobby_side_is_active(state, profile_data::PlayerSide::P1) && ready;
-    state.lobby_ready_p2 = local_lobby_side_is_active(state, profile_data::PlayerSide::P2) && ready;
-}
-
-fn set_local_lobby_player_ready(state: &mut State, side: profile_data::PlayerSide) {
-    match side {
-        profile_data::PlayerSide::P1
-            if local_lobby_side_is_active(state, profile_data::PlayerSide::P1) =>
-        {
-            state.lobby_ready_p1 = true;
-        }
-        profile_data::PlayerSide::P2
-            if local_lobby_side_is_active(state, profile_data::PlayerSide::P2) =>
-        {
-            state.lobby_ready_p2 = true;
-        }
-        _ => {}
-    }
-}
-
-const fn clear_lobby_disconnect_holds(state: &mut State) {
-    state.lobby_disconnect_hold_p1 = None;
-    state.lobby_disconnect_hold_p2 = None;
-}
-
-fn set_lobby_disconnect_hold(
-    state: &mut State,
-    side: profile_data::PlayerSide,
-    started_at: Option<Instant>,
-) {
-    match side {
-        profile_data::PlayerSide::P1
-            if local_lobby_side_is_active(state, profile_data::PlayerSide::P1) =>
-        {
-            state.lobby_disconnect_hold_p1 = started_at;
-        }
-        profile_data::PlayerSide::P2
-            if local_lobby_side_is_active(state, profile_data::PlayerSide::P2) =>
-        {
-            state.lobby_disconnect_hold_p2 = started_at;
-        }
-        _ => {}
-    }
-}
-
-fn lobby_disconnect_hold_elapsed(state: &State) -> Option<f32> {
-    [
-        state.lobby_disconnect_hold_p1,
-        state.lobby_disconnect_hold_p2,
-    ]
-    .into_iter()
-    .flatten()
-    .map(|started_at| started_at.elapsed().as_secs_f32())
-    .max_by(f32::total_cmp)
-}
-
-fn gameplay_requires_lobby_wait(state: &State) -> bool {
-    lobby_data::gameplay_lobby_wait_required(
-        state.runtime_view.lobby.snapshot.joined_lobby.as_ref(),
-    )
 }
 
 fn write_gameplay_lobby_wait_text(
@@ -2523,41 +1745,32 @@ fn write_gameplay_lobby_wait_text(
     true
 }
 
-fn gameplay_lobby_wait_active(state: &State) -> bool {
-    if state.lobby_music_started {
-        return false;
-    }
-    let Some(joined) = state.runtime_view.lobby.snapshot.joined_lobby.as_ref() else {
-        return false;
-    };
-    state.runtime_view.lobby.reconnect_status_text.is_some()
-        || lobby_data::gameplay_lobby_wait_status(joined, "ScreenGameplay")
-            != lobby_data::GameplayLobbyWaitStatus::Ready
+fn gameplay_lobby_wait_active(state: &impl GameplayScreenView) -> bool {
+    state.lobby().waiting()
 }
 
-fn write_gameplay_lobby_hud_status(state: &State, text: &mut String) -> bool {
+fn write_gameplay_lobby_hud_status(state: &impl GameplayScreenView, text: &mut String) -> bool {
     text.clear();
     if !gameplay_lobby_wait_active(state) {
         return false;
     }
-    let joined = state
-        .runtime_view
-        .lobby
+    let lobby = state.lobby().runtime_view();
+    let joined = lobby
         .snapshot
         .joined_lobby
         .as_ref()
         .expect("active lobby wait has a joined lobby");
     if !write_gameplay_lobby_wait_text(
         joined,
-        local_lobby_players_ready(state),
-        state.runtime_view.lobby.reconnect_status_text.as_deref(),
+        state.lobby().local_players_ready(),
+        lobby.reconnect_status_text.as_deref(),
         text,
     ) {
         return false;
     }
     text.push('\n');
-    if let Some(elapsed) = lobby_disconnect_hold_elapsed(state) {
-        let remaining = (state.runtime_view.lobby.disconnect_hold_seconds - elapsed)
+    if let Some(elapsed) = state.lobby().disconnect_hold_elapsed() {
+        let remaining = (lobby.disconnect_hold_seconds - elapsed)
             .ceil()
             .max(0.0) as i32;
         let mut remaining_text = InlineText::new();
@@ -2578,29 +1791,15 @@ fn write_gameplay_lobby_hud_status(state: &State, text: &mut String) -> bool {
     true
 }
 
-pub const fn scorebox_snapshot_for_side(
-    state: &State,
-    side: profile_data::PlayerSide,
-) -> Option<&score_data::CachedPlayerLeaderboardData> {
-    state.scorebox_side_snapshot[profile_data::player_side_index(side)].as_ref()
-}
-
-pub const fn scorebox_profile_for_side(
-    state: &State,
-    side: profile_data::PlayerSide,
-) -> &score_data::GameplayScoreboxProfileSnapshot {
-    &state.scorebox_profile_snapshot[profile_data::player_side_index(side)]
-}
-
 pub fn push_scorebox_actors_for_side(
     actors: &mut Vec<Actor>,
-    state: &State,
+    state: &impl GameplayScreenView,
     side: profile_data::PlayerSide,
     center_x: f32,
     center_y: f32,
     zoom: f32,
 ) {
-    state.scorebox_plans[profile_data::player_side_index(side)].push_actors(
+    state.presentation().scorebox_plans[profile_data::player_side_index(side)].push_actors(
         actors,
         center_x,
         center_y,
@@ -2610,199 +1809,84 @@ pub fn push_scorebox_actors_for_side(
 }
 
 pub fn on_enter(state: &mut State) {
-    state.lobby_music_started = false;
-    set_all_local_lobby_players_ready(state, false);
-    clear_lobby_disconnect_holds(state);
-
-    if gameplay_requires_lobby_wait(state) {
-        return;
-    }
-
-    set_all_local_lobby_players_ready(state, true);
-    state.start_stage_music();
-    state.lobby_music_started = true;
+    gameplay_lobby::on_enter(&mut GameplayEffects(state));
 }
 
 pub const fn on_exit(state: &mut State) {
-    state.smx_sensor_views = [None, None];
+    state.presentation.smx_sensor_views = [None, None];
 }
 
 #[inline(always)]
 pub fn sync_runtime_view(state: &mut State, view: GameplayRuntimeView) {
-    if state.runtime_view.policy.scorebox_pane_filter != view.policy.scorebox_pane_filter {
-        state.scorebox_plans = std::array::from_fn(|side| {
+    if state.presentation.runtime_view.policy.scorebox_pane_filter != view.policy.scorebox_pane_filter {
+        state.presentation.scorebox_plans = std::array::from_fn(|side| {
             gs_scorebox::GameplayScoreboxPlan::new_with_palette(
-                state.scorebox_side_snapshot[side].as_ref(),
-                &state.scorebox_profile_snapshot[side],
+                state.presentation.scorebox_side_snapshot[side].as_ref(),
+                state.presentation.scorebox_visible[side],
                 view.policy.scorebox_pane_filter,
-                state.judgment_palettes[side],
+                state.presentation.judgment_palettes[side],
             )
         });
     }
-    state.runtime_view = view;
+    state.presentation.runtime_view = view;
 }
 
 /// Whether this stage entered Gameplay from a joined lobby and therefore needs
 /// live lobby/reconnect snapshots until the stage ends.
 #[inline(always)]
-pub const fn uses_live_lobby_runtime(state: &State) -> bool {
-    state.live_lobby_runtime
+pub fn uses_live_lobby_runtime(state: &impl GameplayScreenView) -> bool {
+    state.lobby().uses_live_runtime()
 }
 
 /// Refresh only the stage's live lobby state. Gameplay policy, play style,
 /// joined sides, and player side are fixed at stage construction.
 #[inline(always)]
 pub fn sync_lobby_runtime_view(state: &mut State, lobby: crate::views::SimplyLoveLobbyRuntimeView) {
-    state.runtime_view.lobby = lobby;
+    gameplay_lobby::sync_runtime_view(&mut GameplayEffects(state), lobby);
 }
 
-#[inline(always)]
-fn scorebox_refresh_pending_from(
-    profiles: &[score_data::GameplayScoreboxProfileSnapshot; MAX_PLAYERS],
-    snapshots: &[Option<score_data::CachedPlayerLeaderboardData>; MAX_PLAYERS],
-    rival_score_types: &[Option<profile_data::MiniIndicatorScoreType>; MAX_PLAYERS],
-) -> bool {
-    profiles.iter().zip(snapshots).zip(rival_score_types).any(
-        |((profile, snapshot), rival_score_type)| {
-            (profile.display_scorebox || rival_score_type.is_some())
-                && profile.online_active()
-                && snapshot.as_ref().is_some_and(|snapshot| snapshot.loading)
-        },
-    )
-}
-
-/// Whether gameplay still needs the shell to poll asynchronous score loading.
-#[inline(always)]
-pub const fn scorebox_refresh_pending(state: &State) -> bool {
-    state.scorebox_refresh_pending
-}
-
-#[inline(always)]
-pub fn sync_score_runtime_view(state: &mut State, view: GameplayScoreRuntimeView) {
-    for (side, update) in view.scorebox_updates.into_iter().enumerate() {
-        if update.is_some() {
-            state.scorebox_side_snapshot[side] = update;
-            state.scorebox_plans[side] = gs_scorebox::GameplayScoreboxPlan::new_with_palette(
-                state.scorebox_side_snapshot[side].as_ref(),
-                &state.scorebox_profile_snapshot[side],
-                state.runtime_view.policy.scorebox_pane_filter,
-                state.judgment_palettes[side],
-            );
+impl GameplayPresentation {
+    /// Replace completed boards by side and rebuild their cached text plans.
+    pub fn sync_scoreboxes(
+        &mut self,
+        updates: [Option<score_data::CachedPlayerLeaderboardData>; MAX_PLAYERS],
+    ) {
+        for (side, update) in updates.into_iter().enumerate() {
+            if let Some(snapshot) = update {
+                self.scorebox_side_snapshot[side] = Some(snapshot);
+                self.scorebox_plans[side] = gs_scorebox::GameplayScoreboxPlan::new_with_palette(
+                    self.scorebox_side_snapshot[side].as_ref(),
+                    self.scorebox_visible[side],
+                    self.runtime_view.policy.scorebox_pane_filter,
+                    self.judgment_palettes[side],
+                );
+            }
         }
     }
-    for (player, rival_score) in view.rival_score_updates.into_iter().enumerate() {
-        if let Some(rival_score) = rival_score {
-            state
-                .gameplay
-                .set_mini_indicator_rival_score_percent(player, rival_score);
-        }
-    }
-    state.scorebox_refresh_pending = scorebox_refresh_pending_from(
-        &state.scorebox_profile_snapshot,
-        &state.scorebox_side_snapshot,
-        &state.rival_score_types,
-    );
-    state.itl_cmod_warning = view.itl_cmod_warning;
 }
 
-pub const fn rival_score_type_for_side(
-    state: &State,
-    side: profile_data::PlayerSide,
-) -> Option<profile_data::MiniIndicatorScoreType> {
-    state.rival_score_types[profile_data::player_side_index(side)]
-}
-
-/// Runs concrete-theme work that must happen before the deterministic gameplay
-/// update. Returns `false` while an online lobby is still waiting for players.
-///
-/// Starting stage music only queues a gameplay audio command. The shell drains
-/// that command before it samples the stream clock for [`update`].
+/// Compatibility wrapper for the game-owned lobby frame boundary.
 pub fn prepare_update(state: &mut State, effects: &mut Vec<ThemeEffect>) -> bool {
-    if !state.lobby_music_started {
-        if lobby_disconnect_hold_elapsed(state)
-            .is_some_and(|elapsed| elapsed >= state.runtime_view.lobby.disconnect_hold_seconds)
-        {
-            clear_lobby_disconnect_holds(state);
-            effects.push(crate::effects::lobby(
-                crate::SimplyLoveLobbyRequest::Disconnect,
-            ));
-            lobby_data::apply_local_lobby_disconnect(std::sync::Arc::make_mut(
-                &mut state.runtime_view.lobby.snapshot,
-            ));
-            state.runtime_view.lobby.reconnect_status_text = None;
-        }
-
-        append_lobby_machine_state(state, effects);
-
-        if gameplay_lobby_wait_active(state) {
-            return false;
-        }
-
-        clear_lobby_disconnect_holds(state);
-        set_all_local_lobby_players_ready(state, true);
-        state.start_stage_music();
-        state.lobby_music_started = true;
-    }
-    append_lobby_machine_state(state, effects);
-    true
+    gameplay_lobby::prepare_update(&mut GameplayEffects(state), effects)
 }
 
-// ScreenGameplay out.lua sleeps 0.5s then tweens for 1s. Actor.cpp consumes
-// each step with f32 arithmetic; Transition::UpdateInternal dispatches its
-// completion on the following update, before advancing the finished tween.
-#[derive(Debug)]
-struct SongLuaOut {
-    phase: u8,
-    left: f32,
-}
-
-fn song_lua_transition_screen(name: Option<&str>) -> Result<crate::screens::SimplyLoveScreen, String> {
-    use crate::screens::SimplyLoveScreen as Screen;
-    let Some(name) = name.filter(|name| !name.is_empty()) else { return Ok(Screen::Evaluation); };
-    [
-        Screen::Menu, Screen::Gameplay, Screen::Practice, Screen::Options,
-        Screen::Credits, Screen::ContentBrowser, Screen::ManageLocalProfiles, Screen::Init,
-        Screen::Initials, Screen::GameOver, Screen::Mappings, Screen::Input,
-        Screen::SelectProfile, Screen::GrooveStatsLogin, Screen::ArrowCloudLogin, Screen::SelectColor,
-        Screen::SelectStyle, Screen::SelectPlayMode, Screen::ProfileLoad, Screen::SelectMusic,
-        Screen::SelectCourse, Screen::Sandbox, Screen::Evaluation, Screen::EvaluationSummary,
-        Screen::PlayerOptions, Screen::TestLights, Screen::OverscanAdjustment, Screen::ConfigurePads,
-        Screen::SmxAssignPads,
-    ].into_iter().find(|screen| screen.current_screen_file_name() == name)
-        .ok_or_else(|| format!("unsupported song Lua next screen {name}"))
-}
-
-impl SongLuaOut {
-    fn advance(&mut self, mut delta: f32) -> bool {
-        if self.phase == 2 { return true; }
-        while self.phase < 2 {
-            let used = self.left.min(delta);
-            delta -= used;
-            self.left -= used;
-            if self.left > 0.0 { break; }
-            self.phase += 1;
-            self.left = if self.phase == 1 { TRANSITION_OUT_FADE_DURATION } else { 0.0 };
-            if delta <= 0.0 { break; }
-        }
-        false
-    }
-}
-
-fn fail_autoplay_players(players: &mut [deadsync_gameplay::PlayerRuntime]) {
-    // Simply Love's FailOnHoldStart.lua remembers JudgmentMessage autoplay
-    // use per player, then calls FailPlayer on Off without draining life.
-    for player in players {
-        player.stage_failed |= player.autoplay_judged;
-    }
+pub(crate) fn song_lua_transition_screen(
+    name: Option<&str>,
+) -> Result<crate::screens::Screen, String> {
+    use crate::screens::Screen;
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return Ok(Screen::Evaluation);
+    };
+    Screen::from_song_lua_name(name).ok_or_else(|| format!("unsupported song Lua next screen {name}"))
 }
 
 /// Advances deterministic gameplay using the shell-prepared audio snapshot.
 /// Runtime audio commands remain queued until the shell executes them.
 pub fn update(
     state: &mut State, delta_time: f32, audio_snapshot: GameplayAudioSnapshot,
-    fallback_host_nanos: impl FnOnce() -> u64, effects: &mut Vec<ThemeEffect>,
+    uptime_seconds: f64, fallback_host_nanos: impl FnOnce() -> u64, effects: &mut Vec<ThemeEffect>,
 ) {
-    update_with_input(state, delta_time, audio_snapshot, fallback_host_nanos, effects, |_| {});
+    update_with_input(state, delta_time, audio_snapshot, uptime_seconds, fallback_host_nanos, effects, |_| {});
 }
 
 /// Deliver frame-owned input after Update and before authored Draw, matching
@@ -2811,209 +1895,52 @@ pub fn update_with_input(
     state: &mut State,
     delta_time: f32,
     audio_snapshot: GameplayAudioSnapshot,
+    uptime_seconds: f64,
     fallback_host_nanos: impl FnOnce() -> u64,
     effects: &mut Vec<ThemeEffect>,
     after_update_input: impl FnOnce(&mut State),
 ) {
-    if state.song_lua_ended { return; }
-    let effect_start = effects.len();
-    if let Some(scene) = &state.song_lua
-        && let Err(error) = scene.prepare_gameplay_player_options(&mut state.gameplay) {
-        state.song_lua_output.errors.push(error.to_string());
-    }
-    let host_nanos = audio_snapshot.stream_clock.valid_at_host_nanos;
-    let uptime_seconds = if state.song_lua.is_some() && host_nanos != 0 {
-        Some(host_nanos as f64 / 1_000_000_000.0)
-    } else { None };
-    let action = if let Some(scene) = &mut state.song_lua {
-        let errors = &mut state.song_lua_output.errors;
-        deadsync_gameplay::update_core_with_pre_player(&mut state.gameplay, delta_time, audio_snapshot,
-            fallback_host_nanos, |game| {
-                let mut frame = deadsync_song_lua::SongLuaLiveFrame::from_gameplay(game, delta_time);
-                frame.uptime_seconds = uptime_seconds;
-                if let Err(error) = scene.prepare_gameplay_frame(frame) { errors.push(error.to_string()); }
-                scene.apply_pending_player_writes(game);
-                if let Err(error) = scene.prepare_gameplay_player_options(game) { errors.push(error.to_string()); }
-            })
-    } else { update_core(state, delta_time, audio_snapshot, fallback_host_nanos) };
-    if state.song_lua.is_none() && matches!(action, GameplayAction::Navigate(GameplayExit::Complete)
-        | GameplayAction::NavigateNoFade(GameplayExit::Complete)) {
-        // A screen without an owned Lua outro hands off immediately.
-        if state.gameplay.progress.stage.song_completed_naturally {
-            state.gameplay.finalize_completed_mines();
-        }
-        let count = state.gameplay.num_players().min(MAX_PLAYERS);
-        fail_autoplay_players(&mut state.gameplay.players_runtime.players[..count]);
-    }
-
-    if let Err(error) = state.advance_song_lua(delta_time, uptime_seconds, effects) {
-        state.song_lua_output.errors.push(error);
-    }
-    update_life_meter_visuals(state, delta_time);
-    match action {
-        GameplayAction::Navigate(GameplayExit::Complete)
-        | GameplayAction::NavigateNoFade(GameplayExit::Complete)
-            if state.song_lua_out.is_some() || (state.song_lua.is_some()
-                && state.gameplay.mods.attacks.cleared_for_outro) =>
-        {
-            // The owned scene handles NotesEnded, Off and the out transition.
-            // Repeated Core completion requests keep its original clock.
-        }
-        GameplayAction::None => {
-            if let Some(effect) = missed_target_effect(state) {
-                effects.push(effect);
-            }
-        }
-        action => effects.push(map_gameplay_action(action)),
-    }
-    if state.song_lua.is_none() {
-        after_update_input(state);
-        return;
-    }
-    let mut pending_inputs = std::mem::take(&mut state.song_lua_pending_inputs);
-    for (event, physical) in pending_inputs.drain(..) {
-        dispatch_song_lua_input(state, &event, physical);
-    }
-    pending_inputs.append(&mut state.song_lua_pending_inputs);
-    state.song_lua_pending_inputs = pending_inputs;
-    // InputFilter's default repeat delay/rate. Repeats reach Lua callbacks
-    // without replaying scoring or menu actions, and work for pads as well as keys.
-    let mut repeats = Vec::new();
-    for (event, physical, held) in &mut state.song_lua_held_inputs.0 {
-        let old = *held;
-        *held += delta_time.max(0.0);
-        if *held > 0.375 && (old < 0.375 || ((old-0.375)/0.125) as u32 != ((*held-0.375)/0.125) as u32) {
-            repeats.push((*event, *physical));
-        }
-    }
-    for (event, physical) in repeats { dispatch_song_lua_callback(state, &event, physical, deadsync_song_lua::SongLuaInputType::Repeat); }
-    after_update_input(state);
-    // GameLoop updates the screen manager before drawing. An outgoing screen
-    // is already popped; a replacement has not received its first Update yet.
-    let pops = effects[effect_start..].iter().any(|effect| matches!(effect,
-        ThemeEffect::NavigateNoFade(_)));
-    if pops && let Err(error) = state.end_song_lua() {
-        state.song_lua_output.errors.push(error);
-    }
-    let screen_changes = pops || effects[effect_start..].iter().any(|effect| matches!(effect,
-        ThemeEffect::Navigate(_)
-        | ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::ReloadSongLua)));
-    if !screen_changes && let Err(error) = state.draw_song_lua() {
-        state.song_lua_output.errors.push(error);
-    }
+    gameplay_session::update(
+        &mut GameplayEffects(state),
+        delta_time,
+        audio_snapshot,
+        uptime_seconds,
+        fallback_host_nanos,
+        effects,
+        |host| after_update_input(host.0),
+    );
 }
 
-fn update_life_meter_visuals(state: &mut State, delta_time: f32) {
-    for player in 0..state.gameplay.num_players().min(MAX_PLAYERS) {
-        let runtime = &state.gameplay.players()[player];
+fn update_life_meter_visuals(
+    game: &GameplayCoreState,
+    visuals: &mut [LifeMeterVisual; MAX_PLAYERS],
+    mut warning: Option<(f32, &mut [f32; MAX_PLAYERS])>,
+    delta_time: f32,
+) {
+    for (index, (runtime, visual)) in game
+        .players()
+        .iter()
+        .zip(visuals)
+        .take(game.num_players())
+        .enumerate()
+    {
         let life = runtime.life;
         let dead = runtime.is_failing || life <= 0.0;
-        state.life_meter_visuals[player].update(life, dead, delta_time);
+        visual.update(life, dead, delta_time);
+        if let Some((threshold, seconds)) = warning.as_mut()
+            && shows_life_warning(&game.profiles()[index], life, dead, *threshold)
+        {
+            seconds[index] += delta_time.max(0.0);
+        }
     }
 }
 
-fn missed_target_effect(state: &mut State) -> Option<ThemeEffect> {
-    for player_idx in 0..state.gameplay.num_players().min(MAX_PLAYERS) {
-        if state.missed_target_handled[player_idx] {
-            continue;
-        }
-        let profile = &state.gameplay.profiles()[player_idx];
-        let policy = profile.target_score_miss_policy;
-        if matches!(
-            policy,
-            profile_data::TargetScoreMissPolicy::Nothing
-                | profile_data::TargetScoreMissPolicy::DimMiniIndicator
-        ) {
-            continue;
-        }
-        let score_type = profile.mini_indicator_score_type;
-        let target_score_percent = state
-            .gameplay
-            .mini_indicator_target_score_percent(player_idx);
-        if !notefield::zmod_target_score_missed(
-            &state.gameplay,
-            player_idx,
-            score_type,
-            target_score_percent,
-        ) {
-            continue;
-        }
-
-        state.missed_target_handled[player_idx] = true;
-        return Some(match policy {
-            profile_data::TargetScoreMissPolicy::Fail => {
-                state.gameplay.force_fail_player(player_idx);
-                ThemeEffect::NavigateNoFade(Screen::Evaluation)
-            }
-            profile_data::TargetScoreMissPolicy::RestartSong => {
-                ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::RestartGameplay)
-            }
-            profile_data::TargetScoreMissPolicy::Nothing
-            | profile_data::TargetScoreMissPolicy::DimMiniIndicator => unreachable!(),
-        });
-    }
-    None
+fn shows_life_warning(profile: &GameplayProfile, life: f32, dead: bool, threshold: f32) -> bool {
+    !dead && life < threshold && !profile.hide_lifebar && !profile.hide_danger
 }
 
-/// The pads to drive for the FSR sensor display, as `(store_index, sdk_pad)`:
-/// `store_index` is how the sensor arrays are keyed (profile index normally, SDK
-/// pad in Doubles) and `sdk_pad` is the SDK pad to enable/read. `None` slots are
-/// skipped. Returns all-`None` cheaply (before any config/session lookup) when no
-/// player wants the display or SMX input is off, so the per-frame caller does no
-/// further work.
-pub fn smx_sensor_pad_plan(state: &State, smx_input: bool) -> [Option<(usize, usize)>; 2] {
-    let mut out = [None, None];
-    if !state.profiles()[0].smx_fsr_display && !state.profiles()[1].smx_fsr_display {
-        return out;
-    }
-    if !smx_input {
-        return out;
-    }
-    if state.runtime_view.play_style.is_double() {
-        // One player drives both pads; key the sensor arrays by SDK pad.
-        if state.profiles()[0].smx_fsr_display {
-            out = [Some((0, 0)), Some((1, 1))];
-        }
-        return out;
-    }
-    // Each FSR-display player keys by profile index but reads its SIDE's SDK pad
-    // (P1 -> 0, P2 -> 1); a single P2 player is profile 0 but plays pad 1.
-    let mut n = 0;
-    for side in [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2] {
-        let Some(pidx) = gameplay_player_index_for_side(state, side) else {
-            continue;
-        };
-        if !state.profiles()[pidx].smx_fsr_display {
-            continue;
-        }
-        out[n] = Some((pidx, profile_data::player_side_index(side)));
-        n += 1;
-    }
-    out
-}
-
-// The pad streams sensor data at ~30Hz on the wire (the SDK requests it on a
-// fixed interval), so reading it once per render frame is wasted work that
-// scales with the (vsync-off) frame rate and needlessly contends the SDK's
-// shared state lock. Sample on a fixed timer instead. 60Hz comfortably
-// oversamples the 30Hz source while decoupling the read cost from frame rate.
-const SMX_SENSOR_REFRESH_HZ: f32 = 60.0;
-const SMX_SENSOR_REFRESH_INTERVAL: f32 = 1.0 / SMX_SENSOR_REFRESH_HZ;
-
-pub fn smx_sensor_refresh_due(state: &mut State, delta_time: f32) -> bool {
-    state.smx_sensor_refresh_accum += delta_time;
-    if state.smx_sensor_refresh_accum < SMX_SENSOR_REFRESH_INTERVAL {
-        return false;
-    }
-    // Keep the leftover so cadence stays steady, but cap it so a long stall
-    // (load spike, alt-tab) can't bank up a burst of catch-up refreshes.
-    state.smx_sensor_refresh_accum = (state.smx_sensor_refresh_accum - SMX_SENSOR_REFRESH_INTERVAL)
-        .min(SMX_SENSOR_REFRESH_INTERVAL);
-    true
-}
-
-pub fn smx_sensor_pad_view(state: &State, store_idx: usize) -> Option<SmxSensorPadView> {
-    state.smx_sensor_views.get(store_idx).copied().flatten()
+pub fn smx_sensor_pad_view(state: &impl GameplayScreenView, store_idx: usize) -> Option<SmxSensorPadView> {
+    state.presentation().smx_sensor_views.get(store_idx).copied().flatten()
 }
 
 pub fn set_smx_sensor_pad_view(
@@ -3021,31 +1948,31 @@ pub fn set_smx_sensor_pad_view(
     store_idx: usize,
     view: Option<SmxSensorPadView>,
 ) {
-    if let Some(slot) = state.smx_sensor_views.get_mut(store_idx) {
+    if let Some(slot) = state.presentation.smx_sensor_views.get_mut(store_idx) {
         *slot = view;
     }
 }
 
-pub const fn heart_rate_generation(state: &State) -> (u64, u64) {
-    state.heart_rate_generation
+pub fn heart_rate_generation(state: &impl GameplayScreenView) -> (u64, u64) {
+    state.presentation().heart_rate_generation
 }
 
 pub fn set_heart_rate_view(state: &mut State, generation: (u64, u64), view: HeartRateView) {
-    state.heart_rate_text.sync(view);
-    state.heart_rate_view = view;
-    state.heart_rate_generation = generation;
+    deadsync_theme::views::GameplayLivePresentation::sync_heart_rate(
+        &mut state.presentation, generation, view,
+    );
 }
 
 /// Refresh song-rate-derived presentation only on an explicit Practice rate
 /// change. Ordinary gameplay never calls this from the frame loop.
-pub fn sync_music_rate_text(state: &mut State) {
-    let rate = state.music_rate();
-    let max_nps = std::array::from_fn(|player| state.charts()[player].max_nps as f32);
-    state.rate_text = cached_rate_text(rate);
-    state.gameplay_stats_text.sync_music_rate(max_nps, rate);
+pub fn sync_music_rate_text(stage: &ActiveGameplayStage, presentation: &mut GameplayPresentation) {
+    let rate = stage.music_rate();
+    let max_nps = std::array::from_fn(|player| stage.charts()[player].max_nps as f32);
+    presentation.rate_text = cached_rate_text(rate);
+    presentation.gameplay_stats_text.sync_music_rate(max_nps, rate);
 }
 
-pub fn runtime_profile_side(state: &State, player_idx: usize) -> profile_data::PlayerSide {
+pub fn runtime_profile_side(state: &impl GameplayScreenView, player_idx: usize) -> profile_data::PlayerSide {
     profile_side_from_gameplay(state.runtime_player_side(player_idx))
 }
 
@@ -3053,232 +1980,32 @@ pub fn handle_input(state: &mut State, ev: &InputEvent, effects: &mut Vec<ThemeE
     handle_input_with_device(state, ev, None, effects);
 }
 
-pub fn handle_input_with_device(state: &mut State, ev: &InputEvent,
-    physical: Option<deadsync_input::PhysicalInput>, effects: &mut Vec<ThemeEffect>) {
-    let lobby_waiting = gameplay_lobby_wait_active(state);
-    let joined_lobby = state.runtime_view.lobby.snapshot.joined_lobby.is_some();
-    let lobby_hud_toggled = state.lobby_hud_visibility.handle_input(
+pub fn handle_input_with_device(
+    state: &mut State,
+    ev: &InputEvent,
+    physical: Option<deadsync_input::PhysicalInput>,
+    effects: &mut Vec<ThemeEffect>,
+) {
+    match state.lobby_session.route_input_with_sides(
         ev,
-        joined_lobby,
-        lobby_waiting,
-        state.runtime_view.joined,
-        state.runtime_view.player_side,
-    );
-    if lobby_waiting {
-        match ev.action {
-            VirtualAction::p1_start => {
-                if ev.pressed {
-                    set_local_lobby_player_ready(state, profile_data::PlayerSide::P1);
-                    set_lobby_disconnect_hold(
-                        state,
-                        profile_data::PlayerSide::P1,
-                        Some(ev.timestamp),
-                    );
-                } else {
-                    set_lobby_disconnect_hold(state, profile_data::PlayerSide::P1, None);
-                }
-            }
-            VirtualAction::p2_start => {
-                if ev.pressed {
-                    set_local_lobby_player_ready(state, profile_data::PlayerSide::P2);
-                    set_lobby_disconnect_hold(
-                        state,
-                        profile_data::PlayerSide::P2,
-                        Some(ev.timestamp),
-                    );
-                } else {
-                    set_lobby_disconnect_hold(state, profile_data::PlayerSide::P2, None);
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-    if lobby_hud_toggled {
-        return;
-    }
-    let action = handle_core_input(state, ev);
-    state.queue_song_lua_inputs(std::iter::once((*ev, physical)));
-    if matches!(action, GameplayAction::Navigate(GameplayExit::Complete)
-        | GameplayAction::NavigateNoFade(GameplayExit::Complete)) {
-        let count = state.gameplay.num_players().min(MAX_PLAYERS);
-        fail_autoplay_players(&mut state.gameplay.players_runtime.players[..count]);
-    }
-    let effect = map_gameplay_action(action);
-    if matches!(&effect, ThemeEffect::NavigateNoFade(_))
-        && let Err(error) = state.end_song_lua()
-    {
-        state.song_lua_output.errors.push(error);
-    }
-    effect.append_to(effects);
-}
-
-impl State {
-    pub fn queue_song_lua_inputs(
-        &mut self,
-        events: impl IntoIterator<Item = (InputEvent, Option<deadsync_input::PhysicalInput>)>,
+        state.presentation.runtime_view.joined,
+        state.presentation.runtime_view.player_side,
     ) {
-        if self.song_lua.is_some() && !self.song_lua_ended {
-            self.song_lua_pending_inputs.extend(events);
+        GameplayLobbyInput::PassThrough => {
+            gameplay_session::handle_input(&mut GameplayEffects(state), ev, physical, effects);
         }
+        GameplayLobbyInput::ToggleHud => toggle_lobby_hud(state),
+        GameplayLobbyInput::Consumed => {}
     }
-    pub fn reconcile_song_lua_held_inputs(&mut self, mut is_down: impl FnMut(&InputEvent) -> bool) {
-        self.song_lua_held_inputs.0.retain(|(event, _, _)| is_down(event));
-    }
-    pub fn clear_song_lua_inputs(&mut self) {
-        self.song_lua_pending_inputs.clear();
-        let held = std::mem::take(&mut self.song_lua_held_inputs.0);
-        for (mut event, physical, _) in held {
-            event.pressed = false;
-            dispatch_song_lua_callback(self, &event, physical, deadsync_song_lua::SongLuaInputType::Release);
-        }
-        self.song_lua_last_input = None;
-    }
-    pub fn take_song_lua_held_inputs(&mut self) -> SongLuaHeldInputs { std::mem::take(&mut self.song_lua_held_inputs) }
-    pub fn restore_song_lua_held_inputs(&mut self, held: SongLuaHeldInputs) { self.song_lua_held_inputs = held; }
 }
 
-fn dispatch_song_lua_input(state: &mut State, event: &InputEvent, physical: Option<deadsync_input::PhysicalInput>) {
-    if state.song_lua.is_none() || state.song_lua_ended { return; }
-    use deadsync_song_lua::SongLuaInputType;
-    // Release aliases exist to clear menu repeat state. They are not another
-    // physical input and must not call authored callbacks a second time.
-    if let Some(previous) = state.song_lua_last_input
-        && previous.timestamp == event.timestamp && previous.input_slot == event.input_slot
-        && previous.source == event.source
-        && event.action.primary_from_menu_alias() == Some(previous.action)
-    { return; }
-    state.song_lua_last_input = Some(*event);
-    state.song_lua_held_inputs.0.retain(|(held, _, _)| held.source != event.source
-        || held.input_slot != event.input_slot || held.action != event.action);
-    if event.pressed { state.song_lua_held_inputs.0.push((*event, physical, 0.0)); }
-    dispatch_song_lua_callback(state, event, physical, if event.pressed { SongLuaInputType::FirstPress } else { SongLuaInputType::Release });
+pub const fn toggle_lobby_hud(state: &mut State) {
+    state.presentation.lobby_hud_visibility.toggle();
 }
 
-fn dispatch_song_lua_callback(state: &mut State, event: &InputEvent, physical: Option<deadsync_input::PhysicalInput>, kind: deadsync_song_lua::SongLuaInputType) {
-    use deadsync_song_lua::SongLuaInputEvent;
-    let (cabinet, button, menu) = match event.action {
-        VirtualAction::p1_left => (0, "Left", "MenuLeft"),
-        VirtualAction::p1_right => (0, "Right", "MenuRight"),
-        VirtualAction::p1_up => (0, "Up", "MenuUp"),
-        VirtualAction::p1_down => (0, "Down", "MenuDown"),
-        VirtualAction::p2_left => (1, "Left", "MenuLeft"),
-        VirtualAction::p2_right => (1, "Right", "MenuRight"),
-        VirtualAction::p2_up => (1, "Up", "MenuUp"),
-        VirtualAction::p2_down => (1, "Down", "MenuDown"),
-        VirtualAction::p1_start => (0, "Start", "Start"),
-        VirtualAction::p2_start => (1, "Start", "Start"),
-        VirtualAction::p1_select => (0, "Select", "Select"),
-        VirtualAction::p2_select => (1, "Select", "Select"),
-        VirtualAction::p1_back => (0, "Back", "Back"),
-        VirtualAction::p2_back => (1, "Back", "Back"),
-        VirtualAction::p1_menu_left => (0, "MenuLeft", "MenuLeft"),
-        VirtualAction::p1_menu_right => (0, "MenuRight", "MenuRight"),
-        VirtualAction::p1_menu_up => (0, "MenuUp", "MenuUp"),
-        VirtualAction::p1_menu_down => (0, "MenuDown", "MenuDown"),
-        VirtualAction::p2_menu_left => (1, "MenuLeft", "MenuLeft"),
-        VirtualAction::p2_menu_right => (1, "MenuRight", "MenuRight"),
-        VirtualAction::p2_menu_up => (1, "MenuUp", "MenuUp"),
-        VirtualAction::p2_menu_down => (1, "MenuDown", "MenuDown"),
-        VirtualAction::p1_center => (0, "Center", ""),
-        VirtualAction::p2_center => (1, "Center", ""),
-        _ => return,
-    };
-    let player = if state.gameplay.num_players() == 1 {
-        let active = usize::from(state.runtime_view.player_side == profile_data::PlayerSide::P2);
-        if !state.runtime_view.play_style.is_double() && cabinet != active { return; }
-        active
-    } else { cabinet };
-    let joystick = event.source == deadsync_core::input::InputSource::Gamepad;
-    let (device, device_button) = song_lua_device_names(physical);
-    let input = SongLuaInputEvent {
-        player: Some(player), controller: Some(cabinet), button, game_button: menu,
-        kind,
-        device: &device,
-        device_button: &device_button, level: if event.pressed { 1.0 } else { 0.0 },
-        z: 0, down: event.pressed, ago: event.timestamp.elapsed().as_secs_f64(),
-        is_joystick: joystick, is_mouse: false,
-    };
-    handle_song_lua_input(state, &input);
-}
-
-/// The screen's callback input route, shared by hardware and recorded native
-/// input owners. Callback return values do not suppress normal gameplay input.
+/// Compatibility callback route for hardware and recorded native input owners.
 pub fn handle_song_lua_input(state: &mut State, input: &deadsync_song_lua::SongLuaInputEvent<'_>) {
-    if state.song_lua_ended { return; }
-    let Some(scene) = &mut state.song_lua else { return; };
-    if let Err(error) = scene.refresh_gameplay_statistics(&state.gameplay) {
-        state.song_lua_output.errors.push(error.to_string());
-    }
-    match scene.input(&input) {
-        Ok((_, output)) => {
-            // GameLoop delivers callbacks after ScreenManager::Update and
-            // before Draw. Preserve delayed screen actions across output drains.
-            match output.request.as_ref() {
-                Some(deadsync_song_lua::SongLuaLiveRequest::NewScreen(screen)) if screen=="ScreenGameplay" => {
-                    state.song_lua_draw_reload_pending=true;
-                }
-                Some(deadsync_song_lua::SongLuaLiveRequest::Transition(message)) if message=="SM_DoNextScreen" && state.song_lua_out.is_none() => {
-                    state.gameplay.progress.stage.song_completed_naturally=true;
-                    state.song_lua_out=Some(SongLuaOut {phase:0,left:TRANSITION_OUT_DELAY});
-                }
-                _ => {}
-            }
-
-            scene.apply_output_player_writes(&output, &mut state.gameplay);
-            state.song_lua_output.append(output);
-            if let Err(error) = scene.prepare_gameplay_player_options(&mut state.gameplay) {
-                state.song_lua_output.errors.push(error.to_string());
-            }
-            if let Err(error) = scene.write_visuals(&mut state.gameplay.mods.song_lua_visuals) {
-                state.song_lua_output.errors.push(error);
-            }
-        }
-        Err(error) => state.song_lua_output.errors.push(error.to_string()),
-    }
-}
-
-fn song_lua_device_names(physical: Option<deadsync_input::PhysicalInput>) -> (String, String) {
-    use deadsync_input::PhysicalInput;
-    use deadlib_platform::input::{KeyCode, PadDir};
-    let (device, button) = match physical {
-        Some(PhysicalInput::Key(key)) => {
-            let name = match key {
-                KeyCode::ArrowLeft => "left".into(), KeyCode::ArrowRight => "right".into(),
-                KeyCode::ArrowUp => "up".into(), KeyCode::ArrowDown => "down".into(),
-                KeyCode::Enter => "enter".into(), KeyCode::Escape => "escape".into(),
-                KeyCode::Space => "space".into(), KeyCode::Tab => "tab".into(),
-                KeyCode::Backspace => "backspace".into(),
-                KeyCode::ControlLeft => "left ctrl".into(), KeyCode::ControlRight => "right ctrl".into(),
-                KeyCode::ShiftLeft => "left shift".into(), KeyCode::ShiftRight => "right shift".into(),
-                KeyCode::AltLeft => "left alt".into(), KeyCode::AltRight => "right alt".into(),
-                KeyCode::SuperLeft => "left super".into(), KeyCode::SuperRight => "right super".into(),
-                KeyCode::PageUp => "pgup".into(), KeyCode::PageDown => "pgdn".into(),
-                KeyCode::Home => "home".into(), KeyCode::End => "end".into(),
-                KeyCode::Insert => "insert".into(), KeyCode::Delete => "delete".into(),
-                KeyCode::Comma => "comma".into(), KeyCode::Period => "period".into(),
-                KeyCode::Backslash => "backslash".into(), KeyCode::Minus => "-".into(),
-                KeyCode::Equal => "=".into(), KeyCode::BracketLeft => "[".into(), KeyCode::BracketRight => "]".into(),
-                KeyCode::Semicolon => ";".into(), KeyCode::Quote => "'".into(), KeyCode::Backquote => "`".into(),
-                KeyCode::NumpadEnter => "KP enter".into(), KeyCode::NumpadAdd => "KP +".into(),
-                KeyCode::NumpadSubtract => "KP -".into(), KeyCode::NumpadMultiply => "KP *".into(),
-                KeyCode::NumpadDivide => "KP /".into(), KeyCode::NumpadDecimal => "KP .".into(),
-                _ => { let key = format!("{key:?}");
-                    if let Some(key)=key.strip_prefix("Key").or_else(|| key.strip_prefix("Digit")) { key.to_ascii_lowercase() }
-                    else if key.strip_prefix('F').and_then(|n|n.parse::<u8>().ok()).is_some_and(|n|(1..=16).contains(&n)) {key}
-                    else if let Some(n)=key.strip_prefix("Numpad").filter(|n|n.len()==1 && n.as_bytes()[0].is_ascii_digit()) { format!("KP {n}") }
-                    else { "Invalid".into() }
-                }
-
-            };
-            ("InputDevice_Key".into(), name)
-        }
-        Some(PhysicalInput::PadDirection(id, dir)) => (format!("InputDevice_Joy{}", id.0+1),
-            match dir { PadDir::Left => "Left1", PadDir::Right => "Right1", PadDir::Up => "Up1", PadDir::Down => "Down1" }.into()),
-        Some(PhysicalInput::PadButton(id, code)) => (format!("InputDevice_Joy{}", id.0+1), if code.into_u32() < 32 { format!("B{}", code.into_u32()+1) } else { "Invalid".into() }),
-        None => return ("InputDevice_Invalid".into(), "DeviceButton_Invalid".into()),
-    };
-    (device, format!("DeviceButton_{button}"))
+    state.stage.song_lua.input(&mut state.stage.gameplay, input);
 }
 
 thread_local! {
@@ -3576,7 +2303,7 @@ fn visible_life_percent_text(
 }
 
 #[inline]
-fn life_swoosh_velocity_x(state: &State, player: usize) -> f32 {
+fn life_swoosh_velocity_x(state: &impl GameplayScreenView, player: usize) -> f32 {
     let song_position = state.notefield_song_position(player);
     if song_position.is_in_freeze || song_position.is_in_delay {
         0.0
@@ -3682,7 +2409,7 @@ fn sync_offset_overlay_message_from_values(
     (!message.is_empty()).then_some(message)
 }
 
-fn sync_offset_overlay_message(state: &State) -> Option<String> {
+fn sync_offset_overlay_message(state: &impl GameplayScreenView) -> Option<String> {
     sync_offset_overlay_message_from_values(
         state.initial_global_offset_seconds(),
         state.global_offset_seconds(),
@@ -3836,10 +2563,10 @@ fn resolve_sync_overlay_text(
     cache.borrow_mut().resolve(input)
 }
 
-fn sync_overlay_text(state: &State) -> Option<(Arc<str>, usize)> {
+fn sync_overlay_text(state: &impl GameplayScreenView) -> Option<(Arc<str>, usize)> {
     let input = SyncOverlayTextInput {
         autoplay_enabled: state.autoplay_enabled(),
-        replay_status: state.replay_status_text.as_ref(),
+        replay_status: state.presentation().replay_status_text.as_ref(),
         timing_tick_status: state.timing_tick_status_line(),
         autosync_status: autosync_mode_status_line(state.autosync_mode()),
         initial_global_offset: state.initial_global_offset_seconds(),
@@ -3847,22 +2574,28 @@ fn sync_overlay_text(state: &State) -> Option<(Arc<str>, usize)> {
         initial_song_offset: state.initial_song_offset_seconds(),
         song_offset: state.song_offset_seconds(),
     };
-    resolve_sync_overlay_text(&state.sync_overlay_text_cache, input)
+    resolve_sync_overlay_text(&state.presentation().sync_overlay_text_cache, input)
 }
 
-fn push_sync_overlay(actors: &mut Vec<Actor>, state: &State) {
+fn push_sync_overlay(actors: &mut Vec<Actor>, state: &impl GameplayScreenView) {
     let status_line_count = if let Some((status_text, line_count)) = sync_overlay_text(state) {
-        actors.push(act!(text:
-            font("miso"):
-            settext(status_text):
-            align(0.5, 0.5):
-            xy(screen_center_x(), screen_center_y() + 150.0):
-            horizalign(center):
-            shadowlength(2.0):
-            strokecolor(0.0, 0.0, 0.0, 1.0):
-            diffuse(1.0, 1.0, 1.0, 1.0):
-            z(TOP_SCREEN_HUD_Z)
-        ));
+        if let Some(hud) = &state.presentation().hud
+            && status_text.as_ref() == "AutoPlay"
+        {
+            (hud.autoplay_label)(actors);
+        } else {
+            actors.push(act!(text:
+                font("miso"):
+                settext(status_text):
+                align(0.5, 0.5):
+                xy(screen_center_x(), screen_center_y() + 150.0):
+                horizalign(center):
+                shadowlength(2.0):
+                strokecolor(0.0, 0.0, 0.0, 1.0):
+                diffuse(1.0, 1.0, 1.0, 1.0):
+                z(TOP_SCREEN_HUD_Z)
+            ));
+        }
         line_count
     } else {
         0
@@ -3913,7 +2646,7 @@ fn push_sync_overlay(actors: &mut Vec<Actor>, state: &State) {
 }
 
 #[inline(always)]
-fn cached_autosync_text(state: &State, old_offset: f32, new_offset: f32) -> Arc<str> {
+fn cached_autosync_text(state: &impl GameplayScreenView, old_offset: f32, new_offset: f32) -> Arc<str> {
     let key = AutosyncTextKey {
         mode: state.autosync_mode() as u8,
         old_offset_bits: old_offset.to_bits(),
@@ -3938,16 +2671,16 @@ pub fn prewarm_text_layout(
     cache: &mut TextLayoutCache,
     scratch: &mut ComposeScratch,
     fonts: &font::FontMap,
-    state: &State,
+    state: &impl GameplayScreenView,
 ) {
-    let policy = state.runtime_view.policy;
+    let policy = state.presentation().runtime_view.policy;
     prewarm_score_counter_layout(
         cache,
         fonts,
-        machine_font_key(state.machine_font(), FontRole::Numbers),
+        machine_font_key(state.presentation().machine_font(), FontRole::Numbers),
     );
-    if !state.rate_text.is_empty() {
-        cache.prewarm_text(fonts, "miso", state.rate_text.as_ref(), None);
+    if !state.presentation().rate_text.is_empty() {
+        cache.prewarm_text(fonts, "miso", state.presentation().rate_text.as_ref(), None);
     }
     prewarm_life_text_slots(cache, scratch, fonts, state.num_players());
     prewarm_bpm_text_slot(cache, scratch, fonts);
@@ -3957,7 +2690,7 @@ pub fn prewarm_text_layout(
         let meter_text = cached_meter_text(chart.meter);
         cache.prewarm_text(
             fonts,
-            machine_font_key(state.machine_font(), FontRole::Header),
+            machine_font_key(state.presentation().machine_font(), FontRole::Header),
             meter_text.as_ref(),
             None,
         );
@@ -3970,8 +2703,8 @@ pub fn prewarm_text_layout(
     }
     cache.prewarm_text(
         fonts,
-        machine_font_key(state.machine_font(), FontRole::Header),
-        state.stage_intro_text.as_ref(),
+        machine_font_key(state.presentation().machine_font(), FontRole::Header),
+        state.presentation().stage_intro_text.as_ref(),
         None,
     );
     cache.prewarm_text(fonts, "miso", "Assist Tick", None);
@@ -3992,7 +2725,7 @@ pub fn prewarm_text_layout(
     );
     cache.prewarm_text(fonts, "miso", &tr("Lobby", "DisconnectBasicPrompt"), None);
     cache.prewarm_text(fonts, "miso", &tr("Gameplay", "DontGoBack"), None);
-    if let Some(text) = state.replay_status_text.as_ref() {
+    if let Some(text) = state.presentation().replay_status_text.as_ref() {
         cache.prewarm_text(fonts, "miso", text.as_ref(), None);
     }
     if let Some(text) = sync_offset_overlay_message(state) {
@@ -4013,7 +2746,7 @@ pub fn prewarm_text_layout(
         let text = cached_autosync_text(state, old_offset, new_offset);
         cache.prewarm_text(fonts, "miso", text.as_ref(), None);
     }
-    if !state.runtime_view.policy.smx_input
+    if !state.presentation().runtime_view.policy.smx_input
         || !state
             .profiles()
             .iter()
@@ -4022,7 +2755,7 @@ pub fn prewarm_text_layout(
     {
         return;
     }
-    let font_name = machine_font_key(state.machine_font(), FontRole::Normal);
+    let font_name = machine_font_key(state.presentation().machine_font(), FontRole::Normal);
     cache.prewarm_u16_domain(fonts, font_name, 0, 500, None, TextAlign::Left);
     scratch.prewarm_draw_sort(16);
 }
@@ -4030,24 +2763,23 @@ pub fn prewarm_text_layout(
 /// Reserve the presentation buffers behind the bounded per-player notefield
 /// actor envelope before the song starts. Song Lua can still exceed this base
 /// envelope and is measured separately by its fixture class.
-pub fn prewarm_compose_storage(scratch: &mut ComposeScratch, state: &State) {
-    let players = state.num_players();
-    let draw_floor = PLAYER_ACTOR_SCRATCH_CAPACITY.saturating_mul(players);
-    let sorted_sprite_floor = usize::from(players > 1).saturating_mul(draw_floor);
-    let textured_mesh_floor =
-        NOTEFIELD_HUD_ACTOR_SCRATCH_CAPACITY.saturating_mul(players.saturating_add(1));
-    scratch.retain_working_set_headroom(
-        draw_floor,
-        sorted_sprite_floor,
-        textured_mesh_floor,
-        NOTEFIELD_HUD_ACTOR_SCRATCH_CAPACITY,
-    );
+pub fn prewarm_compose_storage(scratch: &mut ComposeScratch, state: &impl GameplayScreenView) {
+    deadsync_assets::gameplay_presentation::prewarm_compose_storage(scratch, state.num_players());
 }
 
 // --- TRANSITIONS ---
 pub fn in_transition(
     state: Option<&State>,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
+    is_restart: bool,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+) -> (Vec<Actor>, f32) {
+    in_transition_for(state, asset_manager, is_restart, visual_policy)
+}
+
+fn in_transition_for(
+    state: Option<&impl GameplayScreenView>,
+    asset_manager: &dyn AssetView,
     is_restart: bool,
     visual_policy: crate::views::SimplyLoveVisualPolicyView,
 ) -> (Vec<Actor>, f32) {
@@ -4058,28 +2790,20 @@ pub fn in_transition(
     };
     let Some(state) = state else {
         // Song initialization must finish before the entry animation begins.
-        let cover = act!(quad:
-            align(0.0, 0.0): xy(0.0, 0.0):
-            zoomto(screen_width(), screen_height()):
-            diffuse(0.0, 0.0, 0.0, 1.0):
-            z(1200)
-        );
-        return (vec![cover], duration);
+        return (deadsync_assets::gameplay_presentation::loading_cover(), duration);
     };
-    state
-        .notefield_combo_assets
-        .prewarm(&visual_policy.assets.effects);
-    if state.hide_song_intro {
+    let presentation = state.presentation();
+    if presentation.hide_song_intro {
         return (Vec::new(), duration);
     }
     if is_restart {
         let _ = intro_text_target_x(
             state,
             asset_manager,
-            state.stage_intro_text.as_ref(),
-            state.runtime_view.play_style,
-            state.runtime_view.player_side,
-            state.runtime_view.policy.center_single_notefield,
+            presentation.stage_intro_text.as_ref(),
+            presentation.runtime_view.play_style,
+            presentation.runtime_view.player_side,
+            presentation.runtime_view.policy.center_single_notefield,
         );
         // SL/zmod parity: on a song restart, skip the splode + stage-text
         // splash and run only a brief fade-from-black so the first gameplay
@@ -4095,15 +2819,15 @@ pub fn in_transition(
         );
         return (vec![actor], TRANSITION_IN_RESTART_DURATION);
     }
-    let text = state.stage_intro_text.clone();
+    let text = presentation.stage_intro_text.clone();
     let intro_color = color::decorative_rgba(state.player_color_index());
     let text_target_x = intro_text_target_x(
         state,
         asset_manager,
         text.as_ref(),
-        state.runtime_view.play_style,
-        state.runtime_view.player_side,
-        state.runtime_view.policy.center_single_notefield,
+        presentation.runtime_view.play_style,
+        presentation.runtime_view.player_side,
+        presentation.runtime_view.policy.center_single_notefield,
     );
     let splode_tex = visual_policy.assets.effects.gameplayin_splode;
     let minisplode_tex = visual_policy.assets.effects.gameplayin_minisplode;
@@ -4177,9 +2901,13 @@ pub fn out_transition() -> (Vec<Actor>, f32) {
     (vec![actor], TRANSITION_OUT_DURATION)
 }
 
-pub fn push_song_lua_out(actors: &mut Vec<Actor>, state: &State) {
-    let Some(out) = &state.song_lua_out else { return; };
-    let alpha = if out.phase == 0 { 0.0 } else { 1.0 - out.left / TRANSITION_OUT_FADE_DURATION };
+pub fn push_song_lua_out(actors: &mut Vec<Actor>, stage: &ActiveGameplayStage) {
+    if let Some(out) = stage.song_lua.out_transition() {
+        push_song_lua_fade(actors, out.fade_progress());
+    }
+}
+
+fn push_song_lua_fade(actors: &mut Vec<Actor>, alpha: f32) {
     actors.push(act!(quad:
         align(0.0, 0.0): xy(0.0, 0.0):
         zoomto(screen_width(), screen_height()):
@@ -4189,368 +2917,13 @@ pub fn push_song_lua_out(actors: &mut Vec<Actor>, state: &State) {
 
 // --- DRAWING ---
 
-#[inline(always)]
-fn white_texture_key() -> Arc<str> {
-    static WHITE_TEXTURE_KEY: OnceLock<Arc<str>> = OnceLock::new();
-    Arc::clone(WHITE_TEXTURE_KEY.get_or_init(|| Arc::from("__white")))
-}
-
-fn push_background(
-    actors: &mut Vec<Actor>,
-    state: &State,
-    bg_brightness: f32,
-    base_color: deadlib_present::color::Color,
-) {
-    let sw = screen_width();
-    let sh = screen_height();
-    let cx = screen_center_x();
-    let cy = screen_center_y();
-    let bg_brightness = bg_brightness.clamp(0.0, 1.0);
-
-    // Solid base fill behind everything. This is what shows when the song has no
-    // background image, and what the song background is dimmed toward as
-    // BGBrightness drops on the default path.
-    let mut base = shared_banner::cover_sprite(white_texture_key(), cx, cy, sw, sh, 1.0, -101);
-    if let Actor::Sprite { tint, .. } = &mut base {
-        *tint = base_color.to_rgba();
-    }
-    actors.push(base);
-
-    push_current_bgchange_media(actors, state, bg_brightness, cx, cy, sw, sh);
-    push_bgchange_transition(actors, state, bg_brightness, cx, cy, sw, sh);
-    // A non-default GameplayBgColor mirrors Chris's Simply Love underlay quad:
-    // it covers song art but stays behind the notefield, filters, and HUD.
-    push_custom_gameplay_backdrop(actors, base_color);
-    push_layer2_bganimations(actors, state);
-}
-
-fn active_background_change(state: &State) -> Option<&SongBackgroundChange> {
-    state
-        .next_background_change_ix
-        .checked_sub(1)
-        .and_then(|ix| state.background_changes.get(ix))
-}
-
-#[inline(always)]
-fn active_background_start_sec(start_seconds: &[f32], next_change_ix: usize) -> Option<f32> {
-    next_change_ix
-        .checked_sub(1)
-        .and_then(|ix| start_seconds.get(ix))
-        .copied()
-}
-
 pub fn begin_background_transition(
     state: &mut State,
     previous_texture_key: Arc<str>,
     transition_name: &str,
     start_time: f32,
 ) {
-    let transition = if &*previous_texture_key == "__black" {
-        None
-    } else {
-        BackgroundTransition::from_name(transition_name)
-    };
-    state.previous_background_texture_key = transition.map(|_| previous_texture_key);
-    state.background_transition = transition;
-    state.background_transition_expired.set(false);
-    state.background_transition_start_time = start_time;
-}
-
-fn bgchange_tint(change: Option<&SongBackgroundChange>, brightness: f32) -> [f32; 4] {
-    let color = change.and_then(|change| change.color1).unwrap_or([1.0; 4]);
-    [color[0], color[1], color[2], color[3] * brightness]
-}
-
-fn bgchange_movie_viz_tint(change: Option<&SongBackgroundChange>, brightness: f32) -> [f32; 4] {
-    let color = change.and_then(|change| change.color2).unwrap_or([1.0; 4]);
-    [color[0], color[1], color[2], color[3] * brightness]
-}
-
-fn background_media_sprite(
-    key: Arc<str>,
-    tint: [f32; 4],
-    blend: BlendMode,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-) -> Actor {
-    let mut actor = shared_banner::cover_sprite(key, x, y, w, h, 1.0, -100);
-    if let Actor::Sprite {
-        tint: actor_tint,
-        blend: actor_blend,
-        ..
-    } = &mut actor
-    {
-        *actor_tint = tint;
-        *actor_blend = blend;
-    }
-    actor
-}
-
-fn push_current_bgchange_media(
-    actors: &mut Vec<Actor>,
-    state: &State,
-    bg_brightness: f32,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-) {
-    if &*state.background_texture_key == "__black" {
-        return;
-    }
-    let change = active_background_change(state);
-    if change.is_some_and(|change| change.effect_is("SongBgWithMovieViz")) {
-        if let Some(key) = state.song_background_key.as_ref() {
-            actors.push(background_media_sprite(
-                Arc::clone(key),
-                bgchange_tint(change, bg_brightness),
-                BlendMode::Alpha,
-                x,
-                y,
-                w,
-                h,
-            ));
-        }
-        actors.push(background_media_sprite(
-            state.background_texture_key.clone(),
-            bgchange_movie_viz_tint(change, bg_brightness),
-            BlendMode::Add,
-            x,
-            y,
-            w,
-            h,
-        ));
-    } else {
-        actors.push(background_media_sprite(
-            state.background_texture_key.clone(),
-            bgchange_tint(change, bg_brightness),
-            BlendMode::Alpha,
-            x,
-            y,
-            w,
-            h,
-        ));
-    }
-}
-
-fn push_bgchange_transition(
-    actors: &mut Vec<Actor>,
-    state: &State,
-    bg_brightness: f32,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-) {
-    let Some(key) = state.previous_background_texture_key.as_ref() else {
-        return;
-    };
-    if &**key == "__black" {
-        return;
-    }
-    let now = state.current_music_time_display();
-    let start_time = state.background_transition_start_time;
-    let Some((transition, progress)) = background_transition_frame(
-        state.background_transition,
-        &state.background_transition_expired,
-        start_time,
-        now,
-    ) else {
-        return;
-    };
-    let mut actor = background_media_sprite(
-        key.clone(),
-        [1.0, 1.0, 1.0, bg_brightness],
-        BlendMode::Alpha,
-        x,
-        y,
-        w,
-        h,
-    );
-    apply_bgchange_transition(&mut actor, transition, progress, w, h);
-    actors.push(actor);
-}
-
-fn background_transition_frame(
-    transition: Option<BackgroundTransition>,
-    expired: &Cell<bool>,
-    start_time: f32,
-    now: f32,
-) -> Option<(BackgroundTransition, f32)> {
-    let current = transition?;
-    if expired.get() && now >= start_time + current.duration() {
-        return None;
-    }
-    let progress = ((now - start_time) / current.duration()).clamp(0.0, 1.0);
-    if progress >= 1.0 {
-        expired.set(true);
-        return None;
-    }
-    expired.set(false);
-    Some((current, progress))
-}
-
-fn apply_bgchange_transition(
-    actor: &mut Actor,
-    transition: BackgroundTransition,
-    progress: f32,
-    screen_w: f32,
-    screen_h: f32,
-) {
-    let Actor::Sprite {
-        offset,
-        tint,
-        cropleft,
-        cropright,
-        croptop,
-        cropbottom,
-        fadeleft,
-        faderight,
-        fadetop,
-        fadebottom,
-        ..
-    } = actor
-    else {
-        return;
-    };
-    match transition {
-        BackgroundTransition::CrossFade(_) => tint[3] *= 1.0 - progress,
-        BackgroundTransition::SlideLeft => {
-            offset[0] = screen_w.mul_add(-progress, offset[0]);
-            tint[3] *= 1.0 - progress;
-        }
-        BackgroundTransition::SlideRight => {
-            offset[0] = screen_w.mul_add(progress, offset[0]);
-            tint[3] *= 1.0 - progress;
-        }
-        BackgroundTransition::SlideUp => {
-            offset[1] = screen_h.mul_add(-progress, offset[1]);
-            tint[3] *= 1.0 - progress;
-        }
-        BackgroundTransition::SlideDown => {
-            offset[1] = screen_h.mul_add(progress, offset[1]);
-            tint[3] *= 1.0 - progress;
-        }
-        BackgroundTransition::FadeUp => {
-            *cropbottom = 1.6f32.mul_add(progress, -0.3);
-            *fadebottom = 0.3;
-        }
-        BackgroundTransition::FadeDown => {
-            *croptop = 1.6f32.mul_add(progress, -0.3);
-            *fadetop = 0.3;
-        }
-        BackgroundTransition::FadeRight => {
-            *cropleft = 1.6f32.mul_add(progress, -0.3);
-            *fadeleft = 0.3;
-        }
-        BackgroundTransition::FadeLeft => {
-            *cropright = 1.6f32.mul_add(progress, -0.3);
-            *faderight = 0.3;
-        }
-        BackgroundTransition::FadeCenterHorizontal => {
-            *croptop = 0.8f32.mul_add(progress, -0.3);
-            *cropbottom = 0.8f32.mul_add(progress, -0.3);
-            *fadetop = 0.3;
-            *fadebottom = 0.3;
-        }
-        BackgroundTransition::FadeCenterVertical => {
-            *cropleft = 0.8f32.mul_add(progress, -0.3);
-            *cropright = 0.8f32.mul_add(progress, -0.3);
-            *fadeleft = 0.3;
-            *faderight = 0.3;
-        }
-    }
-}
-
-const LAYER2_FLASH_SECONDS: f32 = 0.6;
-
-fn song_layer2_color(target: &SongBackgroundChangeTarget) -> Option<[f32; 4]> {
-    let SongBackgroundChangeTarget::Animation(name) = target else {
-        return None;
-    };
-    if name.eq_ignore_ascii_case("white flash") {
-        Some([1.0; 4])
-    } else if name.eq_ignore_ascii_case("yellow flash") {
-        Some([1.0, 1.0, 160.0 / 255.0, 1.0])
-    } else {
-        None
-    }
-}
-
-fn build_song_layer2_events(gameplay: &GameplayCoreState) -> Vec<SongLayer2Event> {
-    gameplay
-        .song()
-        .background_layer2_changes
-        .iter()
-        .map(|change| SongLayer2Event {
-            start_second: gameplay.timing().get_time_for_beat(change.start_beat),
-            color: song_layer2_color(&change.target),
-        })
-        .collect()
-}
-
-fn song_layer2_animation_from(
-    events: &[SongLayer2Event],
-    next_event_ix: &Cell<usize>,
-    now: f32,
-) -> Option<[f32; 4]> {
-    if !now.is_finite() {
-        return None;
-    }
-    let mut next_ix = next_event_ix.get().min(events.len());
-    while next_ix < events.len() && events[next_ix].start_second <= now {
-        next_ix += 1;
-    }
-    while next_ix > 0 && events[next_ix - 1].start_second > now {
-        next_ix -= 1;
-    }
-    next_event_ix.set(next_ix);
-
-    let event = next_ix.checked_sub(1).and_then(|index| events.get(index))?;
-    let elapsed = now - event.start_second;
-    if !(0.0..=LAYER2_FLASH_SECONDS).contains(&elapsed) {
-        return None;
-    }
-    let mut color = event.color?;
-    let progress = (elapsed / LAYER2_FLASH_SECONDS).clamp(0.0, 1.0);
-    color[3] *= 1.0 - progress * progress;
-    Some(color)
-}
-
-fn push_layer2_bganimations(actors: &mut Vec<Actor>, state: &State) {
-    let now = state.current_music_time_display();
-    let Some(color) = song_layer2_animation_from(
-        &state.song_layer2_events,
-        &state.next_song_layer2_event_ix,
-        now,
-    ) else {
-        return;
-    };
-    actors.push(act!(quad:
-        align(0.5, 0.5): xy(screen_center_x(), screen_center_y()):
-        setsize(screen_width() * 2.0, screen_height() * 2.0):
-        diffuse(color[0], color[1], color[2], color[3]):
-        z(-98)
-    ));
-}
-
-fn custom_gameplay_backdrop_enabled(color: deadlib_present::color::Color) -> bool {
-    color != deadlib_present::color::Color::BLACK
-}
-
-fn push_custom_gameplay_backdrop(actors: &mut Vec<Actor>, color: deadlib_present::color::Color) {
-    if !custom_gameplay_backdrop_enabled(color) {
-        return;
-    }
-    let rgba = color.to_rgba();
-    actors.push(act!(quad:
-        align(0.0, 0.0): xy(0.0, 0.0):
-        setsize(screen_width(), screen_height()):
-        diffuse(rgba[0], rgba[1], rgba[2], rgba[3]):
-        z(-99)
-    ));
+    state.presentation.background.begin_transition(previous_texture_key, transition_name, start_time);
 }
 
 fn gameplay_header_rgba(color: deadlib_present::color::Color) -> [f32; 4] {
@@ -4563,9 +2936,9 @@ fn gameplay_header_rgba(color: deadlib_present::color::Color) -> [f32; 4] {
 
 /// Prepare Simply Love fragments; chart order and captures are chosen by shared playback.
 pub fn frame_layers<'a>(
-    state: &'a State,
+    state: &'a impl GameplayScreenView,
     scratch: &'a mut GameplayFrameScratch,
-    asset_manager: &'a AssetManager,
+    asset_manager: &'a dyn AssetView,
     view: ActorViewOverride,
     visual_policy: crate::views::SimplyLoveVisualPolicyView,
 ) -> impl FnMut(
@@ -4578,14 +2951,16 @@ pub fn frame_layers<'a>(
         lobby_hud_cache,
         lobby_hud_status_scratch,
         bpm_text,
+        score_counters,
         presentation_skeleton,
     } = scratch;
     presentation_skeleton.prepare();
-    let play_style = state.hud_snapshot.play_style;
-    let player_side = state.hud_snapshot.player_side;
+    let presentation = state.presentation();
+    let play_style = presentation.hud_snapshot.play_style;
+    let player_side = presentation.hud_snapshot.player_side;
     let is_p2_single = profile_data::is_single_p2_side(play_style, player_side);
     let runtime_player_is_p2 = profile_data::runtime_player_is_p2(play_style, player_side);
-    let policy = state.runtime_view.policy;
+    let policy = presentation.runtime_view.policy;
     let notefield_view = view.notefield;
     let center_1player_notefield =
         policy.center_single_notefield || notefield_view.force_center_1player;
@@ -4602,6 +2977,8 @@ pub fn frame_layers<'a>(
             push_background(
                 actors,
                 state,
+                &presentation.background,
+                presentation.hud.as_ref().map(|hud| hud.fallback_background),
                 policy.background_brightness,
                 policy.background_color,
             );
@@ -4657,15 +3034,14 @@ pub fn frame_layers<'a>(
             }
         }
         ScreenLayer::Lobby => {
-            let joined_lobby = state.runtime_view.lobby.snapshot.joined_lobby.is_some();
-            if state
-                .lobby_hud_visibility
+            let joined_lobby = state.lobby().runtime_view().snapshot.joined_lobby.is_some();
+            if presentation.lobby_hud_visibility
                 .should_render(joined_lobby, gameplay_lobby_wait_active(state))
             {
                 let has_status = write_gameplay_lobby_hud_status(state, lobby_hud_status_scratch);
                 let joined = state
-                    .runtime_view
-                    .lobby
+                    .lobby()
+                    .runtime_view()
                     .snapshot
                     .joined_lobby
                     .as_ref()
@@ -4679,8 +3055,8 @@ pub fn frame_layers<'a>(
                         z: 995,
                         show_song_info: false,
                         status_text: has_status.then_some(lobby_hud_status_scratch.as_str()),
-                        joined_sides: state.runtime_view.joined,
-                        player_side: state.runtime_view.player_side,
+                        joined_sides: presentation.runtime_view.joined,
+                        player_side: presentation.runtime_view.player_side,
                     },
                 );
             }
@@ -4699,6 +3075,64 @@ pub fn frame_layers<'a>(
             }
         }
         ScreenLayer::Danger => {
+            if let Some(hud) = &presentation.hud {
+                if policy.background_brightness <= 0.0 {
+                    return;
+                }
+                let both_sides = play_style.is_double() || play_style.is_routine();
+                let count = if play_style.is_routine() {
+                    1
+                } else {
+                    state.num_players()
+                };
+                if hud.warning_scope == deadsync_theme::views::GameplayWarningScope::AllPlayers {
+                    let mut active = false;
+                    let mut clock = 0.0f32;
+                    let all_low = count > 0 && (0..count).all(|index| {
+                        let profile = &state.profiles()[index];
+                        let player = &state.players()[index];
+                        let failed = player.is_failing || player.life <= 0.0;
+                        active |= !failed;
+                        clock = clock.max(presentation.warning_seconds[index]);
+                        player.life < hud.danger_threshold
+                            && !profile.hide_lifebar
+                            && !profile.hide_danger
+                    });
+                    if all_low && active {
+                        (hud.background_warning)(
+                            actors,
+                            GameplayBackgroundWarningView {
+                                p2: false,
+                                both_sides: true,
+                                failed: false,
+                                danger_seconds: clock,
+                                brightness: policy.background_brightness,
+                            },
+                        );
+                    }
+                    return;
+                }
+                for player_idx in 0..count {
+                    let profile = &state.profiles()[player_idx];
+                    let player = &state.players()[player_idx];
+                    let failed = player.is_failing || player.life <= 0.0;
+                    if (!profile.hide_lifebar && failed)
+                        || shows_life_warning(profile, player.life, failed, hud.danger_threshold)
+                    {
+                        (hud.background_warning)(
+                            actors,
+                            GameplayBackgroundWarningView {
+                                p2: is_p2_single || player_idx > 0,
+                                both_sides,
+                                failed,
+                                danger_seconds: presentation.warning_seconds[player_idx],
+                                brightness: policy.background_brightness,
+                            },
+                        );
+                    }
+                }
+                return;
+            }
             let sw = screen_width();
             let sh = screen_height();
             let cx = screen_center_x();
@@ -4768,7 +3202,7 @@ pub fn frame_layers<'a>(
                         }
                         actors.push(act!(quad:
                             align(0.5, 0.5): xy(field_x, screen_center_y()):
-                            zoomto(state.notefield_width(player_idx), screen_height()):
+                            zoomto(presentation.notefield_width(player_idx), screen_height()):
                             diffuse(0.0, 0.0, 0.0, filter_alpha):
                             z(-99)
                         ));
@@ -4777,6 +3211,9 @@ pub fn frame_layers<'a>(
             }
         }
         ScreenLayer::Header => {
+            if presentation.hud.is_some() {
+                return;
+            }
             let header_rgba = gameplay_header_rgba(policy.background_color);
             presentation_skeleton.push(STATIC_HEADER, actors, |actors| {
                 actors.push(act!(quad:
@@ -4881,7 +3318,7 @@ pub fn frame_layers<'a>(
                     ));
                 });
 
-                if let Some(mesh) = &state.density_graph.top_mesh[player_idx]
+                if let Some(mesh) = &presentation.density_graph.top_mesh[player_idx]
                     && !mesh.is_empty()
                 {
                     actors.push(Actor::Mesh {
@@ -4890,6 +3327,7 @@ pub fn frame_layers<'a>(
                         size: [SizeSpec::Px(graph_w), SizeSpec::Px(graph_mesh_h)],
                         tint: [1.0; 4],
                         vertices: mesh.clone(),
+                        vertex_color_encoding: Default::default(),
                         visible: true,
                         blend: BlendMode::Alpha,
                         z: 85,
@@ -4923,7 +3361,7 @@ pub fn frame_layers<'a>(
                     [None, None];
                 for &(player_idx, player_side, field_x, ..) in &players[..player_count] {
                     if player_idx < 2 {
-                        let half_w = state.notefield_width(player_idx) * 0.5;
+                        let half_w = presentation.notefield_width(player_idx) * 0.5;
                         field_geom[player_idx] =
                             Some((player_side, field_x - half_w, field_x + half_w));
                     }
@@ -4979,21 +3417,41 @@ pub fn frame_layers<'a>(
                 let profile = &state.profiles()[player_idx];
                 // Difficulty Box
                 let y = DIFFICULTY_METER_Y;
-                let static_slot = [STATIC_DIFFICULTY_P1, STATIC_DIFFICULTY_P2][player_idx.min(1)];
-                presentation_skeleton.push(static_slot, actors, |actors| {
+                let chart = &state.charts()[player_idx];
+                let hud_golf = presentation.hud.as_ref().and_then(|_| {
+                    crate::screens::components::gameplay::golf::score(state, player_idx)
+                });
+                if let Some(hud) = &presentation.hud
+                    && hud_golf.is_none()
+                {
+                    (hud.difficulty)(
+                        actors,
+                        GameplayDifficultyView {
+                            p2: player_side == profile_data::PlayerSide::P2,
+                            reverse: profile.reverse_scroll,
+                            difficulty: &chart.difficulty,
+                            description: &chart.description,
+                            meter: chart.meter,
+                            motion: view.hud_motion,
+                        },
+                    );
+                } else {
+                    let static_slot = [STATIC_DIFFICULTY_P1, STATIC_DIFFICULTY_P2][player_idx.min(1)];
+                    presentation_skeleton.push(static_slot, actors, |actors| {
                 let diff_x = difficulty_meter_x(
                     state,
                     profile,
                     player_idx,
                     player_side,
                     field_x,
-                    state.notefield_width(player_idx),
+                    presentation.notefield_width(player_idx),
                     diff_x,
                 );
-                let chart = &state.charts()[player_idx];
-                if let Some((_, par)) = crate::screens::components::gameplay::golf::score(state, player_idx) {
+                if let Some((_, par)) = hud_golf.or_else(|| {
+                    crate::screens::components::gameplay::golf::score(state, player_idx)
+                }) {
                     crate::screens::components::gameplay::golf::push_par_badge(
-                        actors, state.machine_font(), par, [diff_x, y],
+                        actors, presentation.machine_font(), par, [diff_x, y],
                     );
                     return;
                 }
@@ -5019,7 +3477,7 @@ pub fn frame_layers<'a>(
                     0.0
                 };
                 actors.push(act!(text:
-                    font(machine_font_key(state.machine_font(), FontRole::Header)): settext(meter_text): align(0.5, 0.5): xy(diff_x, y + meter_y):
+                    font(machine_font_key(presentation.machine_font(), FontRole::Header)): settext(meter_text): align(0.5, 0.5): xy(diff_x, y + meter_y):
                     zoom(0.4): diffuse(0.0, 0.0, 0.0, 1.0): z(90)
                 ));
                 if policy.zmod_rating_box_text {
@@ -5032,7 +3490,8 @@ pub fn frame_layers<'a>(
                         z(90)
                     ));
                 }
-            });
+                    });
+                }
 
                 // Score Display
                 let note_field_is_centered = (field_x - screen_center_x()).abs() < 1.0;
@@ -5075,10 +3534,9 @@ pub fn frame_layers<'a>(
 
                 if !profile.hide_score && !hide_score_for_top_graph && !score_in_versus_step_stats {
                     let show_ex_score = profile.show_ex_score;
-                    let show_hard_ex_score = show_ex_score
-                        && profile.show_hard_ex_score
-                        && crate::screens::components::gameplay::golf::score(state, player_idx)
-                            .is_none();
+                    let (score_value, mut score_color, is_golf) =
+                        score_value_color(state, player_idx);
+                    let show_hard_ex_score = show_ex_score && profile.show_hard_ex_score && !is_golf;
                     let score_mode = score_display_mode_from_profile(profile.score_display_mode);
                     // EX and H.EX share one score snapshot.
                     let ex_score = show_ex_score.then(|| {
@@ -5087,26 +3545,47 @@ pub fn frame_layers<'a>(
                             player_blue_window_ms(state, player_idx),
                         )
                     });
-                    let (score_value, mut score_color) = score_value_color(state, player_idx);
                     score_color[3] *= score_alphas[player_idx];
 
                     let is_p2_side = player_side == profile_data::PlayerSide::P2;
-                    // Arrow Cloud parity: EX remains the "normal" score position/anchor.
-                    // H.EX is placed at a different x on P2 so it appears to the left of EX.
-                    push_score_counter(
-                        actors,
-                        asset_manager.fonts(),
-                        ScoreCounterParams {
-                            value: score_value,
-                            font: machine_font_key(state.machine_font(), FontRole::Numbers),
-                            position: [score_x, score_y],
-                            align: [1.0, 1.0],
-                            text_align: TextAlign::Right,
-                            zoom: score_zoom,
-                            color: score_color,
-                            z: 90,
-                        },
-                    );
+                    if let Some(hud) = &presentation.hud
+                        && step_stats_score_pos.is_none()
+                        && !single_score_swapped
+                        && !show_hard_ex_score
+                        && !is_golf
+                    {
+                        (hud.percentage_score)(
+                            actors,
+                            GameplayScoreView {
+                                p2: is_p2_side,
+                                doubles: play_style.is_double(),
+                                numeric_score: state.players()[player_idx].stage_score.score,
+                                percent: score_value,
+                                rgba: score_color,
+                                ex: show_ex_score,
+                                motion: view.hud_motion,
+                            },
+                        );
+                    } else {
+                        // EX keeps the normal anchor. On P2 H.EX is placed to its left.
+                        score_counters[player_idx][0].push(
+                            actors,
+                            asset_manager.fonts(),
+                            ScoreCounterParams {
+                                value: score_value,
+                                font: machine_font_key(
+                                    presentation.machine_font(),
+                                    FontRole::Numbers,
+                                ),
+                                position: [score_x, score_y],
+                                align: [1.0, 1.0],
+                                text_align: TextAlign::Right,
+                                zoom: score_zoom,
+                                color: score_color,
+                                z: 90,
+                            },
+                        );
+                    }
 
                     crate::screens::components::gameplay::golf::push_details(
                         actors,
@@ -5139,12 +3618,12 @@ pub fn frame_layers<'a>(
                         };
                         let hard_ex_zoom = step_stats_score_pos.map_or(0.25, |_| 0.13);
 
-                        push_score_counter(
+                        score_counters[player_idx][1].push(
                             actors,
                             asset_manager.fonts(),
                             ScoreCounterParams {
                                 value: hard_ex_percent.max(0.0),
-                                font: machine_font_key(state.machine_font(), FontRole::Numbers),
+                                font: machine_font_key(presentation.machine_font(), FontRole::Numbers),
                                 position: [hard_ex_x, hard_ex_y],
                                 align: if is_p2_side { [1.0, 0.0] } else { [0.0, 0.0] },
                                 text_align: if is_p2_side {
@@ -5160,8 +3639,8 @@ pub fn frame_layers<'a>(
                     }
                 }
             }
-            // Current BPM Display (1:1 with Simply Love)
-            {
+            // Simply Love shows live BPM in its own header.
+            if presentation.hud.is_none() {
                 let display_bpm = display_bpm(state.current_bpm_display(), state.music_rate());
                 let bpm_text = bpm_text.resolve(display_bpm, policy.show_bpm_decimal);
                 // Final world-space positions derived from analyzing the SM Lua transforms.
@@ -5181,7 +3660,7 @@ pub fn frame_layers<'a>(
                     play_style,
                     player_side,
                     playfield_center_x,
-                    state.notefield_width(0),
+                    presentation.notefield_width(0),
                     state.profiles()[0].nps_graph_at_top,
                 );
                 actors.push(act!(text:
@@ -5189,16 +3668,30 @@ pub fn frame_layers<'a>(
                     align(0.5, 0.5): xy(bpm_x, bpm_center_y):
                     zoom(bpm_final_zoom): horizalign(center): z(90)
                 ));
-                if !state.rate_text.is_empty() {
+                if !presentation.rate_text.is_empty() {
                     actors.push(act!(text:
-                        font("miso"): settext(Arc::clone(&state.rate_text)):
+                        font("miso"): settext(Arc::clone(&presentation.rate_text)):
                         align(0.5, 0.5): xy(bpm_x, rate_center_y):
                         zoom(rate_final_zoom): horizalign(center): z(90)
                     ));
                 }
             }
-            // Song Title Box (SongMeter)
-            {
+            let progress = song_meter_progress(
+                song_time_ns_to_seconds(state.current_music_time_ns()),
+                state.song().precise_first_second(),
+                state.song().precise_last_second(),
+            );
+            if let Some(hud) = &presentation.hud {
+                (hud.song_meter)(
+                    actors,
+                    GameplaySongMeterView {
+                        title: &presentation.song_full_title,
+                        rate: &presentation.rate_text,
+                        progress,
+                        motion: view.hud_motion,
+                    },
+                );
+            } else {
                 let w = widescale(310.0, 417.0);
                 let h = 22.0;
                 let box_cx = screen_center_x();
@@ -5214,16 +3707,11 @@ pub fn frame_layers<'a>(
                     diffuse(0.0, 0.0, 0.0, 1.0): z(91)
                 ));
                 actors.push(act!(text:
-                    font("miso"): settext(state.song_full_title.clone()): align(0.5, 0.5): xy(box_cx, box_cy):
+                    font("miso"): settext(presentation.song_full_title.clone()): align(0.5, 0.5): xy(box_cx, box_cy):
                     zoom(0.8): shadowlength(0.6): maxwidth(screen_width() / 2.5 - 10.0):
                     horizalign(center): z(93)
                 ));
             });
-                let progress = song_meter_progress(
-                    song_time_ns_to_seconds(state.current_music_time_ns()),
-                    state.song().precise_first_second(),
-                    state.song().precise_last_second(),
-                );
                 if progress > f32::EPSILON {
                     actors.push(act!(quad:
                     align(0.0, 0.5): xy(box_left + 2.0, box_cy): zoomto((w - 4.0) * progress, h - 4.0):
@@ -5294,12 +3782,31 @@ pub fn frame_layers<'a>(
                     let dead = player.is_failing || player.life <= 0.0;
                     let actual_life = visible_life(player.life, dead);
                     let profile = &state.profiles()[player_idx];
-                    let life_visual = state.life_meter_visuals[player_idx];
+                    let life_visual = presentation.life_meter_visuals[player_idx];
                     let life_for_render = life_visual.rendered_life(profile.lifemeter_type);
                     let is_hot = life_visual.is_hot;
+                    if let Some(hud) = &presentation.hud
+                        && profile.lifemeter_type == profile_data::LifeMeterType::Standard
+                    {
+                        (hud.standard_life)(
+                            actors,
+                            GameplayLifeView {
+                                p2: side == profile_data::PlayerSide::P2,
+                                level: life_for_render,
+                                failed: dead,
+                                hot: is_hot,
+                                song_beat: state.current_beat(),
+                                percent_label: (profile.show_life_percent
+                                    && show_standard_life_percent)
+                                    .then_some(actual_life * 100.0),
+                                motion: view.hud_motion,
+                            },
+                        );
+                        continue;
+                    }
                     let percent_visual = life_visual.percent_visual();
                     let life_percent_text = visible_life_percent_text(
-                        &state.life_percent_text,
+                        &presentation.life_percent_text,
                         player_idx,
                         actual_life * 100.0,
                         profile.lifemeter_type,
@@ -5485,7 +3992,7 @@ pub fn frame_layers<'a>(
 
                                 // SL: Double and Center1Player sit next to the notefield.
                                 if play_style.is_double() || centered_single_notefield {
-                                    let half_nf = state.notefield_width(player_idx) * 0.5;
+                                    let half_nf = presentation.notefield_width(player_idx) * 0.5;
                                     x = screen_center_x()
                                         + match side {
                                             profile_data::PlayerSide::P1 => -(half_nf + 10.0),
@@ -5580,7 +4087,7 @@ pub fn frame_layers<'a>(
                     }
                 }
             }
-            match state.step_stats_mode {
+            match presentation.step_stats_mode {
                 GameplayStepStatsMode::Hidden => {}
                 GameplayStepStatsMode::Side
                     if centered_single_notefield && !is_wide() =>
@@ -5600,7 +4107,12 @@ pub fn frame_layers<'a>(
                     player_side,
                 ),
                 GameplayStepStatsMode::Versus => {
-                    gameplay_stats::push_versus_step_stats(actors, state, asset_manager);
+                    gameplay_stats::push_versus_step_stats(
+                        actors,
+                        state,
+                        asset_manager,
+                        score_counters,
+                    );
                 }
                 GameplayStepStatsMode::Double => {
                     gameplay_stats::push_double_step_stats(
@@ -5617,20 +4129,39 @@ pub fn frame_layers<'a>(
             if player >= state.num_players() {
                 return;
             }
-            let (value, color) = score_value_color(state, player);
+            let (value, color, is_golf) = score_value_color(state, player);
             let width = screen_width().clamp(640.0, 854.0);
             let p2 = if play_style.is_versus() {
                 player == 1
             } else {
                 runtime_player_is_p2
             };
-            push_score_counter(
+            let profile = &state.profiles()[player];
+            if let Some(hud) = &presentation.hud
+                && !is_golf
+                && !(profile.show_ex_score && profile.show_hard_ex_score)
+            {
+                (hud.percentage_score)(
+                    actors,
+                    GameplayScoreView {
+                        p2,
+                        doubles: play_style.is_double(),
+                        numeric_score: state.players()[player].stage_score.score,
+                        percent: value,
+                        rgba: color,
+                        ex: profile.show_ex_score,
+                        motion: view.hud_motion,
+                    },
+                );
+                return;
+            }
+            score_counters[player][0].push(
                 actors,
                 asset_manager.fonts(),
                 ScoreCounterParams {
                     value,
                     color,
-                    font: machine_font_key(state.machine_font(), FontRole::Numbers),
+                    font: machine_font_key(presentation.machine_font(), FontRole::Numbers),
                     position: [
                         screen_center_x() + if p2 { width / 2.75 } else { -width / 4.3 },
                         56.0,
@@ -5652,19 +4183,26 @@ pub fn frame_layers<'a>(
                 0.5,
             );
         }
-        ScreenLayer::Stage => push_stage_label(actors, state, asset_manager),
+        ScreenLayer::Stage => push_stage_label(actors, state, asset_manager, view.hud_motion),
         ScreenLayer::System => {
             push_system_profile_footer(actors, state, visual_policy, presentation_skeleton);
+            if let Some(hud) = &presentation.hud
+                && play_style.is_single()
+                && state.num_players() == 1
+            {
+                (hud.unjoined_seat)(actors, !runtime_player_is_p2);
+            }
             push_sync_overlay(actors, state);
         }
     }
 }
 
-fn score_value_color(state: &State, player: usize) -> (f64, [f32; 4]) {
+fn score_value_color(state: &impl GameplayScreenView, player: usize) -> (f64, [f32; 4], bool) {
     if let Some((score, _)) = crate::screens::components::gameplay::golf::score(state, player) {
         return (
             score.displayed(),
             crate::screens::components::gameplay::golf::COLOR,
+            true,
         );
     }
     let profile = &state.profiles()[player];
@@ -5674,77 +4212,17 @@ fn score_value_color(state: &State, player: usize) -> (f64, [f32; 4]) {
         (
             deadsync_gameplay::display_ex_score_percent_for_mode(&data, mode).max(0.0),
             state
-                .judgment_palette(player)
+                .presentation().judgment_palette(player)
                 .color(deadsync_theme::color::JudgmentColorRole::FantasticBlue),
+            false,
         )
     } else {
         (
             state.display_gameplay_itg_score_percent(player, mode),
             [1.0; 4],
+            false,
         )
     }
-}
-
-pub fn draw_field(
-    state: &State,
-    asset_manager: &AssetManager,
-    view: ActorViewOverride,
-    arrow_effect_time_s: f64,
-    visual_policy: crate::views::SimplyLoveVisualPolicyView,
-    request: deadsync_song_lua::playback::FieldFrame,
-    notefield_camera_cache: &mut [deadsync_notefield::NotefieldCameraCache; MAX_PLAYERS],
-    field_scratch: &mut Vec<Actor>,
-    flat_draw_scratch: &mut Vec<deadlib_present::actors::FlatDraw>,
-    hud_scratch: &mut Vec<Actor>,
-    hud_flat_draw_scratch: &mut Vec<deadlib_present::actors::FlatDraw>,
-) -> deadsync_notefield::BuiltNotefield {
-    let play_style = state.hud_snapshot.play_style;
-    let notefield_view = view.notefield;
-    let center_1player_notefield =
-        state.runtime_view.policy.center_single_notefield || notefield_view.force_center_1player;
-    let player_idx = request.player;
-    let placement = request.placement;
-    let judgment_visible = request.judgment_visible;
-    let combo_visible = request.combo_visible;
-    let profile = &state.profiles()[player_idx];
-    notefield::compose_frame(
-        state,
-        state.notefield_judgment_assets(player_idx),
-        &state.notefield_combo_assets,
-        state.notefield_plan(player_idx),
-        player_idx,
-        arrow_effect_time_s,
-        &state.noteskin_assets,
-        &visual_policy.assets.effects,
-        state.actor_resources(),
-        asset_manager.texture_context(),
-        &state.notefield_model_cache,
-        &state.notefield_hold_mesh_scratch,
-        &state.notefield_hold_emitters,
-        &state.notefield_capture_scratch,
-        notefield_camera_cache,
-        &state.notefield_broken_run_lookup[player_idx],
-        &state.notefield_stream_progress_lookup[player_idx],
-        profile,
-        placement,
-        play_style,
-        center_1player_notefield,
-        judgment_visible,
-        combo_visible,
-        view.show_song_visuals,
-        view.apply_attacks,
-        request.capture,
-        request.wrapper,
-        request.wrapper_visible,
-        state.itl_cmod_warning[player_idx],
-        state.display_mods_text(player_idx),
-        &state.practice_timing_labels[player_idx],
-        notefield_view,
-        field_scratch,
-        flat_draw_scratch,
-        hud_scratch,
-        hud_flat_draw_scratch,
-    )
 }
 
 
@@ -5867,7 +4345,7 @@ fn smx_centered_layout(
 
 fn push_smx_sensor_display(
     actors: &mut Vec<Actor>,
-    state: &State,
+    state: &impl GameplayScreenView,
     field_geom: &[Option<(profile_data::PlayerSide, f32, f32)>; 2],
     is_doubles: bool,
     is_centered_single: bool,
@@ -5946,13 +4424,13 @@ fn push_smx_sensor_display(
 /// modes, SDK pad in Doubles). No-op if no config.
 fn draw_smx_fsr_group(
     actors: &mut Vec<Actor>,
-    state: &State,
+    state: &impl GameplayScreenView,
     idx: usize,
     group_x: f32,
     group_top: f32,
     scale: f32,
 ) {
-    let Some(view) = state.smx_sensor_views[idx].as_ref() else {
+    let Some(view) = state.presentation().smx_sensor_views[idx].as_ref() else {
         return;
     };
 
@@ -6036,7 +4514,7 @@ fn draw_smx_fsr_group(
         // row); "--" when no sample has arrived for this panel yet.
         let (value_text, value_color) = smx_sensor_value_content(raw_value);
         actors.push(act!(text:
-            font(machine_font_key(state.machine_font(), FontRole::Normal)): settext(value_text):
+            font(machine_font_key(state.presentation().machine_font(), FontRole::Normal)): settext(value_text):
             align(0.5, 0.0): xy(bar_w.mul_add(0.5, x), group_top):
             zoom(SMX_SENSOR_VALUE_ZOOM * scale):
             diffuse(value_color[0], value_color[1], value_color[2], value_color[3]):
@@ -6046,7 +4524,7 @@ fn draw_smx_fsr_group(
         // Panel letter (L/D/U/R) drawn on the bar near its bottom; the drop
         // shadow keeps it legible over both the dark track and bright fill.
         actors.push(act!(text:
-            font(machine_font_key(state.machine_font(), FontRole::Normal)): settext(label):
+            font(machine_font_key(state.presentation().machine_font(), FontRole::Normal)): settext(label):
             align(0.5, 1.0):
             xy(bar_w.mul_add(0.5, x), SMX_SENSOR_LETTER_INSET.mul_add(-scale, bar_y + bar_h)):
             zoom(SMX_SENSOR_LABEL_ZOOM * scale):
@@ -6086,7 +4564,7 @@ const SMX_PAD_INPUT_CELL_LIT: [f32; 4] = [1.0, 1.0, 1.0, 0.95];
 
 fn push_smx_pad_input_display(
     actors: &mut Vec<Actor>,
-    state: &State,
+    state: &impl GameplayScreenView,
     field_geom: &[Option<(profile_data::PlayerSide, f32, f32)>; 2],
     is_doubles: bool,
     is_centered_single: bool,
@@ -6181,7 +4659,7 @@ fn push_smx_pad_input_display(
 /// at `x0, y0`, scaled by `scale`.
 fn draw_smx_mini_pad(
     actors: &mut Vec<Actor>,
-    state: &State,
+    state: &impl GameplayScreenView,
     base: usize,
     x0: f32,
     y0: f32,
@@ -6216,45 +4694,8 @@ fn draw_smx_mini_pad(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn autoplay_off_failure_preserves_life_and_player_identity() {
-        let mut players = std::array::from_fn::<_, 2, _>(|_| deadsync_gameplay::init_player_runtime());
-        players[0].autoplay_judged = true;
-        super::fail_autoplay_players(&mut players);
-        assert!(players[0].stage_failed);
-        assert!(!players[1].stage_failed);
-        for player in &players {
-            assert_eq!(player.life, 0.5);
-            assert!(!player.is_failing);
-            assert_eq!(player.fail_time, None);
-        }
-        players[1].autoplay_judged = true;
-        super::fail_autoplay_players(&mut players[..1]);
-        assert!(!players[1].stage_failed, "disabled players do not receive Off");
-        players[0].autoplay_judged = false;
-        super::fail_autoplay_players(&mut players);
-        assert!(players[0].stage_failed, "an existing stage failure stays failed");
-        assert!(players[1].stage_failed);
-    }
-
-    #[test]
-    fn song_lua_out_native_clocks() {
-        let native: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/itgmania-song-lua-micro/native-out-clocks.json")))
-            .expect("complete native transition inputs");
-        for case in native["cases"].as_array().expect("native cases") {
-            let frames = case["frames"].as_array().expect("native frames");
-            let mut out = super::SongLuaOut { phase: 0, left: 0.5 };
-            let completed = frames.iter().enumerate().find(|(_, frame)|
-                out.advance(frame["delta"].as_f64().expect("native delta") as f32));
-            let (index, frame) = completed.expect("native transition completes");
-            assert_eq!(index, frames.len() - 1, "{} completion frame", case["name"]);
-            assert_eq!(frame["seconds"], case["end_seconds"], "{} completion clock", case["name"]);
-        }
-    }
-
-    #[test]
     fn pending_gameplay_keeps_intro_black() {
-        let assets = AssetManager::new();
+        let assets = AssetManager::<()>::new();
         let policy = crate::views::SimplyLoveVisualPolicyView::default();
         for (restart, expected_duration) in [
             (false, TRANSITION_IN_DURATION),
@@ -6287,17 +4728,47 @@ mod tests {
     use deadlib_present::actors::SizeSpec;
 
     #[test]
-    fn background_start_cache_tracks_the_active_timeline_cursor() {
-        let start_seconds = [0.25, 4.5, 9.75];
+    fn gameplay_host_preserves_semantic_actions() {
+        use deadsync_gameplay::GameplayExit;
 
-        assert_eq!(active_background_start_sec(&start_seconds, 0), None);
-        assert_eq!(active_background_start_sec(&start_seconds, 1), Some(0.25));
-        assert_eq!(active_background_start_sec(&start_seconds, 2), Some(4.5));
-        assert_eq!(active_background_start_sec(&start_seconds, 3), Some(9.75));
-        assert_eq!(active_background_start_sec(&start_seconds, 4), None);
+        assert!(matches!(
+            <GameplayEffects<'_> as SongLuaGameplayHost>::gameplay_effect(GameplayAction::None),
+            ThemeEffect::None
+        ));
+        for action in [
+            GameplayAction::Navigate(GameplayExit::Complete),
+            GameplayAction::NavigateNoFade(GameplayExit::Complete),
+            GameplayAction::Navigate(GameplayExit::Cancel),
+            GameplayAction::NavigateNoFade(GameplayExit::Cancel),
+            GameplayAction::Restart,
+        ] {
+            assert!(matches!(
+                <GameplayEffects<'_> as SongLuaGameplayHost>::gameplay_effect(action),
+                ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::GameplayAction(actual))
+                    if actual == action
+            ));
+        }
     }
 
     #[test]
+    fn song_lua_named_destinations_keep_immediate_navigation() {
+        for (name, expected) in [
+            (None, Screen::Evaluation),
+            (Some(""), Screen::Evaluation),
+            (Some("ScreenEvaluationStage"), Screen::Evaluation),
+            (Some("ScreenSelectMusic"), Screen::SelectMusic),
+            (Some("ScreenSelectCourse"), Screen::SelectCourse),
+            (Some("ScreenTitleMenu"), Screen::Menu),
+        ] {
+            let effect = <GameplayEffects<'_> as SongLuaGameplayHost>::next_screen_effect(name).unwrap();
+            assert!(matches!(effect, ThemeEffect::NavigateNoFade(screen) if screen == expected));
+        }
+        for name in ["ScreenUnknown", "ScreenGameplay"] {
+            assert!(<GameplayEffects<'_> as SongLuaGameplayHost>::next_screen_effect(Some(name)).is_err());
+        }
+    }
+
+        #[test]
     fn frame_scratch_pointer_transfer_preserves_storage() {
         let mut scratch = GameplayFrameScratch::default();
         scratch.lobby_hud_status_scratch = String::with_capacity(128);
@@ -6553,62 +5024,6 @@ mod tests {
         for (actual, expected) in quarter.into_iter().zip([0.0, 0.75, 0.75, 1.0]) {
             assert!((actual - expected).abs() <= 1e-6);
         }
-    }
-
-    #[test]
-    fn scorebox_polling_stops_when_loading_finishes() {
-        let mut profiles: [score_data::GameplayScoreboxProfileSnapshot; MAX_PLAYERS] =
-            std::array::from_fn(|_| deadsync_score::GameplayScoreboxProfileSnapshot::default());
-        profiles[0].display_scorebox = true;
-        profiles[0].gs_active = true;
-        let mut snapshots = [
-            Some(score_data::CachedPlayerLeaderboardData::loading()),
-            None,
-        ];
-        let mut rival_score_types = [None; MAX_PLAYERS];
-
-        assert!(scorebox_refresh_pending_from(
-            &profiles,
-            &snapshots,
-            &rival_score_types,
-        ));
-        snapshots[0] = Some(score_data::CachedPlayerLeaderboardData {
-            loading: false,
-            data: None,
-            error: None,
-        });
-        assert!(!scorebox_refresh_pending_from(
-            &profiles,
-            &snapshots,
-            &rival_score_types,
-        ));
-
-        snapshots[0] = Some(score_data::CachedPlayerLeaderboardData::loading());
-        profiles[0].display_scorebox = false;
-        assert!(!scorebox_refresh_pending_from(
-            &profiles,
-            &snapshots,
-            &rival_score_types,
-        ));
-        rival_score_types[0] = Some(profile_data::MiniIndicatorScoreType::Itg);
-        assert!(scorebox_refresh_pending_from(
-            &profiles,
-            &snapshots,
-            &rival_score_types,
-        ));
-        profiles[0].display_scorebox = true;
-        profiles[0].gs_active = false;
-        assert!(!scorebox_refresh_pending_from(
-            &profiles,
-            &snapshots,
-            &rival_score_types,
-        ));
-        profiles[0].ac_active = true;
-        assert!(scorebox_refresh_pending_from(
-            &profiles,
-            &snapshots,
-            &rival_score_types,
-        ));
     }
 
     #[test]
@@ -6984,23 +5399,6 @@ mod tests {
         }
     }
 
-    fn lobby_hud_input_event(
-        action: VirtualAction,
-        pressed: bool,
-        timestamp: Instant,
-    ) -> InputEvent {
-        InputEvent {
-            action,
-            input_slot: 0,
-            pressed,
-            source: deadsync_core::input::InputSource::Keyboard,
-            timestamp,
-            timestamp_host_nanos: 0,
-            stored_at: timestamp,
-            emitted_at: timestamp,
-        }
-    }
-
     fn test_joined_lobby(players: Vec<lobby_data::LobbyPlayer>) -> lobby_data::JoinedLobby {
         lobby_data::JoinedLobby {
             code: "ABCD".to_string(),
@@ -7051,146 +5449,15 @@ mod tests {
 
     #[test]
     fn lobby_hud_visibility_starts_visible_for_each_gameplay_state() {
-        let visibility = GameplayLobbyHudVisibility::default();
+        let mut visibility = GameplayLobbyHudVisibility::default();
 
         assert!(visibility.should_render(true, false));
         assert!(!visibility.should_render(false, false));
-    }
-
-    #[test]
-    fn lobby_hud_menu_lr_chord_toggles_once_per_press_cycle_for_both_sides() {
-        let at = Instant::now();
-        let mut visibility = GameplayLobbyHudVisibility::default();
-        let p1 = [true, false];
-
-        assert!(!visibility.handle_input(
-            &lobby_hud_input_event(VirtualAction::p1_menu_left, true, at),
-            true,
-            false,
-            p1,
-            profile_data::PlayerSide::P1,
-        ));
-        assert!(visibility.handle_input(
-            &lobby_hud_input_event(VirtualAction::p1_menu_right, true, at),
-            true,
-            false,
-            p1,
-            profile_data::PlayerSide::P1,
-        ));
-        assert!(!visibility.visible);
-
-        assert!(!visibility.handle_input(
-            &lobby_hud_input_event(VirtualAction::p1_menu_right, true, at),
-            true,
-            false,
-            p1,
-            profile_data::PlayerSide::P1,
-        ));
-        assert!(!visibility.visible);
-
-        for (action, pressed) in [
-            (VirtualAction::p1_menu_left, false),
-            (VirtualAction::p1_menu_right, false),
-            (VirtualAction::p1_menu_left, true),
-        ] {
-            assert!(!visibility.handle_input(
-                &lobby_hud_input_event(action, pressed, at),
-                true,
-                false,
-                p1,
-                profile_data::PlayerSide::P1,
-            ));
-        }
-        assert!(visibility.handle_input(
-            &lobby_hud_input_event(VirtualAction::p1_menu_right, true, at),
-            true,
-            false,
-            p1,
-            profile_data::PlayerSide::P1,
-        ));
-        assert!(visibility.visible);
-
-        for action in [VirtualAction::p1_menu_left, VirtualAction::p1_menu_right] {
-            assert!(!visibility.handle_input(
-                &lobby_hud_input_event(action, false, at),
-                true,
-                false,
-                p1,
-                profile_data::PlayerSide::P1,
-            ));
-        }
-        let p2 = [false, true];
-        assert!(!visibility.handle_input(
-            &lobby_hud_input_event(VirtualAction::p2_menu_left, true, at),
-            true,
-            false,
-            p2,
-            profile_data::PlayerSide::P2,
-        ));
-        assert!(visibility.handle_input(
-            &lobby_hud_input_event(VirtualAction::p2_menu_right, true, at),
-            true,
-            false,
-            p2,
-            profile_data::PlayerSide::P2,
-        ));
-        assert!(!visibility.visible);
-    }
-
-    #[test]
-    fn lobby_hud_toggle_ignores_dance_arrows_inactive_sides_and_non_lobby_play() {
-        let at = Instant::now();
-        let mut visibility = GameplayLobbyHudVisibility::default();
-
-        for action in [VirtualAction::p1_left, VirtualAction::p1_right] {
-            assert!(!visibility.handle_input(
-                &lobby_hud_input_event(action, true, at),
-                true,
-                false,
-                [true, false],
-                profile_data::PlayerSide::P1,
-            ));
-        }
-        for action in [VirtualAction::p2_menu_left, VirtualAction::p2_menu_right] {
-            assert!(!visibility.handle_input(
-                &lobby_hud_input_event(action, true, at),
-                true,
-                false,
-                [true, false],
-                profile_data::PlayerSide::P1,
-            ));
-        }
-        for action in [VirtualAction::p1_menu_left, VirtualAction::p1_menu_right] {
-            assert!(!visibility.handle_input(
-                &lobby_hud_input_event(action, true, at),
-                false,
-                false,
-                [true, false],
-                profile_data::PlayerSide::P1,
-            ));
-        }
-        assert!(visibility.visible);
-    }
-
-    #[test]
-    fn lobby_hud_remains_rendered_and_does_not_toggle_during_ready_wait() {
-        let at = Instant::now();
-        let mut visibility = GameplayLobbyHudVisibility {
-            visible: false,
-            ..GameplayLobbyHudVisibility::default()
-        };
-
-        for action in [VirtualAction::p1_menu_left, VirtualAction::p1_menu_right] {
-            assert!(!visibility.handle_input(
-                &lobby_hud_input_event(action, true, at),
-                true,
-                true,
-                [true, false],
-                profile_data::PlayerSide::P1,
-            ));
-        }
-        assert!(!visibility.visible);
+        visibility.toggle();
+        assert!(!visibility.should_render(true, false));
         assert!(visibility.should_render(true, true));
+        visibility.toggle();
+        assert!(visibility.should_render(true, false));
     }
 
     #[test]

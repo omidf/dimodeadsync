@@ -85,9 +85,9 @@ pub(super) fn parts(call: &mut HostCall<'_>, owner: TableId) -> Result<Vec<Strin
             part(&mut parts, name, value);
             if name == "Cosecant" {
                 let mut name = String::with_capacity(32);
-                let mut digits = itoa::Buffer::new();
+                let mut digits = deadlib_text::Decimal::new();
                 for col in 1..=16 {
-                    let column = digits.format(col);
+                    let column = digits.unsigned(col);
                     for prefix in SONG_LUA_PLAYER_OPTION_MULTICOL_PREFIXES {
                         name.clear();
                         name.push_str(prefix);
@@ -344,8 +344,8 @@ pub(super) fn advance(
         |call| {
             // Each modifier name with the string that is its key, when the
             // key is a string: the name then needs no further lookup.
-            type Name = (smallvec::SmallVec<[u8; 32]>, Option<Value>);
-            let mut keys = smallvec::SmallVec::<[Name; 16]>::new();
+            type Name = (deadlib_collection::SmallVec<[u8; 32]>, Option<Value>);
+            let mut keys = deadlib_collection::SmallVec::<[Name; 16]>::new();
             for owner in [current, target] {
                 entries(call, owner, |call, key, _| {
                     let id = call
@@ -356,7 +356,7 @@ pub(super) fn advance(
                         .ok_or_else(|| call.error(b"invalid UTF-8 string"))?;
                     std::str::from_utf8(bytes).map_err(|_| call.error(b"invalid UTF-8 string"))?;
                     let string = matches!(key, Value::String(_)).then_some(key);
-                    keys.push((smallvec::SmallVec::from_slice(bytes), string));
+                    keys.push((deadlib_collection::SmallVec::from_slice(bytes), string));
                     Ok(())
                 })?;
             }

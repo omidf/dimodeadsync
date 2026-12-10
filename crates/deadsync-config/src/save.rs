@@ -481,6 +481,7 @@ const fn system_options(cfg: &Config) -> SystemOptions {
         translated_titles: cfg.translated_titles,
         bg_brightness: cfg.bg_brightness,
         song_lua_mode: cfg.song_lua_mode,
+        fast_note_rendering: cfg.fast_note_rendering,
         center_1player_notefield: cfg.center_1player_notefield,
         center_image_translate_x: cfg.center_image_translate_x,
         center_image_translate_y: cfg.center_image_translate_y,
@@ -508,6 +509,7 @@ const fn system_options(cfg: &Config) -> SystemOptions {
         smx_judge_gifs_pack: cfg.smx_judge_gifs_pack,
         gfx_debug: cfg.gfx_debug,
         global_offset_seconds: cfg.global_offset_seconds,
+        pad_stick_seconds: cfg.pad_stick_seconds,
         language_flag: cfg.language_flag,
         log_level: cfg.log_level,
         log_to_file: cfg.log_to_file,
@@ -542,6 +544,7 @@ const fn runtime_options(cfg: &Config) -> RuntimeOptions {
         delayed_back: cfg.delayed_back,
         three_key_navigation: cfg.three_key_navigation,
         use_fsrs: cfg.use_fsrs,
+        snek_sensor_debugging: cfg.snek_sensor_debugging,
         pac_drive_light_ordering: cfg.pac_drive_light_ordering,
         lights_simplify_bass: cfg.lights_simplify_bass,
         only_dedicated_menu_buttons: cfg.only_dedicated_menu_buttons,
@@ -566,7 +569,7 @@ const fn stats_overlay_options<'a>(
 
 const fn theme_presentation_options(cfg: &Config) -> ThemePresentationOptions {
     ThemePresentationOptions {
-        simply_love_color: cfg.simply_love_color,
+        theme_color: cfg.theme_color,
         show_select_music_gameplay_timer: cfg.show_select_music_gameplay_timer,
         keyboard_features: cfg.keyboard_features,
         visual_style: cfg.visual_style,
@@ -585,6 +588,7 @@ const fn machine_flow_options(cfg: &Config) -> MachineFlowOptions {
     MachineFlowOptions {
         machine_show_eval_summary: cfg.machine_show_eval_summary,
         machine_easter_eggs: cfg.machine_easter_eggs,
+        christmas_mode: cfg.christmas_mode,
         machine_nice_sound: cfg.machine_nice_sound,
         machine_show_name_entry: cfg.machine_show_name_entry,
         machine_show_gameover: cfg.machine_show_gameover,
@@ -695,6 +699,66 @@ mod tests {
     use deadlib_render_core::BackendType;
 
     #[test]
+    fn snek_sensor_debugging_preference_defaults_on_and_round_trips() {
+        let mut ini = SimpleIni::new();
+        ini.load_str(&build_default_app_config_file());
+        assert_eq!(ini.get("Options", "SnekSensorDebugging"), Some("1"));
+
+        let mut ini = SimpleIni::new();
+        ini.load_str("[Options]\nSnekSensorDebugging=0\n");
+        let cfg = crate::load::load_app_config(&ini, Config::default());
+        assert!(!cfg.snek_sensor_debugging);
+
+        let saved = build_saved_app_config_file(
+            &cfg,
+            &Keymap::default(),
+            "",
+            &[],
+            &[],
+            "",
+            "",
+            "",
+            "",
+        );
+        let mut reloaded = SimpleIni::new();
+        reloaded.load_str(&saved);
+        assert_eq!(reloaded.get("Options", "SnekSensorDebugging"), Some("0"));
+        assert!(!crate::load::load_app_config(&reloaded, Config::default()).snek_sensor_debugging);
+    }
+
+    #[test]
+    fn pad_stick_defaults_zero_and_preserves_float_seconds_on_round_trip() {
+        assert_eq!(Config::default().pad_stick_seconds, 0.0);
+        let mut ini = SimpleIni::new();
+        ini.load_str(&build_default_app_config_file());
+        assert_eq!(ini.get("Options", "PadStickSeconds"), Some("0"));
+
+        for (value, expected) in [
+            ("", 0.0_f32),
+            ("PadStickSeconds=invalid", 0.0),
+            ("PadStickSeconds=NaN", 0.0),
+            ("PadStickSeconds=inf", 0.0),
+            ("PadStickSeconds=0.05", 0.05),
+            ("PadStickSeconds=0.050123457", 0.050123457),
+            ("PadStickSeconds=-0.012345678", -0.012345678),
+            ("PadStickSeconds=1.25", 1.25),
+        ] {
+            let mut ini = SimpleIni::new();
+            ini.load_str(&format!("[Options]\n{value}\nInputDebounceTime=0.031\n"));
+            let cfg = crate::load::load_app_config(&ini, Config::default());
+            assert_eq!(cfg.pad_stick_seconds.to_bits(), expected.to_bits(), "{value}");
+            assert_eq!(cfg.input_debounce_seconds, 0.031);
+
+            let content =
+                build_saved_app_config_file(&cfg, &Keymap::default(), "", &[], &[], "", "", "", "");
+            ini.load_str(&content);
+            let loaded = crate::load::load_app_config(&ini, Config::default());
+            assert_eq!(loaded.pad_stick_seconds.to_bits(), expected.to_bits(), "{value}");
+            assert_eq!(loaded.input_debounce_seconds, 0.031);
+        }
+    }
+
+    #[test]
     fn axis_fix_defaults_off_and_round_trips_through_app_config() {
         assert!(!Config::default().axis_fix);
         let mut ini = SimpleIni::new();
@@ -727,6 +791,59 @@ mod tests {
                 expected,
                 "{value}",
             );
+        }
+    }
+
+    #[test]
+    fn christmas_mode_defaults_on_and_round_trips_independently_of_easter_eggs() {
+        assert!(Config::default().christmas_mode);
+        let mut ini = SimpleIni::new();
+        ini.load_str(&build_default_app_config_file());
+        assert_eq!(ini.get("Theme", "ChristmasMode"), Some("1"));
+
+        for easter_eggs in [false, true] {
+            for (value, expected) in [
+                ("", true),
+                ("ChristmasMode=invalid", true),
+                ("ChristmasMode=0", false),
+                ("ChristmasMode=1", true),
+                ("ChristmasMode=Off", false),
+                ("ChristmasMode=on", true),
+            ] {
+                let mut ini = SimpleIni::new();
+                ini.load_str(&format!(
+                    "[Theme]\nMachineEasterEggs={}\n{value}\n",
+                    u8::from(easter_eggs)
+                ));
+                let mut cfg = crate::load::load_app_config(&ini, Config::default());
+                assert_eq!(cfg.christmas_mode, expected, "{value}");
+                assert_eq!(cfg.machine_easter_eggs, easter_eggs);
+                assert!(!crate::app_update::set_christmas_mode(&mut cfg, expected));
+                assert!(crate::app_update::set_christmas_mode(&mut cfg, !expected));
+                assert!(crate::app_update::set_christmas_mode(&mut cfg, expected));
+
+                let content = build_saved_app_config_file(
+                    &cfg,
+                    &Keymap::default(),
+                    "",
+                    &[],
+                    &[],
+                    "",
+                    "",
+                    "",
+                    "",
+                );
+                let mut saved = SimpleIni::new();
+                saved.load_str(&content);
+                assert_eq!(
+                    saved.get("Theme", "ChristmasMode"),
+                    Some(if expected { "1" } else { "0" }),
+                    "{value}",
+                );
+                let loaded = crate::load::load_app_config(&saved, Config::default());
+                assert_eq!(loaded.christmas_mode, expected, "{value}");
+                assert_eq!(loaded.machine_easter_eggs, easter_eggs);
+            }
         }
     }
 
@@ -789,21 +906,60 @@ mod tests {
     }
 
     #[test]
+    fn retired_renderer_settings_save_canonical_native_names() {
+        for (old, expected) in [
+            ("Vulkan", BackendType::preferred_vulkan()),
+            ("Vulkan (paced)", BackendType::preferred_vulkan()),
+            ("Vulkan (wgpu)", BackendType::preferred_vulkan()),
+            ("Vulkan (Preview)", BackendType::preferred_vulkan_preview()),
+            ("vulkan-preview", BackendType::preferred_vulkan_preview()),
+            ("OpenGL (Preview)", BackendType::preferred_opengl_preview()),
+            ("opengl-preview", BackendType::preferred_opengl_preview()),
+            (
+                "DirectX (Preview)",
+                BackendType::preferred_directx_preview(),
+            ),
+            ("directx-preview", BackendType::preferred_directx_preview()),
+            ("Metal (Preview)", BackendType::preferred_metal_preview()),
+            ("metal-preview", BackendType::preferred_metal_preview()),
+            ("OpenGL (wgpu)", BackendType::OpenGL),
+            ("DirectX", BackendType::preferred_directx_preview()),
+            #[cfg(target_os = "macos")]
+            ("Metal (wgpu)", BackendType::Metal),
+        ] {
+            let mut ini = SimpleIni::new();
+            ini.load_str(&format!("[Options]\nVideoRenderer={old}\n"));
+            let cfg = crate::load::load_app_config(&ini, Config::default());
+            assert_eq!(cfg.video_renderer, expected, "{old}");
+            let content = build_saved_app_config_file(
+                &cfg, &Keymap::default(), "", &[], &[], "", "", "", "",
+            );
+            let mut saved = SimpleIni::new();
+            saved.load_str(&content);
+            assert_eq!(
+                saved.get("Options", "VideoRenderer"),
+                Some(expected.to_string().as_str()),
+            );
+        }
+    }
+
+    #[test]
     fn max_fps_off_round_trips() {
         for video_renderer in [
             BackendType::OpenGL,
-            BackendType::OpenGLWgpu,
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendType::OpenGLPreview,
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendType::DirectXPreview,
             BackendType::Software,
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
             BackendType::Vulkan,
             #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
-            BackendType::VulkanWgpu,
+            BackendType::VulkanPreview,
             #[cfg(target_os = "macos")]
             BackendType::Metal,
             #[cfg(target_os = "macos")]
-            BackendType::MetalWgpu,
-            #[cfg(target_os = "windows")]
-            BackendType::DirectX,
+            BackendType::MetalPreview,
         ] {
             for max_fps in [0, 5, 144] {
                 let mut cfg = Config {
@@ -841,14 +997,106 @@ mod tests {
     }
 
     #[test]
-    fn saved_content_round_trips_smx_underglow_options() {
+    fn gamepad_backend_alias_is_saved_under_its_canonical_name() {
+        use deadlib_platform::input::WindowsPadBackend;
+
+        let mut conf = SimpleIni::new();
+        conf.load_str("[Options]\nGamepadBackend=WindowsGamingInput\n");
+        let loaded = crate::load::load_app_config(&conf, Config::default());
+        assert_eq!(loaded.windows_gamepad_backend, WindowsPadBackend::Wgi);
+
+        let saved =
+            build_saved_app_config_file(&loaded, &Keymap::default(), "", &[], &[], "", "", "", "");
+        conf.load_str(&saved);
+        assert_eq!(conf.get("Options", "GamepadBackend"), Some("WGI"));
+        assert_eq!(
+            crate::load::load_app_config(&conf, Config::default()).windows_gamepad_backend,
+            WindowsPadBackend::Wgi
+        );
+    }
+
+    #[test]
+    fn linux_audio_backend_alias_is_saved_under_its_canonical_name() {
+        use deadlib_audio_core::LinuxAudioBackend;
+
+        let mut conf = SimpleIni::new();
+        conf.load_str("[Options]\nLinuxAudioBackend=pw\n");
+        let loaded = crate::load::load_app_config(&conf, Config::default());
+        assert_eq!(loaded.linux_audio_backend, LinuxAudioBackend::PipeWire);
+
+        let saved =
+            build_saved_app_config_file(&loaded, &Keymap::default(), "", &[], &[], "", "", "", "");
+        let mut saved_conf = SimpleIni::new();
+        saved_conf.load_str(&saved);
+        assert_eq!(
+            saved_conf.get("Options", "LinuxAudioBackend"),
+            Some("PipeWire")
+        );
+        assert_eq!(
+            crate::load::load_app_config(&saved_conf, Config::default()).linux_audio_backend,
+            LinuxAudioBackend::PipeWire
+        );
+    }
+
+    #[test]
+    fn cabinet_light_preferences_round_trip_legacy_names() {
+        use deadsync_core::lights::{DriverKind, GameplayPadLightMode, PacDriveLightOrdering};
+
+        let mut conf = SimpleIni::new();
+        conf.load_str(concat!(
+            "[Options]\n",
+            "LightsDriver=LightsDriver_Win32Serial\n",
+            "GameplayPadLights=NoteData\n",
+            "PacDriveLightOrdering=lumenar\n",
+            "LightsComPort= COM12 \n",
+        ));
+        let loaded = crate::load::load_app_config(&conf, Config::default());
+        assert_eq!(loaded.lights_driver, DriverKind::Win32Serial);
+        assert_eq!(
+            loaded.lights_gameplay_pad_lights,
+            GameplayPadLightMode::Chart
+        );
+        assert_eq!(
+            loaded.pac_drive_light_ordering,
+            PacDriveLightOrdering::OpenItg
+        );
+        assert_eq!(loaded.lights_com_port.as_str(), "COM12");
+
+        let saved = build_saved_app_config_file(
+            &loaded, &Keymap::default(), "", &[], &[], "", "", "", "",
+        );
+        for option in [
+            "LightsDriver=Win32Serial\n",
+            "GameplayPadLights=Chart\n",
+            "PacDriveLightOrdering=openitg\n",
+            "LightsComPort=COM12\n",
+        ] {
+            assert!(saved.contains(option), "missing {option:?}");
+        }
+
+        let mut invalid = SimpleIni::new();
+        invalid.load_str("[Options]\nLightsDriver=unknown\nGameplayPadLights=unknown\n");
+        let fallback = crate::load::load_app_config(&invalid, loaded);
+        assert_eq!(fallback.lights_driver, DriverKind::Win32Serial);
+        assert_eq!(
+            fallback.lights_gameplay_pad_lights,
+            GameplayPadLightMode::Chart
+        );
+    }
+
+    #[test]
+    fn saved_content_round_trips_smx_preset_and_lighting_options() {
+        use deadsync_input::devices::SmxPadPreset;
+
         let mut cfg = Config::default();
+        cfg.smx_default_pad_config = SmxPadPreset::Medium;
         cfg.smx_underglow_theme = true;
         cfg.smx_underglow_grb = true;
         cfg.smx_pad_gifs_pack = crate::options::SmxPackName::parse("senpi-basic");
         cfg.smx_judge_gifs_pack = crate::options::SmxPackName::parse("none");
         let content =
             build_saved_app_config_file(&cfg, &Keymap::default(), "", &[], &[], "", "", "", "");
+        assert!(content.contains("SmxDefaultPadConfig=Medium\n"));
         assert!(content.contains("SmxUnderglowTheme=1"));
         assert!(content.contains("SmxUnderglowGrb=1"));
         assert!(content.contains("SmxPadGifsPack=senpi-basic"));
@@ -858,7 +1106,8 @@ mod tests {
         conf.load_str(&content);
         let defaults = system_options(&Config::default());
         assert!(!defaults.smx_underglow_theme && !defaults.smx_underglow_grb);
-        let loaded = crate::options::load_system_options(&conf, defaults);
+        let loaded = crate::load::load_app_config(&conf, Config::default());
+        assert_eq!(loaded.smx_default_pad_config, SmxPadPreset::Medium);
         assert!(loaded.smx_underglow_theme);
         assert!(loaded.smx_underglow_grb);
         assert_eq!(loaded.smx_pad_gifs_pack.as_str(), "senpi-basic");
@@ -895,6 +1144,25 @@ mod tests {
             assert_eq!(
                 crate::load::load_app_config(&ini, Config::default()).song_lua_mode,
                 other
+            );
+        }
+    }
+
+    #[test]
+    fn fast_note_rendering_is_opt_in_and_round_trips() {
+        assert!(!Config::default().fast_note_rendering);
+        assert!(build_default_app_config_file().contains("FastNoteRendering=0\n"));
+        for enabled in [false, true] {
+            let mut cfg = Config::default();
+            cfg.fast_note_rendering = enabled;
+            let content =
+                build_saved_app_config_file(&cfg, &Keymap::default(), "", &[], &[], "", "", "", "");
+            assert!(content.contains(&format!("FastNoteRendering={}\n", u8::from(enabled))));
+            let mut ini = SimpleIni::new();
+            ini.load_str(&content);
+            assert_eq!(
+                crate::load::load_app_config(&ini, Config::default()).fast_note_rendering,
+                enabled
             );
         }
     }

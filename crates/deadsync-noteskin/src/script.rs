@@ -6,8 +6,8 @@ use crate::{
     ModelDrawState, ModelEffectClock, ModelEffectMode, ModelEffectState, ModelTweenSegment,
     SpriteDefinition, TweenType,
 };
-use log::warn;
-use smallvec::SmallVec;
+use deadlib_log::warn;
+use deadlib_collection::SmallVec;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -437,55 +437,65 @@ pub fn parse_script_number(raw: &str) -> Option<f32> {
 /// Bind logical screen globals when an actor is loaded. Compiled commands stay
 /// independent of the display, so the same cache can be used at another size.
 pub fn resolve_screen_args(commands: &mut HashMap<String, String>, width: f32, height: f32) {
+    for script in commands.values_mut() {
+        if let Cow::Owned(resolved) = bind_screen_args(script, width, height) {
+            *script = resolved;
+        }
+    }
+}
+
+/// Binds logical screen globals in a single actor command string.
+#[must_use]
+pub fn bind_screen_args(script: &str, width: f32, height: f32) -> Cow<'_, str> {
+    if !script.contains("SCREEN_") {
+        return Cow::Borrowed(script);
+    }
     // ScreenDimensions::ReloadScreenDimensions publishes integer Lua globals,
     // including truncated centers when a logical dimension is odd.
     let center_x = f64::from((width * 0.5) as i32);
     let center_y = f64::from((height * 0.5) as i32);
     let width = f64::from(width as i32);
     let height = f64::from(height as i32);
-    for script in commands.values_mut() {
-        if !script.contains("SCREEN_") {
+    let normalized = normalized_script_command(script);
+    let mut out = String::with_capacity(normalized.len());
+    let mut changed = false;
+    for raw in normalized.split(';') {
+        if !out.is_empty() {
+            out.push(';');
+        }
+        let Some(token) = split_script_token(raw) else {
+            out.push_str(raw);
             continue;
-        }
-        let normalized = normalized_script_command(script);
-        let mut out = String::with_capacity(normalized.len());
-        let mut changed = false;
-        for raw in normalized.split(';') {
-            if !out.is_empty() {
-                out.push(';');
-            }
-            let Some(token) = split_script_token(raw) else {
-                out.push_str(raw);
-                continue;
-            };
-            out.push_str(token.command().as_str());
-            for arg in token.args() {
-                out.push(',');
-                let value = arg
-                    .contains("SCREEN_")
-                    .then(|| {
-                        crate::lua::parse_float_expr(arg, &mut |name| match name {
-                            "SCREEN_WIDTH" | "SCREEN_RIGHT" => Some(width),
-                            "SCREEN_HEIGHT" | "SCREEN_BOTTOM" => Some(height),
-                            "SCREEN_CENTER_X" => Some(center_x),
-                            "SCREEN_CENTER_Y" => Some(center_y),
-                            "SCREEN_LEFT" | "SCREEN_TOP" => Some(0.0),
-                            _ => None,
-                        })
+        };
+        out.push_str(token.command().as_str());
+        for arg in token.args() {
+            out.push(',');
+            let value = arg
+                .contains("SCREEN_")
+                .then(|| {
+                    crate::lua::parse_float_expr(arg, &mut |name| match name {
+                        "SCREEN_WIDTH" | "SCREEN_RIGHT" => Some(width),
+                        "SCREEN_HEIGHT" | "SCREEN_BOTTOM" => Some(height),
+                        "SCREEN_CENTER_X" => Some(center_x),
+                        "SCREEN_CENTER_Y" => Some(center_y),
+                        "SCREEN_LEFT" | "SCREEN_TOP" => Some(0.0),
+                        _ => None,
                     })
-                    .flatten();
-                if let Some(value) = value {
-                    use std::fmt::Write;
-                    let _ = write!(out, "{value}");
-                    changed = true;
-                } else {
-                    out.push_str(arg);
-                }
+                })
+                .flatten();
+            if let Some(value) = value {
+                use std::fmt::Write;
+                let _ = write!(out, "{value}");
+                changed = true;
+            } else {
+                out.push_str(arg);
             }
         }
-        if changed {
-            *script = out;
-        }
+    }
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(script)
     }
 }
 
@@ -1502,7 +1512,7 @@ pub fn itg_active_parent_model_programs(
 ) -> Option<Arc<[ModelDrawProgram]>> {
     let parents: Vec<HashMap<String, String>> = commands
         .get(crate::actor::ITG_PARENT_COMMANDS)
-        .and_then(|value| serde_json::from_str(value).ok())?;
+        .and_then(|value| deadlib_serialize::json::decode_str(value).ok())?;
     (!parents.is_empty()).then(|| {
         parents
             .iter()
@@ -2272,19 +2282,19 @@ mod tests {
             static WARNINGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
         }
         struct CaptureWarnings;
-        impl log::Log for CaptureWarnings {
-            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-                metadata.level() == log::Level::Warn
+        impl deadlib_log::Log for CaptureWarnings {
+            fn enabled(&self, level: deadlib_log::Level, target: &str) -> bool {
+                level == deadlib_log::Level::Warn
                     && matches!(
-                        metadata.target(),
+                        target,
                         "deadsync_noteskin::script" | "deadsync_noteskin::explosion"
                     )
             }
-            fn log(&self, record: &log::Record<'_>) {
-                if self.enabled(record.metadata()) {
+            fn log(&self, record: deadlib_log::Record<'_>) {
+                if self.enabled(record.level, record.target) {
                     WARNINGS.with_borrow_mut(|warnings| {
                         if let Some(warnings) = warnings {
-                            warnings.push(record.args().to_string());
+                            warnings.push(record.args.to_string());
                         }
                     });
                 }
@@ -2292,8 +2302,8 @@ mod tests {
             fn flush(&self) {}
         }
         static LOGGER: CaptureWarnings = CaptureWarnings;
-        log::set_logger(&LOGGER).expect("this test binary has no other logger");
-        log::set_max_level(log::LevelFilter::Warn);
+        deadlib_log::set_logger(&LOGGER).expect("this test binary has no other logger");
+        deadlib_log::set_max_level(deadlib_log::LevelFilter::Warn);
         WARNINGS.with_borrow_mut(|warnings| *warnings = Some(Vec::new()));
 
         let commands = HashMap::from([(

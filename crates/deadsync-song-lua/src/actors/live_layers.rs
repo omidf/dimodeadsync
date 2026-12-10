@@ -8,7 +8,8 @@ pub(crate) const CLOCK: usize = 4;
 pub(crate) const EXPIRE: usize = 5;
 #[derive(Default)]
 struct Layer {
-    changes: Vec<(usize, deadsync_chart::song::SongBackgroundLuaActivation)>,
+    // None is an ordinary-media activation, not a synthetic Lua actor.
+    changes: Vec<(Option<usize>, deadsync_chart::song::SongBackgroundLuaActivation)>,
     change_index: Option<usize>,
     current: Option<usize>,
     fading: Option<usize>,
@@ -125,7 +126,7 @@ fn invoke(
     args: &[Value],
 ) -> Result<Value, Error> {
     // The receiver and the arguments: kept alive, then passed.
-    let values: smallvec::SmallVec<[Value; 4]> = std::iter::once(Value::Table(actor))
+    let values: deadlib_collection::SmallVec<[Value; 4]> = std::iter::once(Value::Table(actor))
         .chain(args.iter().copied())
         .collect();
     call.with_roots(&values, |call| {
@@ -187,7 +188,7 @@ fn initialize(call: &mut HostCall<'_>) -> Result<(), Error> {
                     .ok_or_else(|| call.error(b"invalid background layer"))?;
                 layer
                     .changes
-                    .extend(changes.into_iter().map(|change| (owner, change)));
+                    .extend(changes.into_iter().map(|change| (Some(owner), change)));
                 state.backgrounds.push(actor);
             }
             if let Some(start) = optional_number(call, actor, "__songlua_foreground_start_beat")? {
@@ -199,6 +200,11 @@ fn initialize(call: &mut HostCall<'_>) -> Result<(), Error> {
                     finished: false,
                 });
             }
+        }
+        for (layer, change) in &data.context.background_media_activations {
+            let layer = state.layers.get_mut(usize::from(*layer))
+                .ok_or_else(|| call.error(b"invalid background layer"))?;
+            layer.changes.push((None, change.clone()));
         }
         for layer in &mut state.layers {
             layer
@@ -315,19 +321,21 @@ fn backgrounds(call: &mut HostCall<'_>) -> Result<(), Error> {
             let mut delta = music - last;
             if let Some(next) = next.filter(|n| Some(*n) != layer.change_index) {
                 let (owner, change) = &layer.changes[next];
-                layer.fading = layer.current.filter(|current| current != owner);
+                layer.fading = layer.current.filter(|current| Some(*current) != *owner);
                 if let Some(fading) = layer.fading {
                     let actor = state.backgrounds[fading];
                     command(call, actor, "LoseFocus")?;
                     transition(call, actor, &change.transition)?;
                 }
-                layer.current = Some(*owner);
+                layer.current = *owner;
                 layer.change_index = Some(next);
-                let actor = state.backgrounds[*owner];
-                reset_actor(call, actor)?;
-                set(call, actor, "__songlua_defer_on", Value::Boolean(false))?;
-                song_activation::startup(call, actor)?;
-                command(call, actor, "GainFocus")?;
+                if let Some(owner) = *owner {
+                    let actor = state.backgrounds[owner];
+                    reset_actor(call, actor)?;
+                    set(call, actor, "__songlua_defer_on", Value::Boolean(false))?;
+                    song_activation::startup(call, actor)?;
+                    command(call, actor, "GainFocus")?;
+                }
                 let start = data.context.song_timing.as_ref().map_or_else(
                     || {
                         crate::song_elapsed_seconds_at(change.start_beat, &data.context)
@@ -428,22 +436,11 @@ fn entry(call: &mut HostCall<'_>) -> Result<(), Error> {
                     song_activation::startup(call, actor)?;
                 }
                 let start_rate = self::music_rate(call, options)?;
-                let start = data.context.song_timing.as_ref().map_or_else(
-                    || {
-                        crate::song_elapsed_seconds_at(fg.start, &data.context)
-                            * crate::song_music_rate(&data.context)
-                    },
-                    |t| t.get_song_time_for_beat(fg.start, start_rate),
+                let start = crate::song_layers::foreground_start_second(
+                    &data.context, fg.start, start_rate,
                 );
-                let stop = start + lifecycle::time_left(call, actor)?;
-                fg.stop = data.context.song_timing.as_ref().map_or_else(
-                    || {
-                        crate::song_beat_at_elapsed_seconds(
-                            stop / crate::song_music_rate(&data.context),
-                            &data.context,
-                        )
-                    },
-                    |t| t.get_song_position(stop).beat,
+                fg.stop = crate::song_layers::foreground_stop_beat(
+                    &data.context, start, lifecycle::time_left(call, actor)?,
                 );
                 fg.started = true;
                 (music - start).max(0.) / rate
@@ -534,6 +531,9 @@ pub(super) fn reset_actor(call: &mut HostCall<'_>, actor: TableId) -> Result<(),
             render.draw_by_z_position = p.draw_by_z_position;
             render.mask_source = p.mask_source;
             render.mask_dest = p.mask_dest;
+            // Sprite::InitState resets sheet animation, not the RageTexture's
+            // movie position. Reload/focus can explicitly seek it afterwards.
+            render.movie_position_seconds = p.movie_position_seconds;
         }
         {
             let guard = call.store();
@@ -546,6 +546,9 @@ pub(super) fn reset_actor(call: &mut HostCall<'_>, actor: TableId) -> Result<(),
                 a.hibernate = 0.;
                 a.started = false;
                 a.effects = Default::default();
+                if let Some(sprite) = &mut a.sprite_animation {
+                    sprite.reset();
+                }
                 a.state.render = render;
                 a.base_transform = Default::default();
                 a.pose_exported = false;

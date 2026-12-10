@@ -1,7 +1,15 @@
 //! The existing three-axis NoteColumn spline API and shared gameplay solver.
 use super::*;
-use deadlib_lua::NativeStack;
+use deadlib_lua::{IndexView, NativeStack, StringId};
 use sprites::set;
+
+pub(super) const POINTS: &str = "__songlua_spline_points";
+
+#[derive(Default)]
+pub(super) struct Workspace {
+    points: Vec<[f32; 3]>,
+    solver: deadsync_gameplay::SongLuaSplineSolver,
+}
 
 pub(super) fn handler(call: &mut HostCall<'_>) -> Result<TableId, Error> {
     let owner = call.try_new_table()?;
@@ -96,10 +104,14 @@ fn spline(call: &mut HostCall<'_>) -> Result<TableId, Error> {
     call.with_roots(&[Value::Table(owner)], |call| {
         set(call, owner, "__songlua_spline_size", Value::Number(0.))?;
         set(call, owner, "__songlua_spline_loop", Value::Boolean(false))?;
-        for key in ["__songlua_spline_points", "__songlua_spline_coefficients"] {
-            let values = call.try_new_table()?;
-            set(call, owner, key, Value::Table(values))?;
-        }
+        call.set_empty_triplet_array(owner, POINTS.as_bytes())?;
+        let coefficients = call.try_new_table()?;
+        set(
+            call,
+            owner,
+            "__songlua_spline_coefficients",
+            Value::Table(coefficients),
+        )?;
         for (name, alias) in [
             ("evaluate", "Evaluate"),
             ("SetSize", "set_size"),
@@ -110,8 +122,19 @@ fn spline(call: &mut HostCall<'_>) -> Result<TableId, Error> {
             ("SetLoop", "set_loop"),
             ("get_loop", "get_loop"),
         ] {
-            let function =
-                call.new_host_function_with_data(spline_method, &[Value::Table(owner)], name)?;
+            let function = if name == "SetPoint" {
+                let size = call.intern_static(b"__songlua_spline_size")?;
+                let points = call.intern_static(POINTS.as_bytes())?;
+                let function = call.new_host_function_with_data(
+                    |call| named_spline_method(call, "SetPoint"),
+                    &[Value::Table(owner)],
+                    PointKeys { size, points },
+                )?;
+                call.set_triplet_field_resolver(function, resolve_numeric_point)?;
+                function
+            } else {
+                call.new_host_function_with_data(spline_method, &[Value::Table(owner)], name)?
+            };
             set(call, owner, name, function)?;
             if alias != name {
                 set(call, owner, alias, function)?;
@@ -152,6 +175,9 @@ fn assign(
     stack.set_table(owner as isize, false)
 }
 fn raw_index(stack: &mut NativeStack<'_, '_>, owner: usize, index: usize) -> Result<(), Error> {
+    if let Ok(index) = i32::try_from(index) {
+        return stack.raw_get_integer(owner as isize, index);
+    }
     stack.push(Value::Number(index as f64))?;
     stack.get_table(owner as isize, true)
 }
@@ -161,6 +187,10 @@ fn raw_assign(
     index: usize,
     value: Value,
 ) -> Result<(), Error> {
+    if let Ok(index) = i32::try_from(index) {
+        stack.push(value)?;
+        return stack.raw_set_integer(owner as isize, index);
+    }
     stack.push(Value::Number(index as f64))?;
     stack.push(value)?;
     stack.set_table(owner as isize, true)
@@ -183,18 +213,39 @@ fn point(stack: &mut NativeStack<'_, '_>, owner: usize, index: usize) -> Result<
     stack.set_top(base)?;
     Ok(out)
 }
-fn push_vector(stack: &mut NativeStack<'_, '_>, values: &[f32]) -> Result<(), Error> {
-    stack.create_table(values.len(), 0)?;
-    let table = stack.top();
-    for (i, value) in values.iter().enumerate() {
-        raw_assign(stack, table, i + 1, Value::Number(*value as f64))?;
-    }
-    Ok(())
+fn push_vector(stack: &mut NativeStack<'_, '_>, values: [f32; 3]) -> Result<(), Error> {
+    stack.create_number_array(&values.map(f64::from))
 }
 
 fn spline_method(call: &mut HostCall<'_>) -> Result<(), Error> {
     let name = *call.function_data::<&'static str>().unwrap();
+    named_spline_method(call, name)
+}
+
+fn named_spline_method(call: &mut HostCall<'_>, name: &str) -> Result<(), Error> {
     let owner = call.captures()[0];
+    if name == "Solve"
+        && let Value::Table(table) = owner
+    {
+        let mut workspace = std::mem::take(&mut call.store().spline_workspace);
+        let result = solve_numeric(call, table, &mut workspace);
+        call.store().spline_workspace = workspace;
+        if result? {
+            return Ok(());
+        }
+    }
+    if name == "SetPoint"
+        && let Value::Table(table) = owner
+        && set_numeric_point(call, table)?
+    {
+        return Ok(());
+    }
+    if name == "SetSize"
+        && let Value::Table(table) = owner
+        && resize_numeric_spline(call, table)?
+    {
+        return Ok(());
+    }
     // Reserve argument slots before adding temporaries. Native spline methods
     // always use argument two, even for detached or non-table receiver calls.
     let mut stack = call.native_stack()?;
@@ -271,8 +322,9 @@ fn spline_method(call: &mut HostCall<'_>) -> Result<(), Error> {
             }
             stack.create_table(3, 0)?;
             let point = stack.top();
-            for axis in 1..=stack.object_len(3)?.max(3) {
-                let value = if axis <= stack.object_len(3)? {
+            let dimensions = stack.object_len(3)?;
+            for axis in 1..=dimensions.max(3) {
+                let value = if axis <= dimensions {
                     raw_index(&mut stack, 3, axis)?;
                     let n = stack
                         .to_number(-1)
@@ -300,13 +352,138 @@ fn spline_method(call: &mut HostCall<'_>) -> Result<(), Error> {
                 .ok_or_else(|| stack.error(b"Spline evaluation requires a number"))?
                 as f32;
             let value = evaluate(&mut stack, target, t)?;
-            push_vector(&mut stack, &value)?;
+            push_vector(&mut stack, value)?;
             return stack.finish(1);
         }
         _ => unreachable!(),
     }
     stack.push(owner)?;
     stack.finish(1)
+}
+
+// The names were interned as VM-owned static strings before registration.
+struct PointKeys {
+    size: Value,
+    points: Value,
+}
+
+fn numeric_point_index(size: f64, index: f64) -> Option<u32> {
+    let index = index.trunc();
+    let size = size.trunc();
+    ((0.0..=65536.0).contains(&size) && (1.0..=size).contains(&index)).then_some(index as u32)
+}
+
+fn resolve_numeric_point(
+    view: &IndexView<'_>,
+    index: Value,
+    coordinates: [f64; 3],
+) -> Option<(TableId, StringId, u32, [f64; 3])> {
+    let [Value::Table(owner)] = *view.captures() else {
+        return None;
+    };
+    if !view.has_no_metatable(owner) {
+        return None;
+    }
+    let Value::Number(index) = index else {
+        return None;
+    };
+    let keys = view.function_data::<PointKeys>()?;
+    let Value::Number(size) = view.raw_get(owner, keys.size) else {
+        return None;
+    };
+    let index = numeric_point_index(size, index)?;
+    let Value::String(points) = keys.points else {
+        return None;
+    };
+    Some((
+        owner,
+        points,
+        index,
+        coordinates.map(|value| f64::from(value as f32)),
+    ))
+}
+
+fn resize_numeric_spline(call: &mut HostCall<'_>, owner: TableId) -> Result<bool, Error> {
+    let [_, Value::Number(size)] = *call.arguments() else {
+        return Ok(false);
+    };
+    let size = size.trunc();
+    if !(0. ..=65536.).contains(&size) || call.raw_metatable(owner)?.is_some() {
+        return Ok(false);
+    }
+    let size_key = call.intern_static(b"__songlua_spline_size")?;
+    let Value::Number(previous) = call.raw_table_get(owner, size_key)? else {
+        return Ok(false);
+    };
+    let previous = previous.trunc();
+    if !(0. ..=65536.).contains(&previous) {
+        return Ok(false);
+    }
+    let points_key = call.intern_static(POINTS.as_bytes())?;
+    let coefficients_key = call.intern_static(b"__songlua_spline_coefficients")?;
+    let private_points = call.has_unpublished_triplets(owner, points_key);
+    let private_coefficients = call.has_unpublished_number_rows(owner, coefficients_key);
+    let shrink = size < previous;
+    if !(private_points || private_coefficients && !shrink) {
+        return Ok(false);
+    }
+    if !private_points && !matches!(call.raw_table_get(owner, points_key)?, Value::Table(_)) {
+        return Ok(false);
+    }
+    if shrink || !private_coefficients {
+        let Value::Table(coefficients) = call.raw_table_get(owner, coefficients_key)? else {
+            return Ok(false);
+        };
+        if shrink {
+            let indices = size as u32 + 1..=previous as u32;
+            if !call.clear_unpublished_triplets(owner, points_key, indices.clone())? {
+                return Ok(false);
+            }
+            for index in indices {
+                call.raw_table_set(coefficients, Value::Number(f64::from(index)), Value::Nil)?;
+            }
+        }
+    }
+    call.raw_table_set(owner, size_key, Value::Number(size))?;
+    call.push(Value::Table(owner))?;
+    Ok(true)
+}
+
+fn set_numeric_point(call: &mut HostCall<'_>, owner: TableId) -> Result<bool, Error> {
+    let [_, Value::Number(index), Value::Table(input)] = call.arguments() else {
+        return Ok(false);
+    };
+    let index = *index;
+    let input = *input;
+    if call.raw_metatable(owner)?.is_some() {
+        return Ok(false);
+    }
+    let Value::Number(size) = get_static(call, owner, b"__songlua_spline_size")? else {
+        return Ok(false);
+    };
+    let Some(index) = numeric_point_index(size, index) else {
+        return Ok(false);
+    };
+    // Lua can supply sparse, wider, or coercible rows. Let the stack route
+    // validate those with its original length and conversion rules.
+    if call.raw_table_len(input)? != 3 {
+        return Ok(false);
+    }
+    let [Value::Number(x), Value::Number(y), Value::Number(z)] =
+        call.raw_table_read_array(input)?
+    else {
+        return Ok(false);
+    };
+    let values = [x as f32, y as f32, z as f32].map(f64::from);
+    let key = call.intern_static(POINTS.as_bytes())?;
+    if !call.set_unpublished_triplet(owner, key, index, values)? {
+        let Value::Table(points) = call.raw_table_get(owner, key)? else {
+            return Ok(false);
+        };
+        call.raw_table_set_number_array(points, index, &values)?;
+    }
+    call.push(Value::Table(owner))?;
+    Ok(true)
 }
 
 fn solve(stack: &mut NativeStack<'_, '_>, owner: usize) -> Result<(), Error> {
@@ -325,23 +502,97 @@ fn solve(stack: &mut NativeStack<'_, '_>, owner: usize) -> Result<(), Error> {
     stack.get_field(owner as isize, b"__songlua_spline_loop")?;
     let looping = stack.to_boolean(-1);
     let mut solver = deadsync_gameplay::SongLuaSplineSolver::default();
-    let coefficients = solver.solve_with_loop(&points, looping);
-    stack.create_table(coefficients.len(), 0)?;
-    let result = stack.top();
-    for (index, point) in coefficients.iter().enumerate() {
-        stack.create_table(3, 0)?;
-        let axes = stack.top();
-        for (axis, values) in point.iter().enumerate() {
-            push_vector(stack, &values[1..])?;
-            let value = stack.value(-1).unwrap();
-            raw_assign(stack, axes, axis + 1, value)?;
-            stack.set_top(axes)?;
-        }
-        let value = stack.value(axes as isize).unwrap();
-        raw_assign(stack, result, index + 1, value)?;
-        stack.set_top(result)?;
+    write_coefficients(stack, owner, solver.solve_with_loop(&points, looping))
+}
+
+fn solve_numeric(
+    call: &mut HostCall<'_>,
+    owner: TableId,
+    workspace: &mut Workspace,
+) -> Result<bool, Error> {
+    // Keep getter and setter dispatch on the stack path when Lua can observe it.
+    if call.raw_metatable(owner)?.is_some() {
+        return Ok(false);
     }
-    let value = stack.value(result as isize).unwrap();
+    let Value::Number(size) = get_static(call, owner, b"__songlua_spline_size")? else {
+        return Ok(false);
+    };
+    let size = size.trunc();
+    if !(0.0..=65536.0).contains(&size) {
+        return Ok(false);
+    }
+    let key = call.intern_static(POINTS.as_bytes())?;
+    let points = if call.unpublished_triplets(owner, key).is_some() {
+        None
+    } else {
+        let Value::Table(points) = call.raw_table_get(owner, key)? else {
+            return Ok(false);
+        };
+        Some(points)
+    };
+    workspace.points.clear();
+    workspace
+        .points
+        .try_reserve_exact(size as usize)
+        .map_err(|_| call.error(b"spline point allocation failed"))?;
+    if let Some(points) = points {
+        let array = call.raw_table_array_values(points)?;
+        for index in 0..size as usize {
+            let row = match array.get(index) {
+                Some(&value) => value,
+                None => call.raw_table_get(points, Value::Number((index + 1) as f64))?,
+            };
+            let Some(point) = super::song_columns::raw_numeric_point(call, row)? else {
+                return Ok(false);
+            };
+            workspace.points.push(point);
+        }
+    } else {
+        let copied = call.copy_unpublished_triplets(owner, key, size as usize, |row| {
+            workspace.points.push(row.map(|value| value as f32));
+        });
+        debug_assert!(copied);
+    }
+    let looping = get_static(call, owner, b"__songlua_spline_loop")?;
+    if looping == Value::Nil {
+        return Ok(false);
+    }
+    let coefficients = workspace
+        .solver
+        .solve_with_loop(&workspace.points, looping.is_truthy());
+    let key = call.intern_static(b"__songlua_spline_coefficients")?;
+    if call.arguments().len() <= 3
+        && call.overwrite_unpublished_number_rows(owner, key, coefficients, encode_coefficients)
+    {
+        call.push(Value::Table(owner))?;
+        return Ok(true);
+    }
+    let mut stack = call.native_stack()?;
+    stack.set_top(stack.top().max(3))?;
+    let owner = Value::Table(owner);
+    stack.push(owner)?;
+    stack.set_number_rows(
+        stack.top(),
+        b"__songlua_spline_coefficients",
+        coefficients,
+        encode_coefficients,
+    )?;
+    stack.push(owner)?;
+    stack.finish(1)?;
+    Ok(true)
+}
+
+fn encode_coefficients(point: &deadsync_gameplay::SongLuaSplinePointCoefficients) -> [[f64; 3]; 3] {
+    point.map(|[_, b, c, d]| [b, c, d].map(f64::from))
+}
+
+fn write_coefficients(
+    stack: &mut NativeStack<'_, '_>,
+    owner: usize,
+    coefficients: &[deadsync_gameplay::SongLuaSplinePointCoefficients],
+) -> Result<(), Error> {
+    stack.create_nested_number_arrays(coefficients.iter().map(encode_coefficients))?;
+    let value = stack.value(-1).unwrap();
     assign(stack, owner, b"__songlua_spline_coefficients", value)
 }
 fn evaluate(stack: &mut NativeStack<'_, '_>, owner: usize, t: f32) -> Result<[f32; 3], Error> {
@@ -367,10 +618,16 @@ fn evaluate(stack: &mut NativeStack<'_, '_>, owner: usize, t: f32) -> Result<[f3
     };
     let square = fraction * fraction;
     let cube = square * fraction;
-    stack.get_field(owner as isize, b"__songlua_spline_points")?;
-    table_at(stack, -1)?;
-    let table = stack.top();
-    let mut values = point(stack, table, index + 1)?;
+    let mut values = if let Some(row) =
+        stack.read_unpublished_triplet(owner as isize, POINTS.as_bytes(), index + 1)?
+    {
+        row.map(|value| value as f32)
+    } else {
+        stack.get_field(owner as isize, POINTS.as_bytes())?;
+        table_at(stack, -1)?;
+        let table = stack.top();
+        point(stack, table, index + 1)?
+    };
     stack.get_field(owner as isize, b"__songlua_spline_coefficients")?;
     table_at(stack, -1)?;
     let table = stack.top();

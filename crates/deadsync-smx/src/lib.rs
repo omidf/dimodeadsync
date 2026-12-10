@@ -3,7 +3,6 @@
 //! Provides a process-wide `SmxManager` instance that both the input backend
 //! and the FSR monitor can use. Events are routed to registered listeners.
 
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -14,8 +13,8 @@ use rustmaniax_sdk::{
 };
 pub use rustmaniax_sdk::{SensorTestData, SensorTestMode, SmxConfig, SmxInfo, SmxManager};
 
-use deadlib_input_native::{GpSystemEvent, PadBackend, uuid_from_bytes};
-use deadlib_platform::input::{PadCode, PadEvent, PadId};
+use deadlib_platform::input::{GpSystemEvent, PadCode, PadEvent, PadId, uuid_from_bytes};
+pub use deadsync_core::input::SmxPadPreset;
 
 pub mod gameplay_driver;
 pub mod gifs;
@@ -25,6 +24,16 @@ pub mod panels;
 #[cfg(test)]
 #[path = "lighting_performance.rs"]
 mod lighting_performance;
+
+#[cfg(all(test, windows))]
+#[test]
+fn sdk_enumerates_through_the_shared_hid_adapter() {
+    use rustmaniax_sdk::{HidEnumerator, HidapiEnumerator};
+
+    let api = hidapi::HidApi::new().expect("HID discovery");
+    let enumerator = HidapiEnumerator::from_shared(Arc::new(Mutex::new(api)));
+    let _ = enumerator.enumerate(SMX_USB_VENDOR_ID, SMX_USB_PRODUCT_ID);
+}
 
 /// Number of panels per SMX pad (from the SDK's hardware-shape constants).
 pub const PANEL_COUNT: usize = NUM_PANELS;
@@ -198,7 +207,7 @@ struct SmxShared {
     /// Listeners for input events (pad presses).
     input_listeners: Mutex<Vec<Box<dyn Fn(PadEvent) + Send>>>,
     /// Listeners for system events (connect/disconnect).
-    sys_listeners: Mutex<Vec<Box<dyn Fn(GpSystemEvent) + Send>>>,
+    sys_listeners: Mutex<Vec<Box<dyn Fn(GpSystemEvent<()>) + Send>>>,
     /// Last dispatched input bitmask per pad, used to emit only changed panels.
     prev_input: [AtomicU16; 2],
     /// Stable per-pad device UUID (derived from the serial), cached at connect.
@@ -262,7 +271,7 @@ fn mock_spec_enabled(value: &str) -> bool {
 /// Returns false if initialization failed (e.g., hidapi unavailable).
 pub fn init(config: InitConfig) -> bool {
     if let Some(spec) = mock_pads_env() {
-        log::info!("SMX: DEADSYNC_MOCK_PADS={spec}; native SMX disabled (no USB traffic)");
+        deadlib_log::info!("SMX: DEADSYNC_MOCK_PADS={spec}; native SMX disabled (no USB traffic)");
         return false;
     }
     if SHARED.get().is_some() {
@@ -287,7 +296,7 @@ pub fn init(config: InitConfig) -> bool {
             serial_assign_inflight: AtomicBool::new(false),
         }),
         Err(e) => {
-            log::warn!("SMX: failed to initialize SDK: {e}");
+            deadlib_log::warn!("SMX: failed to initialize SDK: {e}");
             return false;
         }
     };
@@ -298,7 +307,7 @@ pub fn init(config: InitConfig) -> bool {
     if config.p1_serial.is_some() || config.p2_serial.is_some() {
         set_player_assignment(config.p1_serial, config.p2_serial);
     }
-    log::info!("SMX: SDK initialized, polling for pads");
+    deadlib_log::info!("SMX: SDK initialized, polling for pads");
     true
 }
 
@@ -323,7 +332,7 @@ pub fn add_input_listener(listener: Box<dyn Fn(PadEvent) + Send>) {
 /// # Panics
 ///
 /// Panics if an internal synchronization lock is poisoned.
-pub fn add_sys_listener(listener: Box<dyn Fn(GpSystemEvent) + Send>) {
+pub fn add_sys_listener(listener: Box<dyn Fn(GpSystemEvent<()>) + Send>) {
     if let Some(s) = SHARED.get() {
         s.sys_listeners.lock().unwrap().push(listener);
     }
@@ -404,58 +413,6 @@ pub fn is_smx_usb_device(vendor: Option<u16>, product: Option<u16>) -> bool {
 #[must_use]
 pub fn native_smx_owns_device(vendor: Option<u16>, product: Option<u16>, smx_input: bool) -> bool {
     smx_input && is_smx_usb_device(vendor, product)
-}
-
-/// Built-in `StepManiaX` threshold preset (sensitivity), mirroring the official
-/// SMX config tool's Low / Normal / High.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SmxPadPreset {
-    Low,
-    Medium,
-    High,
-}
-
-impl SmxPadPreset {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "Low",
-            Self::Medium => "Medium",
-            Self::High => "High",
-        }
-    }
-
-    /// 0/1/2 index used by the options choice list.
-    #[must_use]
-    pub const fn index(self) -> usize {
-        match self {
-            Self::Low => 0,
-            Self::Medium => 1,
-            Self::High => 2,
-        }
-    }
-
-    #[must_use]
-    pub const fn from_index(i: usize) -> Self {
-        match i {
-            1 => Self::Medium,
-            2 => Self::High,
-            _ => Self::Low,
-        }
-    }
-}
-
-impl FromStr for SmxPadPreset {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            _ => Err(()),
-        }
-    }
 }
 
 /// The sensor type of a connected pad (`None` if its config isn't available yet).
@@ -714,7 +671,7 @@ impl PadConfigData {
 #[must_use]
 pub fn capture_config(pad: usize) -> Option<PadConfigData> {
     let Some(config) = get_config(pad) else {
-        log::trace!("SMX: capture_config pad {pad} skipped (config unavailable)");
+        deadlib_log::trace!("SMX: capture_config pad {pad} skipped (config unavailable)");
         return None;
     };
     let panels = std::array::from_fn(|i| {
@@ -741,7 +698,7 @@ pub fn capture_config(pad: usize) -> Option<PadConfigData> {
 #[must_use]
 pub fn apply_config_data(pad: usize, data: &PadConfigData) -> bool {
     let Some(mut config) = get_config(pad) else {
-        log::trace!("SMX: apply_config_data pad {pad} skipped (config unavailable)");
+        deadlib_log::trace!("SMX: apply_config_data pad {pad} skipped (config unavailable)");
         return false;
     };
     for (i, p) in data.panels.iter().enumerate() {
@@ -755,7 +712,7 @@ pub fn apply_config_data(pad: usize, data: &PadConfigData) -> bool {
     config.auto_calibration_max_tare = data.auto_calibration_max_tare;
     config.panel_debounce_us = data.panel_debounce_us;
     set_config(pad, config);
-    log::trace!("SMX: apply_config_data pad {pad} written");
+    deadlib_log::trace!("SMX: apply_config_data pad {pad} written");
     true
 }
 
@@ -814,7 +771,7 @@ const fn preset_thresholds(preset: SmxPadPreset) -> PresetThresholds {
 #[must_use]
 pub fn apply_preset(pad: usize, preset: SmxPadPreset) -> bool {
     let Some(mut config) = get_config(pad) else {
-        log::trace!("SMX: apply_preset pad {pad} skipped (config unavailable)");
+        deadlib_log::trace!("SMX: apply_preset pad {pad} skipped (config unavailable)");
         return false;
     };
     let t = preset_thresholds(preset);
@@ -842,7 +799,7 @@ pub fn apply_preset(pad: usize, preset: SmxPadPreset) -> bool {
     config.auto_calibration_max_tare = 0xFFFF;
     config.panel_debounce_us = 4000;
     set_config(pad, config);
-    log::debug!("SMX: apply_preset pad {pad} -> {} preset", preset.as_str());
+    deadlib_log::debug!("SMX: apply_preset pad {pad} -> {} preset", preset.as_str());
     true
 }
 
@@ -1130,6 +1087,15 @@ pub fn set_platform_lights_grb(grb: bool) {
     PLATFORM_LIGHTS_GRB.store(grb, Ordering::Relaxed);
 }
 
+/// Convert screen colors for both pad slots to platform LED colors.
+#[must_use]
+pub fn platform_light_colors_from_srgb(colors: [[f32; 4]; 2]) -> [Option<[u8; 3]>; 2] {
+    colors.map(|[r, g, b, _]| {
+        let rgb = [r, g, b].map(|channel| (channel * 255.0).round() as u8);
+        Some(gifs::saturate_for_leds(rgb))
+    })
+}
+
 /// Fill each pad's edge LED strip with a solid colour by slot (`colors[0]` = P1
 /// slot, `colors[1]` = P2 slot; `None` leaves that pad's strip unchanged).
 /// One-shot; re-send to hold the colour. Takes RGB; the wire bytes follow the
@@ -1209,7 +1175,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             *shared.uuid[pad].lock().unwrap() = uuid_from_bytes(info.serial.as_bytes());
             (*shared.serial[pad].lock().unwrap()).clone_from(&info.serial);
 
-            log::info!(
+            deadlib_log::info!(
                 "SMX: pad {pad} connected (P{} slot, jumper P{}, fw {}, serial {}, has_serial={})",
                 if pad == 1 { 2 } else { 1 },
                 if info.is_player2 { 2 } else { 1 },
@@ -1225,12 +1191,12 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             if !info.has_serial_number
                 && !shared.serial_assign_inflight.swap(true, Ordering::AcqRel)
             {
-                log::info!("SMX: pad {pad} has no serial; scheduling assignment");
+                deadlib_log::info!("SMX: pad {pad} has no serial; scheduling assignment");
                 std::thread::spawn(|| {
                     if let Some(s) = SHARED.get() {
                         s.manager.set_serial_numbers();
                         s.serial_assign_inflight.store(false, Ordering::Release);
-                        log::info!("SMX: serial assignment complete");
+                        deadlib_log::info!("SMX: serial assignment complete");
                     }
                 });
             }
@@ -1245,7 +1211,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
                 id: pad_device_id(pad),
                 vendor_id: Some(SMX_USB_VENDOR_ID),
                 product_id: Some(SMX_USB_PRODUCT_ID),
-                backend: PadBackend::Smx,
+                backend: (),
                 initial: false,
             };
             for listener in shared.sys_listeners.lock().unwrap().iter() {
@@ -1260,11 +1226,11 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             if let Some(slot) = shared.sensor_data.get(pad) {
                 *slot.lock().unwrap() = None;
             }
-            log::info!("SMX: pad {pad} disconnected");
+            deadlib_log::info!("SMX: pad {pad} disconnected");
             let sys_event = GpSystemEvent::Disconnected {
                 name: format!("StepManiaX pad {pad}"),
                 id: pad_device_id(pad),
-                backend: PadBackend::Smx,
+                backend: (),
                 initial: false,
             };
             for listener in shared.sys_listeners.lock().unwrap().iter() {
@@ -1283,7 +1249,7 @@ fn dispatch_event(shared: &SmxShared, event: SmxEvent) {
             if changed == 0 {
                 return;
             }
-            log::debug!(
+            deadlib_log::debug!(
                 "SMX: pad {pad} input {prev:#06x} -> {state:#06x} (changed {changed:#06x})"
             );
 
@@ -1379,6 +1345,20 @@ mod tests {
         player_light_frame, preset_thresholds,
     };
     use rustmaniax_sdk::SmxInfo;
+
+    #[test]
+    fn platform_colors_convert_screen_channels_for_each_pad() {
+        let pink = [1.0, 87.0 / 255.0, 125.0 / 255.0, 0.5];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        assert_eq!(
+            super::platform_light_colors_from_srgb([pink, blue]),
+            [Some([255, 24, 53]), Some([0, 0, 255])]
+        );
+        assert_eq!(
+            super::platform_light_colors_from_srgb([pink; 2]),
+            [Some([255, 24, 53]); 2]
+        );
+    }
 
     #[test]
     fn brightness_floor_keeps_low_percents_visible() {

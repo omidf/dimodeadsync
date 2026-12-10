@@ -4,17 +4,18 @@ use crate::bytecode::Prototype;
 #[cfg(test)]
 mod allocation_tests;
 mod returns;
+pub(in crate::vm) use returns::ReturnStack;
 
 pub(super) fn stack_top(proto: &Prototype, frame: Frame, next: Option<&Frame>) -> Option<usize> {
     let next = next?;
-    match next.function {
+    match next.function() {
         FrameKind::Native(CONT_RETURN) => Some(next.vararg_start + next.argc()),
         FrameKind::Native(CONT_HOOK) => Some(frame.base + proto.debug_registers()),
         FrameKind::Native(CONT_NATIVE_HOOK) => Some(next.vararg_start + next.argc()),
         FrameKind::Native(CONT_TRACE) => {
             let previous = (next.vararg_count as usize)
                 .checked_sub(1)
-                .and_then(|pc| proto.code.get(pc));
+                .and_then(|pc| proto.code().get(pc));
             Some(
                 if previous.is_some_and(|i| {
                     // A native tail call retains this Lua frame until its
@@ -69,19 +70,70 @@ pub(super) struct Hooks {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) enum Callback {
-    #[default]
     None,
     Lua,
     Host(u64),
+    // Semantically no installed hook, but no allocation or non-default
+    // control has ever belonged to this global record. Retire this state
+    // before installation, activation, scratch reservation or finalization.
+    #[default]
+    Pristine,
 }
 impl Hooks {
     pub fn new_in(memory: Memory) -> Self {
         Self {
+            callback: if memory.uses_global_allocator() {
+                Callback::Pristine
+            } else {
+                Callback::None
+            },
             hidden: Buffer::new_in(memory.clone()),
             popped: Buffer::new_in(memory),
             ..Self::default()
         }
     }
+    #[inline]
+    pub(super) fn mark_used(&mut self) {
+        if matches!(self.callback, Callback::Pristine) {
+            self.callback = Callback::None;
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn untouched_global(&self) -> bool {
+        if !matches!(self.callback, Callback::Pristine) {
+            return false;
+        }
+        // Keep the ownership invariant executable in debug tests. No
+        // ignored stale control or retained allocation may cross threads.
+        debug_assert!(
+            matches!(self.callback, Callback::Pristine)
+                && self.mask == 0
+                && self.count == 0
+                && self.ticks == 0
+                && self.host_running.is_none()
+                && self.host_owner.is_none()
+                && self.hidden_start == 0
+                && self.hidden.capacity() == 0
+                && self.hidden.memory().uses_global_allocator()
+                && self.popped_start == 0
+                && self.popped.capacity() == 0
+                && self.popped.memory().uses_global_allocator()
+                && !self.yielding
+                && self.yield_base == 0
+                && self.yield_end == 0
+                && self.yield_owner.is_none()
+                && self.resumed_top.is_none()
+                && self.finalizers == 0
+                && self.running.is_none()
+                && self.enter.is_none()
+                && self.tail.is_none()
+                && self.last.is_none()
+                && self.skip.is_none()
+        );
+        true
+    }
+
     #[inline]
     pub fn preserve_popped(&mut self, registers: &[Value], end: usize) {
         if self.popped.is_empty() {
@@ -98,6 +150,7 @@ impl Hooks {
         self.running.is_none() && self.finalizers == 0
     }
     fn tick(&mut self) -> bool {
+        self.mark_used();
         self.ticks = self.ticks.wrapping_sub(1);
         let hit = self.mask & COUNT != 0 && self.ticks == 0;
         if hit {
@@ -145,7 +198,10 @@ impl Vm {
     pub(super) fn trim_hooks(&mut self) {
         if self.hooks.running.is_some_and(|i| {
             !self.frames.get(usize::from(i)).is_some_and(|f| {
-                matches!(f.function, FrameKind::Native(CONT_HOOK | CONT_NATIVE_HOOK))
+                matches!(
+                    f.function(),
+                    FrameKind::Native(CONT_HOOK | CONT_NATIVE_HOOK)
+                )
             })
         }) {
             self.hooks.running = None;
@@ -186,6 +242,8 @@ impl Vm {
             self.hooks.resumed_top = None;
         }
     }
+    #[cold]
+    #[inline(never)]
     pub(super) fn hook_native(
         &mut self,
         id: u64,
@@ -228,6 +286,7 @@ impl Vm {
             } else {
                 &mut self.threads[slot_index(thread.0)].hooks
             };
+            state.mark_used();
             state.mask = mask;
             state.callback = if value == Value::Nil || mask == 0 {
                 Callback::None
@@ -270,6 +329,7 @@ impl Vm {
     }
     pub(super) fn hook_call_record(&mut self, frame: Frame) {
         if self.hooks.mask & CALL != 0 && self.hooks.allowed() && visible(frame) {
+            self.hooks.mark_used();
             self.hooks.enter = Some((self.frames.len() - 1) as u16);
         }
     }
@@ -284,7 +344,7 @@ impl Vm {
             return Ok(());
         }
         match self.hooks.callback {
-            Callback::None => return Ok(()),
+            Callback::None | Callback::Pristine => return Ok(()),
             Callback::Host(id) => return self.host_hook(id, event, line, owner),
             Callback::Lua => {}
         }
@@ -306,7 +366,7 @@ impl Vm {
             event,
             line.map_or(Value::Nil, |n| Value::Number(f64::from(n))),
         ]);
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_HOOK),
             pc: 1,
             base,
@@ -319,6 +379,7 @@ impl Vm {
             tail_calls: 0,
             c_level_bias: 0,
         });
+        self.hooks.mark_used();
         self.hooks.running = Some((self.frames.len() - 1) as u16);
         if let Some(actual) = self.start_call(base + 1, 2, 0, false)? {
             self.finish_call(base + 1, actual, 0);
@@ -334,11 +395,15 @@ impl Vm {
             return Ok(false);
         }
         let pc = self.frames[index].pc;
-        if let FrameKind::Lua(id) = self.frames[index].function {
+        if let FrameKind::Lua(id) = self.frames[index].function() {
             let c = &self.functions[slot_index(id.0)];
             let p = &self.programs[c.program].data.prototypes[c.prototype];
-            self.frames[index].pc =
-                p.debug.hook_lines.iter().position(|&l| l != 0).unwrap_or(0) as u32 + 1;
+            self.frames[index].pc = p
+                .metadata()
+                .iter()
+                .position(|m| m.hook_line != 0)
+                .unwrap_or(0) as u32
+                + 1;
         }
         self.hook_callback(b"call", None, index, pc)?;
         if self.hooks.allowed() {
@@ -353,6 +418,7 @@ impl Vm {
         count: usize,
     ) -> Result<(), Error> {
         self.push_frame(function, call, count, OPEN)?;
+        self.hooks.mark_used();
         self.hooks.tail = Some((self.frames.len() - 1) as u16);
         Ok(())
     }
@@ -364,7 +430,7 @@ impl Vm {
             return Ok(());
         }
         let frame = *self.frames.last().expect("pending tail callee");
-        let FrameKind::Lua(id) = frame.function else {
+        let FrameKind::Lua(id) = frame.function() else {
             unreachable!("Lua tail callee");
         };
         let closure = &self.functions[slot_index(id.0)];
@@ -400,6 +466,7 @@ impl Vm {
         pc: usize,
         line: u32,
     ) -> Result<bool, Error> {
+        self.hooks.mark_used();
         if self.hooks.yield_owner == Some(index)
             && self.threads[slot_index(self.thread.0)]
                 .resumed_values
@@ -416,7 +483,7 @@ impl Vm {
         if line == 0 || self.hooks.mask & (LINE | COUNT) == 0 {
             return Ok(false);
         }
-        let FrameKind::Lua(id) = self.frames[index].function else {
+        let FrameKind::Lua(id) = self.frames[index].function() else {
             unreachable!("Lua hook instruction");
         };
         let closure = &self.functions[slot_index(id.0)];
@@ -427,15 +494,17 @@ impl Vm {
             .filter(|&(i, _)| usize::from(i) == index)
             .map_or_else(
                 || {
-                    proto.debug.hook_lines[..pc]
+                    proto
+                        .metadata()
+                        .prefix(pc)
                         .iter()
-                        .rposition(|&l| l != 0)
+                        .rposition(|m| m.hook_line != 0)
                         .unwrap_or(0)
                 },
                 |(_, p)| p as usize,
             );
         let line_event = self.hooks.mask & LINE != 0
-            && (pc == 0 || pc <= previous || line != proto.debug.hook_lines[previous]);
+            && (pc == 0 || pc <= previous || line != proto.hook_line(previous));
         if self.hooks.allowed()
             && (line_event || (self.hooks.mask & COUNT != 0 && self.hooks.ticks == 1))
         {
@@ -447,7 +516,7 @@ impl Vm {
             return Ok(false);
         }
         let base = self.registers.len();
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_TRACE),
             pc: 0,
             base,
@@ -474,12 +543,12 @@ impl Vm {
         }
         self.reserve_frames(1)?;
         self.close_upvalues(frame.base);
-        if let FrameKind::Native(id) = frame.function {
+        if let FrameKind::Native(id) = frame.function() {
             source = self.native_return_stack(id, &mut frame, source, count)?;
             *self.frames.last_mut().expect("returning native frame") = frame;
         }
         let base = self.registers.len();
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(CONT_RETURN),
             pc: 0,
             base,
@@ -512,15 +581,15 @@ impl Vm {
                     let line = if count {
                         None
                     } else {
-                        let FrameKind::Lua(id) = self.frames[owner].function else {
+                        let FrameKind::Lua(id) = self.frames[owner].function() else {
                             unreachable!();
                         };
                         let c = &self.functions[slot_index(id.0)];
                         let proto = &self.programs[c.program].data.prototypes[c.prototype];
                         Some(if proto.debug.native.is_some() {
-                            proto.lines[frame.argc()]
+                            proto.instruction_line(frame.argc())
                         } else {
-                            proto.debug.hook_lines[frame.argc()]
+                            proto.hook_line(frame.argc())
                         })
                     };
                     self.hook_callback(
@@ -565,7 +634,7 @@ impl Vm {
                     self.hook_callback(b"return", None, owner, self.frames[owner].pc)?;
                 } else if self.hooks.mask & RETURN != 0
                     && self.frames[owner].tail_calls != 0
-                    && matches!(self.frames[owner].function, FrameKind::Lua(_))
+                    && matches!(self.frames[owner].function(), FrameKind::Lua(_))
                 {
                     self.frames[owner].tail_calls -= 1;
                     self.hook_callback(b"tail return", None, owner, self.frames[owner].pc)?;

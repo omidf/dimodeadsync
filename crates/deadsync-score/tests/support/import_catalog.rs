@@ -3,6 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 
 pub fn chart(difficulty: &str, hash: &str) -> ChartData {
     ChartData {
+        radar_numerators: [0.0; 5],
         chart_type: "dance-single".into(),
         difficulty: difficulty.into(),
         description: String::new(),
@@ -74,6 +75,7 @@ pub fn song(simfile_path: &str, charts: Vec<ChartData>) -> SongData {
         first_second: 0.0,
         total_length_seconds: 0,
         precise_last_second_seconds: 0.0,
+        precise_note_first_second_seconds: None,
         precise_note_last_second_seconds: None,
         last_second_hint: 0.0,
         charts,

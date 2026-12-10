@@ -335,6 +335,7 @@ impl TextureContext for Textures {
 
 fn sprite_actor(angle: f32, mask_source: bool) -> actors::Actor {
     actors::Actor::Sprite {
+        vertex_color_encoding: Default::default(),
         align: [0.5; 2],
         offset: [50.0; 2],
         world_z: 0.0,
@@ -443,6 +444,7 @@ fn text_scene(masks: usize) -> Vec<actors::Actor> {
         jitter: true,
         distortion: 0.0,
         clip: (masks == 0).then_some([0.0, 0.0, 16.0, 10.0]),
+        glyph_crop: [0.0; 2],
         mask_dest: masks != 0,
         blend: BlendMode::Alpha,
         shadow_len: [0.0; 2],

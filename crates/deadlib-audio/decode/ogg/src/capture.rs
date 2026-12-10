@@ -1,6 +1,6 @@
 use crate::{
     CompatibilityStats, Error, IndexedPage, Limits, MAX_PAGE_SIZE, Page, PageHeader,
-    ValidationOptions, reserve, validation,
+    UNKNOWN_GRANULE_POSITION, ValidationOptions, reserve, validation,
 };
 use core::ops::ControlFlow;
 
@@ -12,7 +12,7 @@ struct PendingPage {
     segment: usize,
     body: usize,
     remaining: usize,
-    compatibility: CompatibilityStats,
+    exception: validation::GranuleException,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,7 +50,7 @@ pub struct PacketCapture {
     skipping: bool,
     started: bool,
     ended: bool,
-    granule: Option<u64>,
+    granule: u64,
     failed: bool,
     validation: ValidationOptions,
     compatibility: CompatibilityStats,
@@ -72,7 +72,7 @@ impl PacketCapture {
             skipping: false,
             started: false,
             ended: false,
-            granule: None,
+            granule: UNKNOWN_GRANULE_POSITION,
             failed: false,
             validation,
             compatibility: CompatibilityStats::default(),
@@ -102,7 +102,7 @@ impl PacketCapture {
         self.skipping = false;
         self.started = false;
         self.ended = false;
-        self.granule = None;
+        self.granule = UNKNOWN_GRANULE_POSITION;
         self.failed = false;
         self.compatibility = CompatibilityStats::default();
         self.page = None;
@@ -169,8 +169,11 @@ impl PacketCapture {
         }
         result
     }
-    fn begin_page(&mut self, page: Page<'_>, offset: u64) -> Result<PendingPage, Error> {
-        let header = page.header();
+    fn begin_page(
+        &mut self,
+        page: Page<'_>,
+        header: PageHeader,
+    ) -> Result<(usize, validation::GranuleException), Error> {
         if self.ended {
             return Err(Error::Invalid("page after captured EOS"));
         }
@@ -205,8 +208,8 @@ impl PacketCapture {
             self.skipping = header.is_continued();
             self.continuing = self.skipping;
         }
-        let (granule, compatibility) =
-            validation::granule(page, complete, self.granule, self.validation).map_err(
+        let (granule, exception) =
+            validation::granule(page, header, complete, self.granule, self.validation).map_err(
                 |error| {
                     if error == Error::Invalid("decreasing granule position") {
                         Error::Invalid("decreasing captured granule")
@@ -215,21 +218,16 @@ impl PacketCapture {
                     }
                 },
             )?;
-        if granule.is_some() {
-            self.granule = granule;
-        }
+        self.granule = granule;
         let mut skipping = self.skipping;
         let mut length = self.partial.len();
-        let mut continuing = self.continuing;
         let body = page.body().len();
-        if length == 0
-            && body <= self.limits.max_packet_bytes
-            && body <= self.limits.max_pending_bytes
-        {
-            continuing = page.lacing().last().map_or(continuing, |&n| n == 255);
-        } else {
+        let limit = self
+            .limits
+            .max_packet_bytes
+            .min(self.limits.max_pending_bytes);
+        if length.checked_add(body).is_none_or(|upper| upper > limit) {
             for fragment in page.fragments() {
-                continuing = !fragment.ends_packet;
                 if !skipping {
                     length = length
                         .checked_add(fragment.data.len())
@@ -249,19 +247,10 @@ impl PacketCapture {
                 }
             }
         }
-        if header.is_eos() && continuing {
+        if header.is_eos() && page.lacing().last().map_or(self.continuing, |&n| n == 255) {
             return Err(Error::Invalid("unfinished captured packet at EOS"));
         }
-        Ok(PendingPage {
-            offset,
-            header,
-            checksum: page.checksum(),
-            length: page.bytes().len(),
-            segment: 0,
-            body: 0,
-            remaining: complete,
-            compatibility,
-        })
+        Ok((complete, exception))
     }
     fn push_inner(
         &mut self,
@@ -269,12 +258,13 @@ impl PacketCapture {
         offset: u64,
         mut emit: impl FnMut(CapturedPacket<'_>) -> ControlFlow<()>,
     ) -> Result<bool, Error> {
-        if page.header().serial != self.serial {
+        let header = page.header();
+        if header.serial != self.serial {
             return Ok(true);
         }
-        let mut cursor = if let Some(cursor) = self.page.take() {
+        let (segment, body, mut remaining, exception) = if let Some(cursor) = self.page.take() {
             if cursor.offset != offset
-                || cursor.header != page.header()
+                || cursor.header != header
                 || cursor.checksum != page.checksum()
                 || cursor.length != page.bytes().len()
             {
@@ -282,31 +272,37 @@ impl PacketCapture {
                     "different page during paused packet capture",
                 ));
             }
-            cursor
+            (
+                cursor.segment,
+                cursor.body,
+                cursor.remaining,
+                cursor.exception,
+            )
         } else {
-            self.begin_page(page, offset)?
+            let (remaining, exception) = self.begin_page(page, header)?;
+            (0, 0, remaining, exception)
         };
-        for fragment in page.fragments_from(cursor.segment, cursor.body) {
-            cursor.segment += fragment.data.len() / 255 + usize::from(fragment.ends_packet);
-            cursor.body += fragment.data.len();
-            if fragment.starts_packet {
-                self.partial_offset = offset;
+        let mut fragments = page.fragments_from(segment, body);
+        while let Some(fragment) = fragments.next() {
+            if !fragment.starts_packet || !fragment.ends_packet {
+                if fragment.starts_packet {
+                    self.partial_offset = offset;
+                }
+                if !self.skipping {
+                    append_partial(&mut self.partial, fragment.data, fragment.ends_packet)?;
+                }
+                self.continuing = !fragment.ends_packet;
+                if self.continuing {
+                    break;
+                }
             }
-            if !self.skipping && (!fragment.starts_packet || !fragment.ends_packet) {
-                reserve(&mut self.partial, fragment.data.len())?;
-                self.partial.extend_from_slice(fragment.data);
-            }
-            self.continuing = !fragment.ends_packet;
-            if !fragment.ends_packet {
-                continue;
-            }
-            cursor.remaining -= 1;
+            remaining -= 1;
             let mut stop = false;
             if !self.skipping {
-                let data = if fragment.starts_packet {
-                    fragment.data
+                let (data, start_page_offset) = if fragment.starts_packet {
+                    (fragment.data, offset)
                 } else {
-                    &self.partial
+                    (self.partial.as_slice(), self.partial_offset)
                 };
                 stop = emit(CapturedPacket {
                     data,
@@ -314,35 +310,62 @@ impl PacketCapture {
                         serial: self.serial,
                         number: self.next_number,
                         first_in_stream: self.next_number == Some(0),
-                        last_in_stream: cursor.remaining == 0 && cursor.header.is_eos(),
-                        granule_position: (cursor.remaining == 0)
-                            .then_some(cursor.header.granule_position),
-                        start_page_offset: self.partial_offset,
+                        last_in_stream: remaining == 0 && header.is_eos(),
+                        granule_position: (remaining == 0).then_some(header.granule_position),
+                        start_page_offset,
                         end_page_offset: offset,
                     },
                 })
                 .is_break();
             }
-            self.next_number = self
-                .next_number
-                .map(|n| n.checked_add(1).ok_or(Error::LimitExceeded("packet count")))
-                .transpose()?;
+            if let Some(number) = &mut self.next_number {
+                *number = number
+                    .checked_add(1)
+                    .ok_or(Error::LimitExceeded("packet count"))?;
+            }
             self.skipping = false;
-            self.partial.clear();
             if self.partial.capacity() > MAX_PAGE_SIZE {
                 self.partial = Vec::new();
+            } else {
+                self.partial.clear();
             }
-            if stop && cursor.segment != page.lacing().len() {
-                self.page = Some(cursor);
-                return Ok(false);
+            if stop {
+                let (lacing, body) = fragments.remaining();
+                if lacing != 0 {
+                    self.page = Some(PendingPage {
+                        offset,
+                        header,
+                        checksum: page.checksum(),
+                        length: page.bytes().len(),
+                        segment: page.lacing().len() - lacing,
+                        body: page.body().len() - body,
+                        remaining,
+                        exception,
+                    });
+                    return Ok(false);
+                }
             }
         }
         self.started = true;
-        self.next_sequence = Some(cursor.header.sequence.wrapping_add(1));
-        if cursor.header.is_eos() {
+        self.next_sequence = Some(header.sequence.wrapping_add(1));
+        if header.is_eos() {
             self.ended = true;
         }
-        self.compatibility.add(cursor.compatibility)?;
+        self.compatibility.record(exception)?;
         Ok(true)
     }
+}
+
+/// Keep the last allocation exact when the completed packet will be released.
+#[inline(never)]
+fn append_partial(partial: &mut Vec<u8>, data: &[u8], ends_packet: bool) -> Result<(), Error> {
+    debug_assert!(data.len() <= MAX_PAGE_SIZE);
+    if !ends_packet
+        || partial.len() <= MAX_PAGE_SIZE - data.len()
+        || partial.try_reserve_exact(data.len()).is_err()
+    {
+        reserve(partial, data.len())?;
+    }
+    partial.extend_from_slice(data);
+    Ok(())
 }

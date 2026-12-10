@@ -1,5 +1,6 @@
 //! Shared-heap Lua threads with vector context switches and an explicit scheduler.
 use super::*;
+pub(super) mod inline_resume;
 
 pub(super) const CO_CREATE: u64 = 80;
 pub(super) const CO_RESUME: u64 = 81;
@@ -120,12 +121,28 @@ pub(super) struct NativeClosure {
     pub kind: NativeKind,
     pub captures: Buffer<Value>,
 }
+impl NativeClosure {
+    pub(super) fn heap_bytes(&self) -> usize {
+        let data = match &self.kind {
+            NativeKind::Host(function) => function.heap_bytes(),
+            _ => 0,
+        };
+        self.captures.capacity() * size_of::<Value>() + data
+    }
+}
 
 #[derive(Debug)]
 pub(super) enum Transition {
     Resume(ThreadId),
-    Yield { source: usize, count: usize },
-    HookYield { base: usize, top: usize },
+    Yield {
+        source: usize,
+        count: usize,
+        native_level: Option<u16>,
+    },
+    HookYield {
+        base: usize,
+        top: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -134,6 +151,7 @@ pub(super) struct Thread {
     pub(super) frames: Buffer<Frame>,
     pub(super) call_slots: u16,
     pub(super) open_upvalues: Buffer<u32>,
+    pub(super) open_upvalue_limit: usize,
     pub(super) globals: TableId,
     pub(super) top: usize,
     pub(super) active_native: Option<usize>,
@@ -158,12 +176,78 @@ pub(super) struct Thread {
     pub(super) host_states: Buffer<host::ThreadData>,
 }
 impl Thread {
+    fn plain_suspended_builtin(&self, builtin: u64) -> Option<(Frame, Frame)> {
+        let [.., caller, frame] = &*self.frames else {
+            return None;
+        };
+        if !matches!(caller.function(), FrameKind::Lua(_))
+            || !matches!(frame.function(), FrameKind::Native(id) if id == builtin)
+            || frame.pc != 1
+            || self.active_native.is_some()
+            || !self.open_upvalues.is_empty()
+            || self.hooks.mask != 0
+            || self.hooks.enter.is_some()
+            || self.hooks.tail.is_some()
+            || self.hooks.running.is_some()
+            || self.hooks.host_running.is_some()
+            || self.hooks.resumed_top.is_some()
+            || self.hooks.yield_owner.is_some()
+            || !self.hooks.popped.is_empty()
+            || !self.hooks.hidden.is_empty()
+        {
+            return None;
+        }
+        Some((*caller, *frame))
+    }
+
+    /// Complete a suspended builtin before bringing this Lua stack active.
+    /// Its real native frame remains visible for the entire suspension.
+    fn finish_plain_builtin(
+        &mut self,
+        builtin: u64,
+        first: Option<Value>,
+        values: &[Value],
+    ) -> bool {
+        let Some((_, frame)) = self.plain_suspended_builtin(builtin) else {
+            return false;
+        };
+        if builtin == CO_YIELD && self.api_stack.end + values.len() < frame.vararg_start {
+            return false;
+        }
+        let actual = values.len() + usize::from(first.is_some());
+        let wanted = if frame.wanted == FRAME_OPEN {
+            actual
+        } else {
+            usize::from(frame.wanted)
+        };
+        let mut start = frame.result;
+        let end = start + wanted;
+        if end > self.registers.len() || frame.stack_start > self.registers.len() {
+            return false;
+        }
+        if wanted != 0
+            && let Some(first) = first
+        {
+            self.registers[start] = first;
+            start += 1;
+        }
+        let output = &mut self.registers[start..end];
+        let copied = output.len().min(values.len());
+        output[..copied].copy_from_slice(&values[..copied]);
+        output[copied..].fill(Value::Nil);
+        self.registers.truncate(frame.stack_start.max(end));
+        self.top = end;
+        self.frames.pop();
+        true
+    }
+
     pub fn main(globals: TableId, memory: Memory) -> Self {
         Self {
             registers: Buffer::new_in(memory.clone()),
             frames: Buffer::new_in(memory.clone()),
             call_slots: 8,
             open_upvalues: Buffer::new_in(memory.clone()),
+            open_upvalue_limit: 0,
             globals,
             top: 0,
             active_native: None,
@@ -210,7 +294,7 @@ impl Vm {
             .iter()
             .rev()
             .find(|f| f.is_call())
-            .map(|frame| match frame.function {
+            .map(|frame| match frame.function() {
                 FrameKind::Lua(id) => Value::Function(id),
                 FrameKind::Native(id) => Value::Native(id),
             })
@@ -300,21 +384,24 @@ impl Vm {
         captures: &[Value],
     ) -> Result<Value, Error> {
         let env = self.calling_environment(self.thread);
-        let mut owned = Buffer::new_in(self.native_closures.memory().clone());
-        owned
-            .try_reserve_exact(captures.len())
+        let mut owned = self
+            .compile_spare
+            .bindings
+            .take_native(captures.len(), self.native_closures.memory())
             .map_err(|_| self.memory_failure())?;
         owned.extend_from_slice(captures);
-        let bytes = owned.capacity() * size_of::<Value>();
+        let closure = NativeClosure {
+            env,
+            kind,
+            captures: owned,
+        };
+        let bytes = closure.heap_bytes();
         self.reserve_gc_new_value()?;
         let id = self
             .native_closures
-            .try_insert(NativeClosure {
-                env,
-                kind,
-                captures: owned,
-            })
+            .try_insert(closure)
             .map_err(|_| self.memory_failure())?;
+        self.object_payload_bytes += bytes;
         self.native_closures.note_alloc(bytes);
         self.gc_new_value(Value::Native(id));
         Ok(Value::Native(id))
@@ -407,25 +494,133 @@ impl Vm {
     }
     // Active vectors stay directly in Vm for ordinary dispatch. Switching swaps
     // ownership with the inactive thread slots; it never copies stack contents.
-    fn exchange_thread(&mut self, id: ThreadId, line: &mut u32) {
-        let state = &mut self.threads[slot_index(id.0)];
-        std::mem::swap(&mut self.registers, &mut state.registers);
-        std::mem::swap(&mut self.frames, &mut state.frames);
-        std::mem::swap(&mut self.call_slots, &mut state.call_slots);
-        std::mem::swap(&mut self.open_upvalues, &mut state.open_upvalues);
-        std::mem::swap(&mut self.globals, &mut state.globals);
-        std::mem::swap(&mut self.top, &mut state.top);
-        std::mem::swap(&mut self.active_native, &mut state.active_native);
-        std::mem::swap(&mut self.substitutions, &mut state.substitutions);
-        std::mem::swap(&mut self.sorts, &mut state.sorts);
-        std::mem::swap(&mut self.loads, &mut state.loads);
-        std::mem::swap(&mut self.tracebacks, &mut state.tracebacks);
-        std::mem::swap(&mut self.hooks, &mut state.hooks);
-        std::mem::swap(line, &mut state.line);
-    }
     pub(super) fn switch_thread(&mut self, id: ThreadId, line: &mut u32) {
-        self.exchange_thread(self.thread, line);
-        self.exchange_thread(id, line);
+        if id == self.thread {
+            return;
+        }
+        let (outgoing, incoming) = self
+            .threads
+            .distinct_slots_mut(slot_index(self.thread.0), slot_index(id.0));
+        // Move each active field directly between disjoint locations. The
+        // outgoing thread's placeholder becomes the incoming thread's.
+        use crate::memory::rotate_thread_field;
+        #[inline(always)]
+        fn exchange<T: Copy>(active: &mut T, outgoing: &mut T, incoming: &mut T) {
+            std::mem::swap(active, outgoing);
+            std::mem::swap(active, incoming);
+        }
+        rotate_thread_field(
+            &mut self.registers,
+            &mut outgoing.registers,
+            &mut incoming.registers,
+        );
+        rotate_thread_field(&mut self.frames, &mut outgoing.frames, &mut incoming.frames);
+        exchange(
+            &mut self.call_slots,
+            &mut outgoing.call_slots,
+            &mut incoming.call_slots,
+        );
+        rotate_thread_field(
+            &mut self.open_upvalues,
+            &mut outgoing.open_upvalues,
+            &mut incoming.open_upvalues,
+        );
+        exchange(
+            &mut self.open_upvalue_limit,
+            &mut outgoing.open_upvalue_limit,
+            &mut incoming.open_upvalue_limit,
+        );
+        exchange(
+            &mut self.globals,
+            &mut outgoing.globals,
+            &mut incoming.globals,
+        );
+        exchange(&mut self.top, &mut outgoing.top, &mut incoming.top);
+        exchange(
+            &mut self.active_native,
+            &mut outgoing.active_native,
+            &mut incoming.active_native,
+        );
+        // Empty global vectors have no storage, no elements and no distinct
+        // allocator domain to transfer. Most coroutine switches need only
+        // the actual Lua registers/frames and the scalar control fields.
+        let cold_capacity = self.substitutions.capacity()
+            | outgoing.substitutions.capacity()
+            | incoming.substitutions.capacity()
+            | self.sorts.capacity()
+            | outgoing.sorts.capacity()
+            | incoming.sorts.capacity()
+            | self.loads.capacity()
+            | outgoing.loads.capacity()
+            | incoming.loads.capacity()
+            | self.tracebacks.capacity()
+            | outgoing.tracebacks.capacity()
+            | incoming.tracebacks.capacity();
+        if cold_capacity != 0 || !self.registers.memory().uses_global_allocator() {
+            rotate_thread_field(
+                &mut self.substitutions,
+                &mut outgoing.substitutions,
+                &mut incoming.substitutions,
+            );
+            rotate_thread_field(&mut self.sorts, &mut outgoing.sorts, &mut incoming.sorts);
+            rotate_thread_field(&mut self.loads, &mut outgoing.loads, &mut incoming.loads);
+            rotate_thread_field(
+                &mut self.tracebacks,
+                &mut outgoing.tracebacks,
+                &mut incoming.tracebacks,
+            );
+        } else {
+            #[cfg(debug_assertions)]
+            {
+                debug_assert!(
+                    self.substitutions.is_empty()
+                        && self.substitutions.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    outgoing.substitutions.is_empty()
+                        && outgoing.substitutions.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    incoming.substitutions.is_empty()
+                        && incoming.substitutions.memory().uses_global_allocator()
+                );
+                debug_assert!(self.sorts.is_empty() && self.sorts.memory().uses_global_allocator());
+                debug_assert!(
+                    outgoing.sorts.is_empty() && outgoing.sorts.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    incoming.sorts.is_empty() && incoming.sorts.memory().uses_global_allocator()
+                );
+                debug_assert!(self.loads.is_empty() && self.loads.memory().uses_global_allocator());
+                debug_assert!(
+                    outgoing.loads.is_empty() && outgoing.loads.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    incoming.loads.is_empty() && incoming.loads.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    self.tracebacks.is_empty() && self.tracebacks.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    outgoing.tracebacks.is_empty()
+                        && outgoing.tracebacks.memory().uses_global_allocator()
+                );
+                debug_assert!(
+                    incoming.tracebacks.is_empty()
+                        && incoming.tracebacks.memory().uses_global_allocator()
+                );
+            }
+        }
+        // Three untouched global records own no hook controls or storage.
+        // Their placeholders are interchangeable; all used/custom records
+        // retain their exact three-way ownership rotation.
+        if !(self.hooks.untouched_global()
+            && outgoing.hooks.untouched_global()
+            && incoming.hooks.untouched_global())
+        {
+            rotate_thread_field(&mut self.hooks, &mut outgoing.hooks, &mut incoming.hooks);
+        }
+        exchange(line, &mut outgoing.line, &mut incoming.line);
         self.thread = id;
     }
     pub(super) fn apply_transition(&mut self, line: &mut u32) -> Result<Option<usize>, Error> {
@@ -440,11 +635,15 @@ impl Vm {
                     return Ok(Some(self.top));
                 }
             }
-            Some(Transition::Yield { source, count }) => {
-                return self.yield_thread(source..source + count, line);
+            Some(Transition::Yield {
+                source,
+                count,
+                native_level,
+            }) => {
+                return self.yield_thread(source..source + count, native_level, line);
             }
             Some(Transition::HookYield { base, top }) => {
-                return self.yield_thread(base..top, line);
+                return self.yield_thread(base..top, None, line);
             }
         }
         Ok(None)
@@ -452,6 +651,7 @@ impl Vm {
     fn yield_thread(
         &mut self,
         range: std::ops::Range<usize>,
+        native_level: Option<u16>,
         line: &mut u32,
     ) -> Result<Option<usize>, Error> {
         if let Some(scope) = self
@@ -469,7 +669,7 @@ impl Vm {
             return Ok(Some(0));
         }
         Ok(self
-            .finish_thread_range(range, false, true, line)?
+            .finish_thread_range(range, false, true, native_level, line)?
             .then_some(0))
     }
     pub(super) fn finish_thread(
@@ -480,27 +680,31 @@ impl Vm {
         suspended: bool,
         line: &mut u32,
     ) -> Result<bool, Error> {
-        self.finish_thread_range(source..source + count, failed, suspended, line)
+        self.finish_thread_range(source..source + count, failed, suspended, None, line)
     }
     fn finish_thread_range(
         &mut self,
         values: std::ops::Range<usize>,
         failed: bool,
         suspended: bool,
+        native_level: Option<u16>,
         line: &mut u32,
     ) -> Result<bool, Error> {
         let source = values.start;
         let inverted = values.end < values.start;
         let count = if inverted { 1 } else { values.len() };
-        self.reserve_thread_return(count)?;
+        let prefix = self.reserve_thread_return(count)?;
         let id = self.thread;
-        let host = self.frames.last().is_some_and(
-            |f| matches!(f.function, FrameKind::Native(id) if self.host_callback(id).is_some()),
-        );
-        let level = self
-            .native_calls_for(id, self.frames.len())
-            .wrapping_sub(u16::from(host))
-            .wrapping_sub(1);
+        let current_level = || {
+            let host = self.frames.last().is_some_and(
+                |f| matches!(f.function(), FrameKind::Native(id) if self.host_callback(id).is_some()),
+            );
+            self.native_calls_for(id, self.frames.len())
+                .wrapping_sub(u16::from(host))
+                .wrapping_sub(1)
+        };
+        debug_assert!(native_level.is_none_or(|level| level == current_level()));
+        let level = native_level.unwrap_or_else(current_level);
         self.threads[slot_index(id.0)].native_level = level;
         let parent = self.threads[slot_index(id.0)]
             .resumer
@@ -533,21 +737,39 @@ impl Vm {
             self.switch_thread(parent, line);
             return Ok(true);
         }
-        let caller_index = self.threads[slot_index(parent.0)].frames.len() - 1;
-        let body = self.body_code(parent, caller_index);
         let parent_function = if inverted {
             self.calling_function(parent).unwrap_or(Value::Nil)
         } else {
             Value::Nil
         };
+        let direct = suspended
+            && !failed
+            && !inverted
+            && prefix == 1
+            && self.sort_fast_context()
+            && self.can_skip_gc_checkpoint();
         let caller = &mut self.threads[slot_index(parent.0)];
+        if direct
+            && caller.finish_plain_builtin(
+                CO_RESUME,
+                Some(Value::Boolean(true)),
+                &self.registers[values.clone()],
+            )
+        {
+            caller.status = Status::Running;
+            let state = &mut self.threads[slot_index(id.0)];
+            state.status = Status::Suspended;
+            state.resume_status = NativeThreadStatus::Yielded;
+            state.api_stack = source..source;
+            self.top = source;
+            self.gc.pending = false;
+            self.switch_thread(parent, line);
+            return Ok(false);
+        }
         let frame = caller
             .frames
             .last_mut()
             .expect("resumer has an awaiting frame");
-        let prefix = usize::from(
-            body == Some(CO_RESUME) || matches!(frame.function, FrameKind::Native(CO_RESUME)),
-        );
         let base = frame.base;
         let arguments = frame.argc();
         caller.registers.resize(
@@ -606,10 +828,10 @@ impl Vm {
         self.switch_thread(parent, line);
         Ok(false)
     }
-    fn reserve_thread_return(&mut self, count: usize) -> Result<(), Error> {
+    fn reserve_thread_return(&mut self, count: usize) -> Result<usize, Error> {
         let child = &self.threads[slot_index(self.thread.0)];
         if child.native_resumer {
-            return Ok(());
+            return Ok(0);
         }
         let parent = child.resumer.expect("returning thread has a resumer");
         let index = self.threads[slot_index(parent.0)].frames.len() - 1;
@@ -617,7 +839,7 @@ impl Vm {
         let caller = &mut self.threads[slot_index(parent.0)];
         let frame = caller.frames[index];
         let prefix = usize::from(
-            body == Some(CO_RESUME) || matches!(frame.function, FrameKind::Native(CO_RESUME)),
+            body == Some(CO_RESUME) || matches!(frame.function(), FrameKind::Native(CO_RESUME)),
         );
         let needed = frame.base + frame.argc() + prefix + count;
         let before = caller.registers.capacity();
@@ -626,7 +848,7 @@ impl Vm {
             .try_reserve(needed.saturating_sub(caller.registers.len()));
         let growth = (caller.registers.capacity() - before) * size_of::<Value>();
         self.threads.note_alloc(growth);
-        reserved.map_err(|_| self.memory_failure())
+        reserved.map(|()| prefix).map_err(|_| self.memory_failure())
     }
     pub(super) fn fail_thread(&mut self, error: &Error, line: &mut u32) -> Result<(), Error> {
         let child = self.thread;
@@ -646,7 +868,7 @@ impl Vm {
         let value = self.error_value(error, 1)?;
         let frame = self.frames.last().copied();
         let (base, count, raw, append) = match frame {
-            Some(frame) => match frame.function {
+            Some(frame) => match frame.function() {
                 FrameKind::Native(id) => {
                     let base = frame.vararg_start;
                     let count = if id == 1 {
@@ -684,7 +906,7 @@ impl Vm {
         }
         self.top = end;
         self.threads[slot_index(self.thread.0)].api_stack = base..end;
-        if frame.is_some_and(|frame| matches!(frame.function, FrameKind::Native(_))) {
+        if frame.is_some_and(|frame| matches!(frame.function(), FrameKind::Native(_))) {
             let frame = self.frames.last_mut().unwrap();
             frame.base = base;
             frame.stack_start = base;
@@ -710,7 +932,7 @@ impl Vm {
         while self.thread != target {
             let id = self.thread;
             let host=self.frames.last().is_some_and(|frame| {
-                frame.pc!=HOST_RESUME_RETURNED && matches!(frame.function,FrameKind::Native(id)if self.host_callback(id).is_some())
+                frame.pc!=HOST_RESUME_RETURNED && matches!(frame.function(),FrameKind::Native(id)if self.host_callback(id).is_some())
             });
             let level = self
                 .native_calls_for(id, self.frames.len())
@@ -763,6 +985,7 @@ impl Vm {
         }
         self.threads[slot_index(target.0)].status = Status::Running;
     }
+    #[inline(never)]
     pub(super) fn coroutine_native(
         &mut self,
         id: u64,
@@ -821,7 +1044,7 @@ impl Vm {
                 if pair[1].barriers <= pair[0].barriers {
                     return false;
                 }
-                let FrameKind::Lua(id) = pair[0].function else {
+                let FrameKind::Lua(id) = pair[0].function() else {
                     return false;
                 };
                 let closure = &self.functions[slot_index(id.0)];
@@ -829,32 +1052,40 @@ impl Vm {
                 pair[0]
                     .pc
                     .checked_sub(1)
-                    .and_then(|pc| prototype.code.get(pc as usize))
+                    .and_then(|pc| prototype.code().get(pc as usize))
                     .is_some_and(|i| i.op == Op::CallIter)
             })
             .count();
         let boundaries = frames[..end]
             .iter().enumerate()
             .filter(|(index, f)| {
-                if f.pc == host::API_YIELDED && matches!(f.function, FrameKind::Native(CONT_RAW | CONT_BOOL | CONT_NOT | CONT_IGNORE)) {
+                // These frames add no C-call depth unless a host has
+                // attached a builtin body. Iterator boundaries are counted
+                // separately above even when they call a Lua function.
+                if self.native_bodies.is_empty()
+                    && matches!(f.function(), FrameKind::Lua(_) | FrameKind::Native(CO_RESUME | CO_YIELD))
+                {
+                    return false;
+                }
+                if f.pc == host::API_YIELDED && matches!(f.function(), FrameKind::Native(CONT_RAW | CONT_BOOL | CONT_NOT | CONT_IGNORE)) {
                     return false;
                 }
                 if frames.get(index + 1).is_some_and(|next| {
-                    matches!(next.function, FrameKind::Native(CONT_RETURN))
-                        || (matches!(next.function, FrameKind::Native(CONT_HOOK | CONT_NATIVE_HOOK)) && f.pc == 0)
+                    matches!(next.function(), FrameKind::Native(CONT_RETURN))
+                        || (matches!(next.function(), FrameKind::Native(CONT_HOOK | CONT_NATIVE_HOOK)) && f.pc == 0)
                 }) { return false; }
                 // The standalone outer main is the implicit root C call,
                 // already accounted for by the depth-limit convention.
-                let host = f.pc!=HOST_RESUME_RETURNED && matches!(f.function, FrameKind::Native(id) if self.host_callback(id).is_some())
+                let host = f.pc!=HOST_RESUME_RETURNED && matches!(f.function(), FrameKind::Native(id) if self.host_callback(id).is_some())
                     && !frames[index + 1..end].iter()
                         .take_while(|next| !next.is_call())
-                        .any(|next| matches!(next.function, FrameKind::Native(CONT_GC)));
-                let hook_call = matches!(f.function, FrameKind::Native(CONT_NATIVE_HOOK))
+                        .any(|next| matches!(next.function(), FrameKind::Native(CONT_GC)));
+                let hook_call = matches!(f.function(), FrameKind::Native(CONT_NATIVE_HOOK))
                     && frames[index + 1..end].iter().take_while(|next| !next.is_call()).any(|next| {
-                        matches!(next.function, FrameKind::Native(CONT_HOST_META))
-                            || (matches!(next.function, FrameKind::Native(CONT_HOST_CALL | CONT_HOST_PCALL)) && next.wanted == FRAME_OPEN)
+                        matches!(next.function(), FrameKind::Native(CONT_HOST_META))
+                            || (matches!(next.function(), FrameKind::Native(CONT_HOST_CALL | CONT_HOST_PCALL)) && next.wanted == FRAME_OPEN)
                     });
-                let kind = self.body_code(thread, *index).map_or(f.function, FrameKind::Native);
+                let kind = self.body_code(thread, *index).map_or(f.function(), FrameKind::Native);
                 matches!(
                     kind,
                     FrameKind::Native(
@@ -879,7 +1110,7 @@ impl Vm {
                             | CONT_HOOK
                             | CONT_STANDALONE
                     )
-                ) || (matches!(f.function, FrameKind::Native(id) if self.scheduled_native(id) == 3))
+                ) || (matches!(f.function(), FrameKind::Native(id) if self.scheduled_native(id) == 3))
                     || host || hook_call
                     || (loads::protected(kind)
                         && !matches!(kind, FrameKind::Native(CONT_HOST_LOAD))
@@ -906,7 +1137,7 @@ impl Vm {
         };
         let host = active.and_then(|i| frames.get(i)).is_some_and(|f| {
             f.pc != HOST_RESUME_RETURNED
-                && matches!(f.function, FrameKind::Native(id) if self.host_callback(id).is_some())
+                && matches!(f.function(), FrameKind::Native(id) if self.host_callback(id).is_some())
         });
         self.native_calls_for(thread, frames.len())
             .wrapping_sub(u16::from(host))
@@ -930,7 +1161,7 @@ impl Vm {
         if let Some(index) = frames.iter().rposition(|frame| {
             frame.pc == host::API_YIELDED
                 && matches!(
-                    frame.function,
+                    frame.function(),
                     FrameKind::Native(
                         CONT_HOST_CALL | CONT_HOST_PCALL | CONT_HOST_LOAD | CONT_NATIVE_WINDOW
                     )
@@ -941,7 +1172,7 @@ impl Vm {
                 .filter(|frame| {
                     frame.pc == host::API_YIELDED
                         && matches!(
-                            frame.function,
+                            frame.function(),
                             FrameKind::Native(CONT_RAW | CONT_BOOL | CONT_NOT | CONT_IGNORE)
                         )
                 })
@@ -977,19 +1208,27 @@ impl Vm {
         let owner = self.frames.len() - 1;
         if id == CO_YIELD {
             if frame.pc() == 0 {
-                if self.thread == self.main
-                    || (frame.barriers > 1 && !self.api_yield_allowed(frame.barriers))
-                    || self.thread_call_level(self.thread)
-                        > self.threads[slot_index(self.thread.0)].native_base_calls
-                {
+                let level = (self.thread != self.main
+                    && (frame.barriers <= 1 || self.api_yield_allowed(frame.barriers)))
+                .then(|| self.thread_call_level(self.thread));
+                let Some(level) = level.filter(|&level| {
+                    level <= self.threads[slot_index(self.thread.0)].native_base_calls
+                }) else {
                     let message = "attempt to yield across metamethod/C-call boundary";
                     let value = self.try_intern(message.as_bytes())?;
                     return Err(Error::raised_static(value, message));
-                }
+                };
+                // Plain yield contributes no native boundary in either phase.
+                // A host-attached body can change the depth as it suspends.
+                let native_level = self
+                    .native_bodies
+                    .is_empty()
+                    .then_some(level.wrapping_sub(1));
                 self.frames[owner].pc = 1;
                 self.transition = Some(Transition::Yield {
                     source: frame.vararg_start,
                     count: frame.argc(),
+                    native_level,
                 });
                 return Ok(None);
             }
@@ -1095,10 +1334,16 @@ impl Vm {
             .try_reserve(needed.saturating_sub(state.registers.len()))
             .map_err(|_| self.memory_failure())?;
         self.resume_api_barriers(thread);
+        let direct = self.sort_fast_context() && self.can_skip_gc_checkpoint();
         let args =
             &self.registers[frame.vararg_start + offset..frame.vararg_start + offset + count];
         let state = &mut self.threads[slot_index(thread.0)];
-        if state.frames.is_empty() {
+        if direct
+            && state.resumed_values.is_none()
+            && state.finish_plain_builtin(CO_YIELD, None, args)
+        {
+            self.gc.pending = false;
+        } else if state.frames.is_empty() {
             let call = state.api_stack.end - 1;
             state.registers.truncate(state.api_stack.end);
             state.registers.extend_from_slice(args);

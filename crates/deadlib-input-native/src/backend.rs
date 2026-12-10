@@ -1,5 +1,9 @@
 use std::time::Instant;
 
+pub use deadlib_platform::input::{
+    GpSystemEvent, PAD_ORDER_BACKENDS, PadBackend, PadOrderBackend, WindowsPadBackend,
+    uuid_from_bytes,
+};
 use deadlib_platform::input::{PadDir, PadEvent, PadId};
 
 #[cfg(any(target_os = "linux", test))]
@@ -20,111 +24,18 @@ pub mod iohid;
 mod iohid_filter;
 #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 mod poll_registration;
-#[cfg(any(unix, test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 mod unix_time;
 #[cfg(windows)]
 pub mod w32_raw_input;
 #[cfg(all(windows, not(target_vendor = "win7")))]
 pub mod wgi;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PadBackend {
-    #[cfg(windows)]
-    WindowsRawInput,
-    #[cfg(windows)]
-    WindowsWgi,
-    #[cfg(target_os = "linux")]
-    LinuxEvdev,
-    #[cfg(target_os = "freebsd")]
-    FreeBsdHidraw,
-    #[cfg(target_os = "freebsd")]
-    FreeBsdEvdev,
-    #[cfg(target_os = "macos")]
-    MacOsIohid,
-    /// `StepManiaX` pad via the `RustManiaX` SDK (all platforms).
-    Smx,
-    /// RE:Flex v2 vendor HID with host-side sensor detection.
-    Reflex,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WindowsPadBackend {
-    /// Choose the default Windows backend (currently Raw Input).
-    Auto,
-    #[default]
-    RawInput,
-    Wgi,
-}
-
-impl WindowsPadBackend {
-    #[inline(always)]
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::RawInput => "RawInput",
-            Self::Wgi => "WGI",
-        }
-    }
-}
-
-impl std::fmt::Display for WindowsPadBackend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for WindowsPadBackend {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.trim();
-        if s.is_empty() || s.eq_ignore_ascii_case("auto") {
-            return Ok(Self::Auto);
-        }
-        if s.eq_ignore_ascii_case("rawinput")
-            || s.eq_ignore_ascii_case("raw_input")
-            || s.eq_ignore_ascii_case("raw")
-        {
-            return Ok(Self::RawInput);
-        }
-        if s.eq_ignore_ascii_case("wgi")
-            || s.eq_ignore_ascii_case("windowsgaminginput")
-            || s.eq_ignore_ascii_case("gaminginput")
-        {
-            return Ok(Self::Wgi);
-        }
-        Err(())
-    }
-}
-
-/// Input backends that persist a stable pad order. SMX is intentionally
-/// excluded because it has its own serial-based assignment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PadOrderBackend {
-    RawInput,
-    Wgi,
-    IoHid,
-    Hidraw,
-    LinuxEvdev,
-    FreeBsdEvdev,
-}
-
-pub const PAD_ORDER_BACKENDS: [PadOrderBackend; 6] = [
-    PadOrderBackend::RawInput,
-    PadOrderBackend::Wgi,
-    PadOrderBackend::IoHid,
-    PadOrderBackend::Hidraw,
-    PadOrderBackend::LinuxEvdev,
-    PadOrderBackend::FreeBsdEvdev,
-];
-
 #[derive(Clone, Copy)]
 pub struct BackendHost {
     pad_index_for_uuid: fn(PadOrderBackend, [u8; 16]) -> u32,
-    native_smx_owns_device: fn(Option<u16>, Option<u16>) -> bool,
+    device_claimed: fn(Option<u16>, Option<u16>) -> bool,
     now_nanos: fn() -> u64,
-    instant_nanos: fn(Instant) -> u64,
     qpc_ticks_to_nanos: fn(u64) -> Option<u64>,
     boost_input_thread: fn() -> InputThreadPolicy,
     axis_fix: bool,
@@ -134,17 +45,15 @@ impl BackendHost {
     #[inline(always)]
     pub const fn new(
         pad_index_for_uuid: fn(PadOrderBackend, [u8; 16]) -> u32,
-        native_smx_owns_device: fn(Option<u16>, Option<u16>) -> bool,
+        device_claimed: fn(Option<u16>, Option<u16>) -> bool,
         now_nanos: fn() -> u64,
-        instant_nanos: fn(Instant) -> u64,
         qpc_ticks_to_nanos: fn(u64) -> Option<u64>,
         boost_input_thread: fn() -> InputThreadPolicy,
     ) -> Self {
         Self {
             pad_index_for_uuid,
-            native_smx_owns_device,
+            device_claimed,
             now_nanos,
-            instant_nanos,
             qpc_ticks_to_nanos,
             boost_input_thread,
             axis_fix: false,
@@ -172,10 +81,11 @@ impl BackendHost {
         PadId((self.pad_index_for_uuid)(backend, uuid))
     }
 
+    /// Whether the host has assigned this device to another input provider.
     #[inline(always)]
     #[must_use]
-    pub fn native_smx_owns_device(self, vendor: Option<u16>, product: Option<u16>) -> bool {
-        (self.native_smx_owns_device)(vendor, product)
+    pub fn device_claimed(self, vendor: Option<u16>, product: Option<u16>) -> bool {
+        (self.device_claimed)(vendor, product)
     }
 
     #[inline(always)]
@@ -184,19 +94,11 @@ impl BackendHost {
         (self.now_nanos)()
     }
 
-    #[inline(always)]
-    #[must_use]
-    pub fn instant_nanos(self, at: Instant) -> u64 {
-        (self.instant_nanos)(at)
-    }
-
+    /// Now, as an `Instant` for UI/debounce and in authoritative host nanoseconds.
     #[inline(always)]
     #[must_use]
     pub fn sample_time(self) -> (Instant, u64) {
-        let timestamp = Instant::now();
-        // Audio snapshots use the authoritative host clock; `instant_nanos` may
-        // have a different epoch (notably process-relative `Instant` vs QPC on Windows).
-        (timestamp, self.now_nanos())
+        (Instant::now(), self.now_nanos())
     }
 
     #[inline(always)]
@@ -215,13 +117,12 @@ impl BackendHost {
 #[inline(always)]
 pub fn backend_host(
     pad_index_for_uuid: fn(PadOrderBackend, [u8; 16]) -> u32,
-    native_smx_owns_device: fn(Option<u16>, Option<u16>) -> bool,
+    device_claimed: fn(Option<u16>, Option<u16>) -> bool,
 ) -> BackendHost {
     BackendHost::new(
         pad_index_for_uuid,
-        native_smx_owns_device,
+        device_claimed,
         deadlib_platform::host_time::now_nanos,
-        deadlib_platform::host_time::instant_nanos,
         qpc_ticks_to_nanos,
         boost_input_thread,
     )
@@ -292,49 +193,7 @@ impl Drop for InputThreadPolicy {
 }
 
 #[inline(always)]
-#[must_use]
-pub fn uuid_from_bytes(bytes: &[u8]) -> [u8; 16] {
-    // Two independent FNV-1a hashes share one traversal of the identity bytes.
-    const OFF0: u64 = 0xcbf2_9ce4_8422_2325;
-    const OFF1: u64 = 0xaf63_dc4c_8601_ec8c;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    let (mut a, mut b) = (OFF0, OFF1);
-    for &byte in bytes {
-        let byte = u64::from(byte);
-        a = (a ^ byte).wrapping_mul(PRIME);
-        b = (b ^ byte).wrapping_mul(PRIME);
-    }
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&a.to_le_bytes());
-    out[8..].copy_from_slice(&b.to_le_bytes());
-    out
-}
-
-#[inline(always)]
 const fn noop_input_thread_policy(_token: usize) {}
-
-#[derive(Clone, Debug)]
-pub enum GpSystemEvent {
-    Connected {
-        name: String,
-        id: PadId,
-        vendor_id: Option<u16>,
-        product_id: Option<u16>,
-        backend: PadBackend,
-        /// True when this connection is part of startup enumeration.
-        initial: bool,
-    },
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
-    Disconnected {
-        name: String,
-        id: PadId,
-        backend: PadBackend,
-        /// True when this disconnect is part of startup enumeration.
-        initial: bool,
-    },
-    StartupComplete,
-}
 
 const DIRS: [PadDir; 4] = [PadDir::Up, PadDir::Down, PadDir::Left, PadDir::Right];
 
@@ -405,18 +264,15 @@ mod tests {
     }
 
     #[test]
-    fn host_time_sample_uses_authoritative_host_clock() {
+    fn host_time_sample_uses_the_host_clock() {
         fn pad_idx(_: PadOrderBackend, _: [u8; 16]) -> u32 {
             0
         }
-        fn smx_owns(_: Option<u16>, _: Option<u16>) -> bool {
+        fn device_claimed(_: Option<u16>, _: Option<u16>) -> bool {
             false
         }
         fn now() -> u64 {
             9_876_543_210
-        }
-        fn instant_nanos(_: Instant) -> u64 {
-            123
         }
         fn qpc(_: u64) -> Option<u64> {
             None
@@ -425,14 +281,13 @@ mod tests {
             InputThreadPolicy::none()
         }
 
-        let host = BackendHost::new(pad_idx, smx_owns, now, instant_nanos, qpc, boost);
+        let host = BackendHost::new(pad_idx, device_claimed, now, qpc, boost);
         let before = Instant::now();
         let (timestamp, host_nanos) = host.sample_time();
         let after = Instant::now();
 
         assert!((before..=after).contains(&timestamp));
         assert_eq!(host_nanos, now());
-        assert_ne!(host_nanos, instant_nanos(timestamp));
     }
 
     #[test]

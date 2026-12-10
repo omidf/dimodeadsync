@@ -5,8 +5,8 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
-log = "0.4.34"
-semver = "1.0.28"
+deadlib-text = { path = "../deadlib-text" }
+deadlib-log = { path = "../deadlib-log" }
 
 [lints.clippy]
 perf = { level = "warn", priority = -1 }

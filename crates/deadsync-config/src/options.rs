@@ -16,7 +16,8 @@ use crate::defaults::{
     DEFAULT_ENABLE_BOOGIESTATS, DEFAULT_ENABLE_GROOVESTATS, DEFAULT_FASTLOAD, DEFAULT_GFX_DEBUG,
     DEFAULT_GLOBAL_OFFSET_SECONDS, DEFAULT_HIDE_INACTIVE_SERIES, DEFAULT_HIDE_MOUSE_CURSOR,
     DEFAULT_HIGH_DPI, DEFAULT_LIGHTS_SIMPLIFY_BASS, DEFAULT_LOG_TO_FILE, DEFAULT_MINE_HIT_SOUND,
-    DEFAULT_ONLY_DEDICATED_MENU_BUTTONS, DEFAULT_SELECT_MUSIC_CHART_INFO_EFFECTIVE_BPM,
+    DEFAULT_ONLY_DEDICATED_MENU_BUTTONS, DEFAULT_PAD_STICK_SECONDS,
+    DEFAULT_SELECT_MUSIC_CHART_INFO_EFFECTIVE_BPM,
     DEFAULT_SELECT_MUSIC_CHART_INFO_MATRIX_RATING, DEFAULT_SELECT_MUSIC_CHART_INFO_PEAK_NPS,
     DEFAULT_SELECT_MUSIC_PREVIEW_LOOP, DEFAULT_SELECT_MUSIC_PREVIEW_STARTS_IMMEDIATELY,
     DEFAULT_SEPARATE_UNLOCKS_BY_PLAYER, DEFAULT_SHADE_SCATTERPLOT_JUDGMENTS, DEFAULT_SHARE_RIPS,
@@ -55,11 +56,11 @@ use crate::theme::{
 };
 use crate::writer::{push_bool, push_line};
 #[cfg(windows)]
-use deadlib_input_native::WindowsPadBackend;
-use deadsync_lights::{
+use deadlib_platform::input::WindowsPadBackend;
+use deadsync_core::color::DifficultyColorScheme;
+use deadsync_core::lights::{
     DriverKind as LightsDriverKind, GameplayPadLightMode, PacDriveLightOrdering,
 };
-use deadsync_theme::color::DifficultyColorScheme;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -326,6 +327,7 @@ pub struct SystemOptions {
     pub translated_titles: bool,
     pub bg_brightness: f32,
     pub song_lua_mode: SongLuaMode,
+    pub fast_note_rendering: bool,
     pub center_1player_notefield: bool,
     pub center_image_translate_x: i32,
     pub center_image_translate_y: i32,
@@ -362,6 +364,7 @@ pub struct SystemOptions {
     pub smx_judge_gifs_pack: SmxPackName,
     pub gfx_debug: bool,
     pub global_offset_seconds: f32,
+    pub pad_stick_seconds: f32,
     pub language_flag: LanguageFlag,
     pub log_level: LogLevel,
     pub log_to_file: bool,
@@ -400,6 +403,7 @@ impl Default for SystemOptions {
             translated_titles: DEFAULT_TRANSLATED_TITLES,
             bg_brightness: DEFAULT_BG_BRIGHTNESS,
             song_lua_mode: SongLuaMode::Baked,
+            fast_note_rendering: false,
             center_1player_notefield: DEFAULT_CENTER_1PLAYER_NOTEFIELD,
             center_image_translate_x: DEFAULT_CENTER_IMAGE_TRANSLATE_X,
             center_image_translate_y: DEFAULT_CENTER_IMAGE_TRANSLATE_Y,
@@ -427,6 +431,7 @@ impl Default for SystemOptions {
             smx_judge_gifs_pack: SmxPackName::default(),
             gfx_debug: DEFAULT_GFX_DEBUG,
             global_offset_seconds: DEFAULT_GLOBAL_OFFSET_SECONDS,
+            pad_stick_seconds: DEFAULT_PAD_STICK_SECONDS,
             language_flag: LanguageFlag::Auto,
             log_level: LogLevel::Warn,
             log_to_file: DEFAULT_LOG_TO_FILE,
@@ -764,6 +769,10 @@ pub fn load_system_options(conf: &SimpleIni, default: SystemOptions) -> SystemOp
             .get("Options", "SongLuaMode")
             .and_then(|value| value.parse().ok())
             .unwrap_or(default.song_lua_mode),
+        fast_note_rendering: conf
+            .get("Options", "FastNoteRendering")
+            .and_then(parse_loose_bool_str)
+            .unwrap_or(default.fast_note_rendering),
         center_1player_notefield: conf
             .get("Options", "Center1Player")
             .or_else(|| conf.get("Options", "CenteredP1Notefield"))
@@ -867,6 +876,11 @@ pub fn load_system_options(conf: &SimpleIni, default: SystemOptions) -> SystemOp
             .get("Options", "GlobalOffsetSeconds")
             .and_then(|value| value.parse::<f32>().ok())
             .unwrap_or(default.global_offset_seconds),
+        pad_stick_seconds: conf
+            .get("Options", "PadStickSeconds")
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(default.pad_stick_seconds),
         language_flag: conf
             .get("Options", "Language")
             .and_then(|value| LanguageFlag::from_str(value).ok())
@@ -911,6 +925,8 @@ pub fn push_system_gameplay_option_lines(content: &mut String, options: SystemOp
         clamp_bg_brightness(options.bg_brightness),
     );
     push_line(content, "SongLuaMode", options.song_lua_mode.as_str());
+    push_bool(content, "FastNoteRendering", options.fast_note_rendering);
+    push_line(content, "PadStickSeconds", options.pad_stick_seconds);
 }
 
 pub fn push_gameplay_bg_color_option_line(content: &mut String, color_hex: &str) {
@@ -1720,6 +1736,7 @@ pub struct RuntimeOptions {
     pub delayed_back: bool,
     pub three_key_navigation: bool,
     pub use_fsrs: bool,
+    pub snek_sensor_debugging: bool,
     pub pac_drive_light_ordering: PacDriveLightOrdering,
     pub lights_simplify_bass: bool,
     pub only_dedicated_menu_buttons: bool,
@@ -1741,6 +1758,7 @@ impl Default for RuntimeOptions {
             delayed_back: DEFAULT_DELAYED_BACK,
             three_key_navigation: DEFAULT_THREE_KEY_NAVIGATION,
             use_fsrs: DEFAULT_USE_FSRS,
+            snek_sensor_debugging: true,
             pac_drive_light_ordering: PacDriveLightOrdering::default(),
             lights_simplify_bass: DEFAULT_LIGHTS_SIMPLIFY_BASS,
             only_dedicated_menu_buttons: DEFAULT_ONLY_DEDICATED_MENU_BUTTONS,
@@ -1790,6 +1808,10 @@ pub fn load_runtime_options(conf: &SimpleIni, default: RuntimeOptions) -> Runtim
             .get("Options", "UseFSRs")
             .and_then(parse_loose_bool_str)
             .unwrap_or(default.use_fsrs),
+        snek_sensor_debugging: conf
+            .get("Options", "SnekSensorDebugging")
+            .and_then(parse_loose_bool_str)
+            .unwrap_or(default.snek_sensor_debugging),
         pac_drive_light_ordering: conf
             .get("Options", "PacDriveLightOrdering")
             .map(PacDriveLightOrdering::from_preference)
@@ -1865,6 +1887,7 @@ pub fn push_runtime_navigation_option_lines(content: &mut String, options: Runti
     push_bool(content, "DelayedBack", options.delayed_back);
     push_bool(content, "ThreeKeyNavigation", options.three_key_navigation);
     push_bool(content, "UseFSRs", options.use_fsrs);
+    push_bool(content, "SnekSensorDebugging", options.snek_sensor_debugging);
 }
 
 pub fn push_runtime_lights_option_lines(content: &mut String, options: RuntimeOptions) {
@@ -2852,6 +2875,7 @@ mod tests {
             translated_titles: false,
             bg_brightness: 0.7,
             song_lua_mode: SongLuaMode::Baked,
+            fast_note_rendering: false,
             center_1player_notefield: false,
             center_image_translate_x: 0,
             center_image_translate_y: 0,
@@ -2879,6 +2903,7 @@ mod tests {
             smx_judge_gifs_pack: SmxPackName::default(),
             gfx_debug: false,
             global_offset_seconds: -0.008,
+            pad_stick_seconds: 0.0,
             language_flag: LanguageFlag::Auto,
             log_level: LogLevel::Warn,
             log_to_file: true,
@@ -2899,6 +2924,7 @@ mod tests {
             delayed_back: true,
             three_key_navigation: false,
             use_fsrs: false,
+            snek_sensor_debugging: true,
             pac_drive_light_ordering: PacDriveLightOrdering::OpenItg,
             lights_simplify_bass: false,
             only_dedicated_menu_buttons: false,
@@ -3521,6 +3547,8 @@ mod tests {
             concat!(
                 "BGBrightness=1\n",
                 "SongLuaMode=Baked\n",
+                "FastNoteRendering=0\n",
+                "PadStickSeconds=0\n",
                 "BannerCache=0\n",
                 "CDTitleCache=0\n",
                 "Center1Player=1\n",
@@ -3589,6 +3617,23 @@ mod tests {
         assert!(loaded.only_dedicated_menu_buttons);
         assert_eq!(loaded.theme_flag, ThemeFlag::SimplyLove);
         assert_eq!(loaded.software_renderer_threads, 0);
+    }
+
+    #[test]
+    fn installed_title_themes_round_trip_in_runtime_options() {
+        for (index, flag) in ThemeFlag::CHOICES.into_iter().enumerate() {
+            let line = format!("Theme={}", flag.as_str());
+            let mut conf = SimpleIni::new();
+            conf.load_str(&format!("[Options]\n{line}\n"));
+            let loaded = load_runtime_options(&conf, default_runtime_options());
+            assert_eq!(loaded.theme_flag, flag);
+            assert_eq!(flag.choice_index(), index);
+            assert_eq!(ThemeFlag::from_choice(index), flag);
+
+            let mut output = String::new();
+            push_runtime_worker_theme_option_lines(&mut output, loaded);
+            assert!(output.lines().any(|candidate| candidate == line));
+        }
     }
 
     #[test]
@@ -3990,6 +4035,7 @@ mod tests {
             delayed_back: false,
             three_key_navigation: true,
             use_fsrs: false,
+            snek_sensor_debugging: true,
             pac_drive_light_ordering: PacDriveLightOrdering::Sm5,
             lights_simplify_bass: true,
             only_dedicated_menu_buttons: false,
@@ -4016,6 +4062,7 @@ mod tests {
                 "DelayedBack=0\n",
                 "ThreeKeyNavigation=1\n",
                 "UseFSRs=0\n",
+                "SnekSensorDebugging=1\n",
                 "PacDriveLightOrdering=sm5\n",
                 "LightsSimplifyBass=1\n",
                 "OnlyDedicatedMenuButtons=0\n",

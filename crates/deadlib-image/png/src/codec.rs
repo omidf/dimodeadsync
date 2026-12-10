@@ -1,4 +1,5 @@
-use crate::{ColorType, Error, Image, Samples, checksum::crc32, reserve, scanline, zlib};
+use crate::{ColorType, Error, Image, Samples, reserve, scanline};
+use deadlib_compress::{checksum::crc32, zlib};
 
 pub const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -27,6 +28,28 @@ pub struct DecodeOptions {
     pub limits: Limits,
     pub palette_policy: PalettePolicy,
     pub animation_policy: AnimationPolicy,
+    pub metadata_policy: MetadataPolicy,
+}
+
+/// Handling of optional metadata faults, independently of image/animation data.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MetadataPolicy {
+    /// Discard corrupt, malformed, misplaced or duplicate optional metadata.
+    /// Accept Exif after IDAT and keep the first CRC-valid ICC occurrence.
+    /// Resource limits, critical chunks, tRNS and APNG checks remain enforced.
+    #[default]
+    Recover,
+    /// Reject metadata CRC, ordering, multiplicity and parsing errors.
+    /// Unsupported ICC/Exif containers still retain their raw representation.
+    Strict,
+}
+
+impl MetadataPolicy {
+    pub(crate) fn discard_bad_crc(self, kind: &[u8; 4]) -> bool {
+        self == Self::Recover
+            && kind[0] & 32 != 0
+            && !matches!(kind, b"tRNS" | b"acTL" | b"fcTL" | b"fdAT")
+    }
 }
 
 /// Handling of animation faults when the static PNG can still be verified.
@@ -36,8 +59,9 @@ pub enum AnimationPolicy {
     #[default]
     Strict,
     /// Report an animation error, discard animation frames and decode the
-    /// static image. PNG framing, static data, metadata and resource errors
-    /// remain fatal. See `Png::animation_error` and `DecodeEvent::AnimationError`.
+    /// static image. PNG framing, static data and resource errors remain fatal;
+    /// metadata uses `MetadataPolicy`. See `Png::animation_error` and
+    /// `DecodeEvent::AnimationError`.
     RecoverDefault,
 }
 
@@ -68,6 +92,9 @@ pub enum Filter {
 pub struct EncodeOptions {
     pub interlaced: bool,
     pub filter: Filter,
+    /// PNG compression policy. Fast with Adaptive filtering uses zero-run
+    /// coding at depths up to 8 bits, and a single-candidate LZ77 search
+    /// for 16-bit samples.
     pub compression: zlib::Compression,
     pub idat_chunk_size: usize,
 }
@@ -191,7 +218,18 @@ pub(crate) fn be16(data: &[u8]) -> u16 {
     u16::from_be_bytes(data[..2].try_into().unwrap())
 }
 
-pub(crate) fn chunk<'a>(input: &mut &'a [u8]) -> Result<([u8; 4], &'a [u8]), Error> {
+#[inline]
+pub(crate) fn chunk_type_valid(kind: [u8; 4]) -> bool {
+    let bytes = u32::from_ne_bytes(kind);
+    let lower = bytes | 0x2020_2020;
+    // For ASCII lanes neither addition carries into the next byte. The high
+    // bit marks >= 'a' after adding 31 and > 'z' after adding 5.
+    let at_least_a = lower.wrapping_add(0x1f1f_1f1f);
+    let after_z = lower.wrapping_add(0x0505_0505);
+    (bytes | !at_least_a | after_z) & 0x8080_8080 == 0
+}
+
+fn chunk<'a>(input: &mut &'a [u8]) -> Result<([u8; 4], &'a [u8], bool), Error> {
     if input.len() < 12 {
         return Err(Error::Truncated);
     }
@@ -204,15 +242,41 @@ pub(crate) fn chunk<'a>(input: &mut &'a [u8]) -> Result<([u8; 4], &'a [u8]), Err
         return Err(Error::Truncated);
     }
     let kind: [u8; 4] = input[4..8].try_into().unwrap();
-    if !kind.iter().all(u8::is_ascii_alphabetic) {
+    if !chunk_type_valid(kind) {
         return Err(Error::Invalid("chunk type"));
     }
-    let data = &input[8..8 + len];
-    if crc32(&[&kind, data]) != be32(&input[8 + len..end]) {
+    let trailer = end - 4;
+    let data = &input[8..trailer];
+    let checksum_valid = crc32(&input[4..trailer]) == be32(&input[trailer..end]);
+    *input = &input[end..];
+    Ok((kind, data, checksum_valid))
+}
+
+/// Read and validate the PNG signature and IHDR without decoding pixels.
+pub fn read_header(mut input: impl std::io::Read) -> Result<crate::ImageInfo, Error> {
+    let mut bytes = [0; 33];
+    input.read_exact(&mut bytes).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            Error::Truncated
+        } else {
+            error.into()
+        }
+    })?;
+    if &bytes[..8] != SIGNATURE {
+        return Err(Error::Invalid("signature"));
+    }
+    parse_ihdr(&mut &bytes[8..]).map(Into::into)
+}
+
+fn parse_ihdr(input: &mut &[u8]) -> Result<Header, Error> {
+    let (kind, data, checksum_valid) = chunk(input)?;
+    if !checksum_valid {
         return Err(Error::Checksum);
     }
-    *input = &input[end..];
-    Ok((kind, data))
+    if &kind != b"IHDR" {
+        return Err(Error::Invalid("IHDR must be first"));
+    }
+    Header::parse(data)
 }
 
 pub fn decode(input: &[u8]) -> Result<Png, Error> {
@@ -234,11 +298,7 @@ pub fn decode_with_options(mut input: &[u8], options: &DecodeOptions) -> Result<
         return Err(Error::Invalid("signature"));
     }
     input = &input[8..];
-    let (kind, data) = chunk(&mut input)?;
-    if &kind != b"IHDR" {
-        return Err(Error::Invalid("IHDR must be first"));
-    }
-    let header = Header::parse(data)?;
+    let header = parse_ihdr(&mut input)?;
     let mut animation_decoder = crate::apng::Decoder::new(header, *options)?;
     let expected = scanline::filtered_size(
         header.width,
@@ -253,8 +313,11 @@ pub fn decode_with_options(mut input: &[u8], options: &DecodeOptions) -> Result<
     let mut palette = Vec::new();
     let mut transparency = None;
     let mut ancillary = Vec::new();
-    let mut compressed = Vec::new();
+    let mut compressed_start = &[][..];
+    let mut compressed_wire_len = 0;
+    let mut compressed_bytes = 0;
     let mut metadata_bytes = 0usize;
+    let mut discarded_metadata_bytes = 0usize;
     let mut seen_data = false;
     let mut ended_data = false;
     let mut count = 1usize;
@@ -263,13 +326,27 @@ pub fn decode_with_options(mut input: &[u8], options: &DecodeOptions) -> Result<
         if count > limits.max_chunks {
             return Err(Error::LimitExceeded);
         }
-        let (kind, data) = chunk(&mut input)?;
+        let chunk_start = input;
+        let (kind, data, checksum_valid) = chunk(&mut input)?;
         if seen_data && &kind != b"IDAT" {
             ended_data = true;
         }
+        if !checksum_valid {
+            if !options.metadata_policy.discard_bad_crc(&kind) {
+                return Err(Error::Checksum);
+            }
+            metadata_bytes = metadata_bytes
+                .checked_add(data.len())
+                .ok_or(Error::LimitExceeded)?;
+            if metadata_bytes > limits.max_metadata_bytes {
+                return Err(Error::LimitExceeded);
+            }
+            discarded_metadata_bytes += data.len();
+            continue;
+        }
         match &kind {
             b"acTL" | b"fcTL" | b"fdAT" => {
-                animation_decoder.chunk(&kind, data, seen_data, palette.len())?
+                animation_decoder.chunk(&kind, data, chunk_start, seen_data, palette.len())?
             }
             b"IHDR" => return Err(Error::Invalid("duplicate IHDR")),
             b"PLTE" => {
@@ -312,13 +389,14 @@ pub fn decode_with_options(mut input: &[u8], options: &DecodeOptions) -> Result<
                 }
                 if !seen_data {
                     animation_decoder.before_default()?;
+                    compressed_start = chunk_start;
                 }
                 if header.color == ColorType::Indexed && palette.is_empty() {
                     return Err(Error::Invalid("missing PLTE"));
                 }
                 seen_data = true;
-                reserve(&mut compressed, data.len())?;
-                compressed.extend_from_slice(data);
+                compressed_wire_len = compressed_start.len() - input.len();
+                compressed_bytes += data.len();
             }
             b"IEND" => {
                 if !data.is_empty() || !seen_data {
@@ -353,9 +431,19 @@ pub fn decode_with_options(mut input: &[u8], options: &DecodeOptions) -> Result<
             }
         }
     }
-    crate::metadata::validate(&ancillary, header, palette.len(), limits)?;
+    crate::metadata::retain_valid(
+        &mut ancillary,
+        header,
+        palette.len(),
+        limits.max_metadata_bytes - discarded_metadata_bytes,
+        options.metadata_policy,
+    )?;
     // PNG Third Edition 11.2.3 recommends ignoring unused bytes in final IDAT.
-    let (raw, _) = zlib::decompress_prefix(&compressed, expected)?;
+    let raw = zlib::decompress_png_chunks(
+        &compressed_start[..compressed_wire_len],
+        compressed_bytes,
+        expected,
+    )?;
     if raw.len() != expected {
         return Err(Error::Invalid("image data length"));
     }
@@ -390,7 +478,7 @@ pub(crate) fn validate_pixels(png: &Png, policy: PalettePolicy) -> Result<(), Er
         if png.palette.is_empty()
             || png.palette.len() > 1usize << png.image.bit_depth
             || (policy == PalettePolicy::Strict
-                && samples.iter().any(|&v| v as usize >= png.palette.len()))
+                && indices_outside_palette(samples, png.palette.len(), png.image.bit_depth))
         {
             return Err(Error::Invalid("palette index outside PLTE"));
         }
@@ -398,25 +486,74 @@ pub(crate) fn validate_pixels(png: &Png, policy: PalettePolicy) -> Result<(), Er
     Ok(())
 }
 
-pub(crate) fn write_chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Result<(), Error> {
-    if data.len() > 0x7fff_ffff {
+// Samples have already been unpacked or validated against the bit depth.
+pub(crate) fn indices_outside_palette(samples: &[u8], palette: usize, depth: u8) -> bool {
+    if palette >= 1usize << depth {
+        return false;
+    }
+    let threshold = palette as u8;
+    let (words, tail) = samples.as_chunks::<8>();
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let bias = u64::from_ne_bytes([128 - (threshold & 127); 8]);
+    let lower_half = u64::from_ne_bytes([!(threshold & 128); 8]);
+    words.iter().any(|&bytes| {
+        let word = u64::from_ne_bytes(bytes);
+        // Low seven bits plus bias fit in each byte. The sum's high bit
+        // reports a low-part match without carrying into adjacent bytes.
+        let carry = (word & !HIGH) + bias;
+        ((word & carry) | ((word | carry) & lower_half)) & HIGH != 0
+    }) || tail.iter().any(|&value| value >= threshold)
+}
+
+pub(crate) fn write_chunk<const N: usize>(
+    output: &mut Vec<u8>,
+    kind: &[u8; 4],
+    parts: [&[u8]; N],
+) -> Result<(), Error> {
+    let len = parts
+        .iter()
+        .try_fold(0usize, |len, data| len.checked_add(data.len()))
+        .ok_or(Error::LimitExceeded)?;
+    if len > 0x7fff_ffff {
         return Err(Error::LimitExceeded);
     }
-    reserve(
-        output,
-        data.len().checked_add(12).ok_or(Error::LimitExceeded)?,
-    )?;
-    output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    reserve(output, len + 12)?;
+    output.extend_from_slice(&(len as u32).to_be_bytes());
+    let start = output.len();
     output.extend_from_slice(kind);
-    output.extend_from_slice(data);
-    output.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+    for part in parts {
+        output.extend_from_slice(part);
+    }
+    output.extend_from_slice(&crc32(&output[start..]).to_be_bytes());
+    Ok(())
+}
+
+pub(crate) fn reserve_chunk_run(
+    output: &mut Vec<u8>,
+    payload: usize,
+    chunks: usize,
+    framing: usize,
+) -> Result<(), Error> {
+    if chunks > 1 {
+        // Include room for the final IEND.
+        let additional = chunks
+            .checked_mul(framing)
+            .and_then(|headers| headers.checked_add(payload))
+            .and_then(|bytes| bytes.checked_add(12))
+            .ok_or(Error::Allocation)?;
+        reserve(output, additional)?;
+    }
     Ok(())
 }
 
 fn write_ancillary(out: &mut Vec<u8>, png: &Png, position: ChunkPosition) -> Result<(), Error> {
     for c in png.ancillary.iter().filter(|c| c.position == position) {
         if ancillary_writable(c)? {
-            write_chunk(out, &c.kind, &crate::metadata::encoding_data(c, &png.image))?;
+            write_chunk(
+                out,
+                &c.kind,
+                [&crate::metadata::encoding_data(c, &png.image)],
+            )?;
         }
     }
     Ok(())
@@ -425,7 +562,7 @@ fn write_ancillary(out: &mut Vec<u8>, png: &Png, position: ChunkPosition) -> Res
 pub(crate) fn ancillary_writable(c: &AncillaryChunk) -> Result<bool, Error> {
     if c.kind[0] & 32 == 0
         || c.kind[2] & 32 != 0
-        || !c.kind.iter().all(u8::is_ascii_alphabetic)
+        || !chunk_type_valid(c.kind)
         || matches!(&c.kind, b"tRNS" | b"acTL" | b"fcTL" | b"fdAT")
     {
         return Err(Error::Invalid("ancillary chunk type"));
@@ -462,36 +599,7 @@ pub(crate) fn validate_encoding(png: &Png, options: &EncodeOptions) -> Result<He
         depth: png.image.bit_depth,
         interlaced: options.interlaced,
     };
-    let metadata = crate::metadata::validate_encoding(
-        &png.ancillary,
-        header,
-        png.palette.len(),
-        Limits {
-            max_metadata_bytes: usize::MAX,
-            ..Default::default()
-        },
-    )?;
-    if header.color == ColorType::Indexed {
-        for value in &metadata {
-            if let crate::Metadata::Histogram(frequencies) = value {
-                for image in core::iter::once(&png.image).chain(
-                    png.animation
-                        .iter()
-                        .flat_map(|a| a.frames.iter().filter_map(|f| f.image.as_ref())),
-                ) {
-                    if let Samples::U8(samples) = &image.samples
-                        && samples
-                            .iter()
-                            .any(|&v| frequencies.get(v as usize) == Some(&0))
-                    {
-                        return Err(Error::Invalid(
-                            "zero histogram frequency for used palette index",
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    crate::metadata::validate_encoding(png, header)?;
     crate::apng::validate(png, header, PalettePolicy::Strict)?;
     match &png.transparency {
         None => (),
@@ -507,36 +615,84 @@ pub(crate) fn validate_encoding(png: &Png, options: &EncodeOptions) -> Result<He
     Ok(header)
 }
 
-pub(crate) fn transparency_bytes(png: &Png) -> Option<Vec<u8>> {
+pub(crate) fn write_transparency(
+    png: &Png,
+    write: impl FnOnce(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let mask = ((1u32 << png.image.bit_depth) - 1) as u16;
-    Some(match png.transparency.as_ref()? {
-        Transparency::Grayscale(v) => (v & mask).to_be_bytes().to_vec(),
-        Transparency::Rgb(v) => v.iter().flat_map(|v| (v & mask).to_be_bytes()).collect(),
-        Transparency::Palette(v) => v.clone(),
-    })
+    match &png.transparency {
+        Some(Transparency::Grayscale(v)) => write(&(v & mask).to_be_bytes()),
+        Some(Transparency::Rgb(v)) => write(v.map(|v| (v & mask).to_be_bytes()).as_flattened()),
+        Some(Transparency::Palette(v)) => write(v),
+        None => Ok(()),
+    }
 }
 
 pub fn encode(png: &Png, options: &EncodeOptions) -> Result<Vec<u8>, Error> {
     let header = validate_encoding(png, options)?;
     let mut out = SIGNATURE.to_vec();
-    write_chunk(&mut out, b"IHDR", &header.wire())?;
+    write_chunk(&mut out, b"IHDR", [&header.wire()])?;
     write_ancillary(&mut out, png, ChunkPosition::BeforePalette)?;
     if !png.palette.is_empty() {
-        let data: Vec<u8> = png.palette.iter().flatten().copied().collect();
-        write_chunk(&mut out, b"PLTE", &data)?;
+        write_chunk(&mut out, b"PLTE", [png.palette.as_flattened()])?;
     }
-    if let Some(data) = transparency_bytes(png) {
-        write_chunk(&mut out, b"tRNS", &data)?;
-    }
+    write_transparency(png, |data| write_chunk(&mut out, b"tRNS", [data]))?;
     write_ancillary(&mut out, png, ChunkPosition::BeforeData)?;
     crate::apng::write_control(&mut out, png)?;
-    let raw = scanline::encode(&png.image, options.interlaced, options.filter)?;
-    let compressed = zlib::compress(&raw, options.compression)?;
-    for part in compressed.chunks(options.idat_chunk_size) {
-        write_chunk(&mut out, b"IDAT", part)?;
+    let mut compressor = zlib::Compressor::for_png(
+        options.compression,
+        options.filter == Filter::Adaptive,
+        png.image.bit_depth,
+    );
+    let mut rows = crate::stream::Rows::new(&png.image, options.interlaced, options.filter)?;
+    let compressed =
+        crate::stream::compress_image(&png.image, options, &mut compressor, &mut rows)?;
+    let chunks = compressed.chunks(options.idat_chunk_size);
+    reserve_chunk_run(&mut out, compressed.len(), chunks.len(), 12)?;
+    for part in chunks {
+        write_chunk(&mut out, b"IDAT", [part])?;
     }
-    crate::apng::write_frames(&mut out, png, options)?;
+    crate::apng::write_frames(&mut out, png, options, &mut compressor, &mut rows)?;
     write_ancillary(&mut out, png, ChunkPosition::AfterData)?;
-    write_chunk(&mut out, b"IEND", &[])?;
+    write_chunk(&mut out, b"IEND", [])?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{chunk_type_valid, indices_outside_palette};
+
+    #[test]
+    fn chunk_type_word_check_matches_ascii_in_every_lane() {
+        for lane in 0..4 {
+            for byte in 0..=u8::MAX {
+                let mut kind = *b"ruSt";
+                kind[lane] = byte;
+                assert_eq!(chunk_type_valid(kind), byte.is_ascii_alphabetic());
+            }
+        }
+    }
+
+    #[test]
+    fn palette_word_check_matches_scalar_in_every_lane_and_tail() {
+        for depth in [1, 2, 4, 8] {
+            let range = 1usize << depth;
+            for palette in 0..=range {
+                for value in 0..range {
+                    let mut backing = [palette.saturating_sub(1) as u8; 18];
+                    let samples = &mut backing[1..];
+                    for lane in 0..samples.len() {
+                        let previous = samples[lane];
+                        samples[lane] = value as u8;
+                        assert_eq!(
+                            indices_outside_palette(samples, palette, depth),
+                            samples.iter().any(|&sample| usize::from(sample) >= palette),
+                            "depth {depth}, palette {palette}, value {value}, lane {lane}"
+                        );
+                        samples[lane] = previous;
+                    }
+                }
+            }
+        }
+    }
 }

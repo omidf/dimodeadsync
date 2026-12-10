@@ -1,8 +1,10 @@
 use super::*;
 use crate::frame_pacing_trace::{GameplayPacingReport, GameplayStorageSample};
-use crate::live_case::{ExpectedRuntime, LiveCase, sha256_file, verify_hash};
-use deadsync_theme_simply_love::views::PlayerOptionsPlayerView;
-use serde::Serialize;
+use crate::live_case::{LiveCase, sha256_file, verify_hash};
+use deadlib_serialize::json;
+
+mod wire;
+use wire::{ArtifactBuild, AudioDevice, LiveCaseArtifact, ResolvedCase, RuntimeDisplay};
 
 pub(super) struct LiveCaseRuntime {
     spec: LiveCase,
@@ -12,72 +14,6 @@ pub(super) struct LiveCaseRuntime {
     warmup_storage: GameplayStorageSample,
     resolved: Option<ResolvedCase>,
     display: Option<RuntimeDisplay>,
-}
-
-#[derive(Serialize)]
-struct ResolvedCase {
-    simfile: String,
-    simfile_sha256: String,
-    music: String,
-    music_sha256: String,
-    chart_hashes: [String; 2],
-    chart_difficulties: [String; 2],
-}
-
-#[derive(Serialize)]
-struct RuntimeDisplay {
-    name: String,
-    window_width: u32,
-    window_height: u32,
-    monitor_width: u32,
-    monitor_height: u32,
-    monitor_x: i32,
-    monitor_y: i32,
-    scale_factor: f64,
-    refresh_millihertz: u32,
-}
-
-#[derive(Serialize)]
-struct ArtifactBuild<'a> {
-    version: &'a str,
-    hash: &'a str,
-    stamp: &'a str,
-    executable: String,
-    executable_sha256: String,
-    os: &'a str,
-    arch: &'a str,
-}
-
-#[derive(Serialize)]
-struct AudioDevice {
-    index: usize,
-    name: String,
-    is_default: bool,
-    sample_rates_hz: Vec<u32>,
-}
-
-#[derive(Serialize)]
-struct LiveCaseArtifact<'a> {
-    schema: u32,
-    case_name: &'a str,
-    manifest: String,
-    manifest_sha256: &'a str,
-    data_dir: String,
-    config: String,
-    config_sha256: String,
-    expected_runtime: &'a ExpectedRuntime,
-    display: &'a RuntimeDisplay,
-    audio_devices: Vec<AudioDevice>,
-    build: ArtifactBuild<'a>,
-    play_style: String,
-    player_side: String,
-    joined: [bool; 2],
-    music_rate: f32,
-    autoplay: bool,
-    warmup_frames: u32,
-    measured_frames: u32,
-    resolved: &'a ResolvedCase,
-    pacing: GameplayPacingReport,
 }
 
 impl LiveCaseRuntime {
@@ -155,7 +91,7 @@ impl App {
             ));
         }
         let cfg = config::runtime::get();
-        let song = Arc::new(song_loading::parse_song_for_test(
+        let song = Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(
             &spec.simfile,
             cfg.global_offset_seconds,
         )?);
@@ -233,21 +169,16 @@ impl App {
         profile::set_session_music_rate(spec.music_rate);
         self.begin_play_session();
 
-        let mut init_view = crate::player_options::init_view();
-        init_view.players = std::array::from_fn(|_| PlayerOptionsPlayerView::default());
-        let player_options = player_options::init_for_gameplay(
+        let default_profiles = std::array::from_fn(|_| profile_data::Profile::default());
+        self.state.pending_stage = Some(StageStart::from_profiles(
             Arc::clone(&song),
             chart_steps_index,
             chart_steps_index,
-            self.state.screens.menu_state.active_color_index,
+            self.state.screens.menu_state.color_index(),
             CurrentScreen::SelectMusic,
-            None,
-            noteskin_catalog_view(&self.dirs),
-            crate::smx_config::smx_gif_catalog_view(),
-            crate::heart_rate::devices_view(),
-            init_view,
-        );
-        self.state.screens.player_options_state = Some(player_options);
+            profile::get_session_snapshot(),
+            &default_profiles,
+        ));
         self.state.screens.current_screen = CurrentScreen::PlayerOptions;
 
         let prev = CurrentScreen::PlayerOptions;
@@ -394,6 +325,21 @@ impl App {
             event_loop.exit();
             return;
         }
+        let raw_frames = self.state.shell.gameplay_pacing_trace.raw_frames();
+        let raw_path = runtime.spec.artifact_dir.join("frames.csv");
+        if raw_frames.len() != report.frames as usize {
+            error!("Performance case collected an incomplete raw timing trace");
+            event_loop.exit();
+            return;
+        }
+        if let Err(error) = crate::frame_pacing_trace::write_frames(&raw_path, raw_frames) {
+            error!(
+                "Performance case cannot write '{}': {error}",
+                raw_path.display()
+            );
+            event_loop.exit();
+            return;
+        }
         let artifact = LiveCaseArtifact {
             schema: crate::live_case::LIVE_CASE_SCHEMA,
             case_name: &runtime.spec.name,
@@ -436,12 +382,8 @@ impl App {
             pacing: report,
         };
         let path = runtime.spec.artifact_dir.join("result.json");
-        let result = serde_json::to_vec_pretty(&artifact)
-            .map_err(|error| format!("cannot encode case artifact: {error}"))
-            .and_then(|bytes| {
-                std::fs::write(&path, bytes)
-                    .map_err(|error| format!("cannot write '{}': {error}", path.display()))
-            });
+        let result = std::fs::write(&path, json::to_vec_pretty(&artifact))
+            .map_err(|error| format!("cannot write '{}': {error}", path.display()));
         match result {
             Ok(()) => info!(
                 "Performance case '{}' complete: {} frames -> '{}'",
@@ -455,7 +397,7 @@ impl App {
     }
 }
 
-fn runtime_display(window: &winit::window::Window) -> Result<RuntimeDisplay, String> {
+fn runtime_display(window: &deadlib_window::window::Window) -> Result<RuntimeDisplay, String> {
     let window_size = window.inner_size();
     let monitor = window
         .current_monitor()
@@ -463,7 +405,7 @@ fn runtime_display(window: &winit::window::Window) -> Result<RuntimeDisplay, Str
     let monitor_size = monitor.size();
     let monitor_position = monitor.position();
     let refresh_millihertz = match window.fullscreen() {
-        Some(winit::window::Fullscreen::Exclusive(mode)) => mode.refresh_rate_millihertz(),
+        Some(deadlib_window::window::Fullscreen::Exclusive(mode)) => mode.refresh_rate_millihertz(),
         _ => monitor
             .refresh_rate_millihertz()
             .ok_or("performance case monitor did not report a refresh rate")?,

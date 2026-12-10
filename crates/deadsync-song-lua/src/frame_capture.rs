@@ -30,7 +30,7 @@ pub(crate) trait CaptureSource {
     fn actor_count(&self) -> usize;
     fn chronological(&self) -> bool;
     fn drain(&mut self, visit: &mut CaptureVisitor<'_>) -> Result<(), String>;
-    fn reset(&mut self, index: usize) -> Result<(), String>;
+    fn reset(&mut self, indices: &[usize]) -> Result<(), String>;
 }
 
 pub(crate) struct CaptureFrameArgs<'a, H: std::hash::BuildHasher> {
@@ -38,6 +38,9 @@ pub(crate) struct CaptureFrameArgs<'a, H: std::hash::BuildHasher> {
     pub baseline: &'a [SongLuaOverlayState],
     pub from_states: &'a [SongLuaOverlayState],
     pub update_states: &'a mut [SongLuaOverlayState],
+    // Compiler scratch starts from to_states on first use per actor. False
+    // preserves independently prepared updates supplied by the public API.
+    pub initialize_updates: bool,
     pub to_states: &'a mut [SongLuaOverlayState],
     pub restored_indices: &'a [usize],
     pub tracks: &'a mut Vec<SongLuaOverlayUpdateTrack>,
@@ -308,6 +311,7 @@ pub(crate) fn overlay_state_update_value(
         Target::SpriteLoop => value!(Bool, sprite_loop),
         Target::SpritePlaybackRate => value!(F32, sprite_playback_rate),
         Target::SpriteStateDelay => value!(F32, sprite_state_delay),
+        Target::MoviePositionSeconds => value!(F32, movie_position_seconds),
         Target::SpriteStateIndex => option!(U32, sprite_state_index),
         Target::VertSpacing => option!(I32, vert_spacing),
         Target::WrapWidthPixels => option!(I32, wrap_width_pixels),
@@ -456,6 +460,7 @@ pub(crate) fn set_overlay_state_update_value(
     set_value!(SpriteLoop, Bool, sprite_loop);
     set_value!(SpritePlaybackRate, F32, sprite_playback_rate);
     set_value!(SpriteStateDelay, F32, sprite_state_delay);
+    set_value!(MoviePositionSeconds, F32, movie_position_seconds);
     set_option!(SpriteStateIndex, U32, sprite_state_index);
     set_option!(VertSpacing, I32, vert_spacing);
     set_option!(WrapWidthPixels, I32, wrap_width_pixels);
@@ -477,6 +482,7 @@ pub(crate) fn set_overlay_state_update_value(
 // Track indices stay stable because update tracks are append-only during capture.
 #[derive(Default)]
 pub(crate) struct OverlaySampleScratch {
+    initialized_updates: Vec<bool>,
     pub(crate) completed: Vec<SongLuaScheduledOverlaySample>,
     pub(crate) blocked_actors: Vec<bool>,
     pub(crate) reset_indices: Vec<usize>,
@@ -738,6 +744,7 @@ pub(crate) fn capture_update_overlay_samples(
         baseline,
         from_states,
         update_states,
+        initialize_updates,
         to_states,
         restored_indices,
         tracks,
@@ -751,6 +758,14 @@ pub(crate) fn capture_update_overlay_samples(
 
     let source_len = source.actor_count();
     let chronological = source.chronological();
+    // The compiler's update buffer is scratch: copy only actors whose state
+    // capture will read or modify. Prepared callers retain their own values.
+    scratch.initialized_updates.clear();
+    if initialize_updates {
+        scratch
+            .initialized_updates
+            .resize(update_states.len(), false);
+    }
     if chronological {
         scratch.completed.clear();
         scratch.blocked_actors.resize(source_len, false);
@@ -779,6 +794,12 @@ pub(crate) fn capture_update_overlay_samples(
         // can put a trailing zero-time state just before its preceding tween;
         // sorting completed endpoints would then restore the wrong state.
         for sample in &scratch.completed {
+            initialize_update_state(
+                update_states,
+                to_states,
+                &mut scratch.initialized_updates,
+                sample.overlay_index,
+            );
             set_overlay_state_update_value(
                 &mut update_states[sample.overlay_index],
                 sample.target,
@@ -801,6 +822,14 @@ pub(crate) fn capture_update_overlay_samples(
             );
         }
     } else {
+        for sample in scheduled_samples.iter() {
+            initialize_update_state(
+                update_states,
+                to_states,
+                &mut scratch.initialized_updates,
+                sample.overlay_index,
+            );
+        }
         merge_completed_scheduled_overlay_samples_into(
             tracks,
             track_indices,
@@ -819,6 +848,7 @@ pub(crate) fn capture_update_overlay_samples(
     scratch.message_targets.clear();
     scratch.retargeted_states.clear();
     let OverlaySampleScratch {
+        initialized_updates,
         reset_indices,
         stopped_indices,
         captured_tracks,
@@ -832,6 +862,7 @@ pub(crate) fn capture_update_overlay_samples(
                 return Ok(());
             };
             debug_assert!(overlay_index < source_len);
+            initialize_update_state(update_states, to_states, initialized_updates, overlay_index);
             reset_indices.push(overlay_index);
             if tween_reset {
                 stopped_indices.push(overlay_index);
@@ -983,10 +1014,23 @@ pub(crate) fn capture_update_overlay_samples(
             message,
         );
     }
-    for &overlay_index in reset_indices.iter() {
-        source.reset(overlay_index)?;
+    source.reset(reset_indices)
+}
+
+fn initialize_update_state(
+    updates: &mut [SongLuaOverlayState],
+    states: &[SongLuaOverlayState],
+    initialized: &mut [bool],
+    index: usize,
+) {
+    if let Some(ready) = initialized.get_mut(index)
+        && !*ready
+    {
+        if let Some(state) = states.get(index) {
+            updates[index] = *state;
+        }
+        *ready = true;
     }
-    Ok(())
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -1413,38 +1457,49 @@ pub(crate) fn merge_scheduled_overlay_samples_from_buffer(
 
 /// Field routing of the existing preparation getter handoff.
 pub(crate) fn overlay_getter_scalar_key(target: SongLuaOverlayUpdateTarget) -> &'static str {
+    overlay_getter_scalar_keys(target).0
+}
+
+pub(crate) fn overlay_getter_scalar_keys(
+    target: SongLuaOverlayUpdateTarget,
+) -> (&'static str, &'static str) {
     use SongLuaOverlayUpdateTarget as Target;
+    macro_rules! keys {
+        ($name:literal) => {
+            ($name, concat!("__songlua_state_", $name))
+        };
+    }
     match target {
-        Target::Aux => "aux",
-        Target::X => "x",
-        Target::Y => "y",
-        Target::Z => "z",
-        Target::Zoom => "zoom",
-        Target::ZoomX => "zoom_x",
-        Target::ZoomY => "zoom_y",
-        Target::ZoomZ => "zoom_z",
-        Target::BaseZoom => "basezoom",
-        Target::BaseZoomX => "basezoom_x",
-        Target::BaseZoomY => "basezoom_y",
-        Target::BaseZoomZ => "basezoom_z",
-        Target::RotationX => "rot_x_deg",
-        Target::RotationY => "rot_y_deg",
-        Target::RotationZ => "rot_z_deg",
-        Target::BaseRotation => "base_rotation",
-        Target::Quaternion => "quaternion",
-        Target::BaseAlpha => "base_alpha",
-        Target::SkewX => "skew_x",
-        Target::SkewY => "skew_y",
-        Target::CropLeft => "cropleft",
-        Target::CropRight => "cropright",
-        Target::CropTop => "croptop",
-        Target::CropBottom => "cropbottom",
-        Target::FadeLeft => "fadeleft",
-        Target::FadeRight => "faderight",
-        Target::FadeTop => "fadetop",
-        Target::FadeBottom => "fadebottom",
-        Target::EffectPeriod => "effect_period",
-        Target::EffectOffset => "effect_offset",
-        _ => "",
+        Target::Aux => ("aux", "__songlua_aux"),
+        Target::X => ("x", "__songlua_current_x"),
+        Target::Y => ("y", "__songlua_current_y"),
+        Target::Z => ("z", "__songlua_current_z"),
+        Target::Zoom => keys!("zoom"),
+        Target::ZoomX => keys!("zoom_x"),
+        Target::ZoomY => keys!("zoom_y"),
+        Target::ZoomZ => keys!("zoom_z"),
+        Target::BaseZoom => keys!("basezoom"),
+        Target::BaseZoomX => keys!("basezoom_x"),
+        Target::BaseZoomY => keys!("basezoom_y"),
+        Target::BaseZoomZ => keys!("basezoom_z"),
+        Target::RotationX => keys!("rot_x_deg"),
+        Target::RotationY => keys!("rot_y_deg"),
+        Target::RotationZ => keys!("rot_z_deg"),
+        Target::BaseRotation => keys!("base_rotation"),
+        Target::Quaternion => keys!("quaternion"),
+        Target::BaseAlpha => keys!("base_alpha"),
+        Target::SkewX => keys!("skew_x"),
+        Target::SkewY => keys!("skew_y"),
+        Target::CropLeft => keys!("cropleft"),
+        Target::CropRight => keys!("cropright"),
+        Target::CropTop => keys!("croptop"),
+        Target::CropBottom => keys!("cropbottom"),
+        Target::FadeLeft => keys!("fadeleft"),
+        Target::FadeRight => keys!("faderight"),
+        Target::FadeTop => keys!("fadetop"),
+        Target::FadeBottom => keys!("fadebottom"),
+        Target::EffectPeriod => keys!("effect_period"),
+        Target::EffectOffset => keys!("effect_offset"),
+        _ => ("", ""),
     }
 }

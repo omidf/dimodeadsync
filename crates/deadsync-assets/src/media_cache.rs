@@ -1,36 +1,30 @@
 use crate::open_image_fallback;
-use deadlib_assets::AssetManager;
-use deadlib_assets::dynamic;
-use deadlib_render::Backend;
+use deadlib_assets::{AssetManager, dynamic};
+use deadlib_render_core::TextureBackend;
 use deadlib_video as video;
-use image::RgbaImage;
-use log::warn;
-use rustc_hash::FxHashSet;
+use deadlib_image::RgbaImage;
+use deadlib_log::warn;
+use deadlib_hash::FxHashSet;
 use std::path::{Path, PathBuf};
 
-#[inline(always)]
-#[must_use]
-pub fn banner_cache_options() -> dynamic::BannerCacheOptions {
-    dynamic::BannerCacheOptions {
-        enabled: deadsync_config::runtime::get().banner_cache,
+fn decode_artwork_source(path: &Path) -> deadlib_image_io::ImageResult<RgbaImage> {
+    if dynamic::is_dynamic_video_path(path) {
+        return video::load_poster(path)
+            .map_err(|e| deadlib_image_io::ImageError::Io(std::io::Error::other(e)));
     }
+    deadlib_assets::open_image_fallback_quiet(path)
 }
 
-#[inline(always)]
-#[must_use]
-pub fn cdtitle_cache_options() -> dynamic::BannerCacheOptions {
-    dynamic::BannerCacheOptions {
-        enabled: deadsync_config::runtime::get().cdtitle_cache,
-    }
-}
-
-pub fn load_banner_source_rgba(path: &Path) -> Result<RgbaImage, String> {
-    let opts = banner_cache_options();
+pub fn load_banner_source_rgba(
+    path: &Path,
+    opts: dynamic::BannerCacheOptions,
+) -> Result<RgbaImage, String> {
     if opts.enabled {
         return dynamic::load_or_build_cached_dynamic_image(
             path,
             opts,
             &crate::paths().banner_cache,
+            decode_artwork_source,
         )
         .map_err(|e| e.to_string());
     }
@@ -38,32 +32,38 @@ pub fn load_banner_source_rgba(path: &Path) -> Result<RgbaImage, String> {
         return video::load_poster(path);
     }
     open_image_fallback(path)
-        .map(|img| img.into_rgba8())
         .map_err(|e| e.to_string())
 }
 
-pub fn load_cdtitle_source_rgba(path: &Path) -> Result<RgbaImage, String> {
-    let opts = cdtitle_cache_options();
+pub fn load_cdtitle_source_rgba(
+    path: &Path,
+    opts: dynamic::BannerCacheOptions,
+) -> Result<RgbaImage, String> {
     if opts.enabled {
         return dynamic::load_or_build_cached_dynamic_image(
             path,
             opts,
             &crate::paths().cdtitle_cache,
+            decode_artwork_source,
         )
         .map_err(|e| e.to_string());
     }
     open_image_fallback(path)
-        .map(|img| img.into_rgba8())
         .map_err(|e| e.to_string())
 }
 
-pub fn ensure_banner_texture(assets: &mut AssetManager, backend: &mut Backend, path: &Path) {
+pub fn ensure_banner_texture<B: TextureBackend<RgbaImage = RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
+    path: &Path,
+    cache_options: impl FnOnce() -> dynamic::BannerCacheOptions,
+) {
     let key = path.to_string_lossy().into_owned();
     if assets.has_texture_key(&key) {
         return;
     }
 
-    let rgba = match load_banner_source_rgba(path) {
+    let rgba = match load_banner_source_rgba(path, cache_options()) {
         Ok(rgba) => rgba,
         Err(e) => {
             warn!("Failed to load banner source {path:?}: {e}. Skipping.");
@@ -105,7 +105,7 @@ fn build_artwork_cache_plan(
 ) -> ArtworkCachePlan {
     let total_paths = banner_paths.len().saturating_add(cdtitle_paths.len());
     let mut unique =
-        FxHashSet::<String>::with_capacity_and_hasher(total_paths, rustc_hash::FxBuildHasher);
+        FxHashSet::<String>::with_capacity_and_hasher(total_paths, deadlib_hash::FxBuildHasher);
     let mut jobs = Vec::<dynamic::DynamicImagePrewarmJob>::with_capacity(total_paths);
     let mut duplicate = dynamic::push_dynamic_image_prewarm_jobs(
         &mut jobs,
@@ -131,9 +131,12 @@ fn build_artwork_cache_plan(
 }
 
 #[must_use]
-pub fn artwork_cache_plan(banner_paths: &[PathBuf], cdtitle_paths: &[PathBuf]) -> ArtworkCachePlan {
-    let banner_opts = banner_cache_options();
-    let cdtitle_opts = cdtitle_cache_options();
+pub fn artwork_cache_plan(
+    banner_paths: &[PathBuf],
+    cdtitle_paths: &[PathBuf],
+    banner_opts: dynamic::BannerCacheOptions,
+    cdtitle_opts: dynamic::BannerCacheOptions,
+) -> ArtworkCachePlan {
     let bcache = &crate::paths().banner_cache;
     let ccache = &crate::paths().cdtitle_cache;
     build_artwork_cache_plan(
@@ -155,6 +158,7 @@ where
         plan.jobs,
         plan.duplicate,
         "Artwork",
+        decode_artwork_source,
         progress,
     );
 }

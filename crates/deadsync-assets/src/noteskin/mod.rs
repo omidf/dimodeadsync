@@ -26,7 +26,7 @@ use deadsync_noteskin::{
     compiled as noteskin_compiled, compiler as noteskin_compiler, itg as noteskin_itg,
     script as noteskin_script,
 };
-use log::warn;
+use deadlib_log::warn;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -64,7 +64,7 @@ pub fn refresh_packs(installed: &Path) -> Result<(), String> {
     if !packs.iter().any(|pack| pack.root == installed) {
         return Err("Installed pack could not be activated: check duplicate skin IDs and the 16-skin catalog limit".into());
     }
-    log::info!("Loaded {} installed noteskin packs", packs.len());
+    deadlib_log::info!("Loaded {} installed noteskin packs", packs.len());
     *PACKS
         .get_or_init(|| RwLock::new(Arc::from([])))
         .write()
@@ -389,15 +389,14 @@ fn apply_note_animation(noteskin: &mut Noteskin, quantizations: usize) {
     if quantizations == 0 {
         return;
     }
-    let tap_animation = noteskin.note_display_metrics.part_animation[NoteAnimPart::Tap as usize];
+    let tap_animation = noteskin.note_display_metrics.part_animation(NoteAnimPart::Tap);
     let tap_translate =
-        noteskin.note_display_metrics.part_texture_translate[NoteAnimPart::Tap as usize];
+        noteskin.note_display_metrics.part_texture_translate(NoteAnimPart::Tap);
     animate_layer_groups(
         &mut noteskin.note_layers,
         quantizations,
         tap_animation,
         tap_translate,
-        noteskin.part_animation_is_beat_based[NoteAnimPart::Tap as usize],
     );
     for (note, layers) in noteskin.notes.iter_mut().zip(&noteskin.note_layers) {
         if let Some(first) = layers.first() {
@@ -405,15 +404,14 @@ fn apply_note_animation(noteskin: &mut Noteskin, quantizations: usize) {
         }
     }
 
-    let lift_animation = noteskin.note_display_metrics.part_animation[NoteAnimPart::Lift as usize];
+    let lift_animation = noteskin.note_display_metrics.part_animation(NoteAnimPart::Lift);
     let lift_translate =
-        noteskin.note_display_metrics.part_texture_translate[NoteAnimPart::Lift as usize];
+        noteskin.note_display_metrics.part_texture_translate(NoteAnimPart::Lift);
     animate_layer_groups(
         &mut noteskin.lift_note_layers,
         quantizations,
         lift_animation,
         lift_translate,
-        noteskin.part_animation_is_beat_based[NoteAnimPart::Lift as usize],
     );
 }
 
@@ -422,7 +420,6 @@ fn animate_layer_groups(
     quantizations: usize,
     animation: NotePartAnimation,
     translate: NotePartTextureTranslate,
-    beat_based: bool,
 ) {
     for group in groups.chunks_exact_mut(quantizations) {
         // Atlas skins share one layer set across quants; Var("Color") skins
@@ -431,9 +428,12 @@ fn animate_layer_groups(
             let (layers, rest) = shared.split_first_mut().expect("nonempty layer group");
             let mut changed = false;
             for index in 0..layers.len() {
-                if let Some(source) =
-                    itg_note_animation_source(&layers[index], animation, translate, beat_based)
-                {
+                if let Some(source) = itg_note_animation_source(
+                    &layers[index],
+                    animation,
+                    translate,
+                    animation.beat_based,
+                ) {
                     // Keep no-op groups intact and copy shared slots only when
                     // their source changes. Unique color variants stay in place.
                     Arc::make_mut(layers)[index].source = source;
@@ -1099,17 +1099,17 @@ mod tests {
         let root = temp_noteskin_root("sprite-cutout");
         let art = root.join("Arrow Art");
         fs::create_dir_all(&art).unwrap();
-        let mut mask = image::RgbaImage::from_pixel(16, 8, image::Rgba([255; 4]));
+        let mut mask = deadlib_image::RgbaImage::from_pixel(16, 8, deadlib_image::Rgba([255; 4]));
         for frame in 0..2 {
             for y in 2..6 {
                 for x in 2..6 {
-                    mask.put_pixel(frame * 8 + x, y, image::Rgba([255, 255, 255, 0]));
+                    mask.put_pixel(frame * 8 + x, y, deadlib_image::Rgba([255, 255, 255, 0]));
                 }
             }
             // Alpha=1 still writes depth in ITG; it must punch a hole in the fill.
-            mask.put_pixel(frame * 8 + 3, 3, image::Rgba([255, 255, 255, 1]));
+            mask.put_pixel(frame * 8 + 3, 3, deadlib_image::Rgba([255, 255, 255, 1]));
         }
-        mask.save(art.join("mask 2x1.png")).unwrap();
+        deadlib_image_io::save_png(&art.join("mask 2x1.png"), &mask).unwrap();
         for name in ["fill", "gloss", "frame"] {
             image::RgbaImage::from_pixel(16, 8, image::Rgba([128; 4]))
                 .save(art.join(format!("{name} 2x1.png")))
@@ -1874,7 +1874,7 @@ Bones: 0
             .unwrap();
             for col in 0..4 {
                 let mine = &skin.mine_layers[col][0];
-                assert_eq!(mine.model_texture_states.len(), 3);
+                assert_eq!(mine.model_texture_states().len(), 3);
                 assert_eq!(mine.model_texture_keys.len(), 3);
                 assert_eq!(mine.logical_size(), [64.0; 2]);
 
@@ -3040,6 +3040,12 @@ Bones: 0
             model_layers.len() >= 2,
             "expected cel tap note model to expose multiple material layers; got {}",
             model_layers.len()
+        );
+        assert!(
+            model_layers.iter().all(|slot| {
+                deadsync_noteskin::NoteskinSlot::fixed_model_draw(*slot).is_some()
+            }),
+            "cel tap models can retain their pose while their textures animate"
         );
         let textures = model_layers
             .iter()
@@ -4333,7 +4339,7 @@ return t
         let default_ns = load_itg_skin(&style, "default")
             .expect("dance/default should load from assets/noteskins");
         let default_tap =
-            default_ns.note_display_metrics.part_texture_translate[NoteAnimPart::Tap as usize];
+            default_ns.note_display_metrics.part_texture_translate(NoteAnimPart::Tap);
         assert_eq!(default_tap.note_color_count, 8);
         assert_eq!(default_tap.note_color_type, NoteColorType::Denominator);
         assert!((default_tap.note_color_spacing[1] - 0.125).abs() <= 1e-6);
@@ -4344,7 +4350,7 @@ return t
         let cel_ns =
             load_itg_skin(&style, "cel").expect("dance/cel should load from assets/noteskins");
         let cel_roll_head =
-            cel_ns.note_display_metrics.part_texture_translate[NoteAnimPart::RollHead as usize];
+            cel_ns.note_display_metrics.part_texture_translate(NoteAnimPart::RollHead);
         assert_eq!(cel_roll_head.note_color_count, 8);
         assert_eq!(cel_roll_head.note_color_type, NoteColorType::Denominator);
         assert!((cel_roll_head.note_color_spacing[0] - 0.03125).abs() <= 1e-6);
@@ -4437,19 +4443,19 @@ return t
         );
         assert!((ns.note_display_metrics.hold_let_go_gray_percent - 0.33).abs() <= 1e-6);
         assert!(
-            (ns.note_display_metrics.part_animation[NoteAnimPart::HoldBody as usize].length - 4.0)
+            (ns.note_display_metrics.part_animation(NoteAnimPart::HoldBody).length - 4.0)
                 .abs()
                 <= 1e-6
         );
         // ITG NoteDisplay uses NotePart_HoldBody for both holds and rolls.
         assert!(
-            (ns.note_display_metrics.part_animation[NoteAnimPart::RollBody as usize].length - 4.0)
+            (ns.note_display_metrics.part_animation(NoteAnimPart::RollBody).length - 4.0)
                 .abs()
                 <= 1e-6
         );
         assert!(
-            !ns.note_display_metrics.part_animation[NoteAnimPart::HoldBody as usize].vivid
-                && !ns.note_display_metrics.part_animation[NoteAnimPart::RollBody as usize].vivid
+            !ns.note_display_metrics.part_animation(NoteAnimPart::HoldBody).vivid
+                && !ns.note_display_metrics.part_animation(NoteAnimPart::RollBody).vivid
         );
     }
 
@@ -5517,11 +5523,11 @@ return skin
         };
         let ns = load_itg_skin(&style, "cel").expect("dance/cel should load from assets/noteskins");
         assert!(
-            ns.part_animation_is_beat_based[NoteAnimPart::Mine as usize],
+            ns.note_display_metrics.part_animation(NoteAnimPart::Mine).beat_based,
             "cel metrics use beat-based noteskin animation"
         );
         assert!(
-            (ns.note_display_metrics.part_animation[NoteAnimPart::Mine as usize].length - 1.0)
+            (ns.note_display_metrics.part_animation(NoteAnimPart::Mine).length - 1.0)
                 .abs()
                 <= f32::EPSILON,
             "cel tap mine animation length should be 1 beat"
@@ -5573,6 +5579,7 @@ return skin
             mine.model_auto_rot_z_keys.len() >= 2,
             "cel mine should expose at least two auto-rotation keys"
         );
+        assert!(deadsync_noteskin::NoteskinSlot::fixed_model_draw(mine).is_none());
         let rot_0 = mine.model_draw_at(0.0, 0.0).rot[2];
         let rot_1 = mine.model_draw_at(1.0, 0.0).rot[2];
         let delta = (rot_1 - rot_0 + 540.0).rem_euclid(360.0) - 180.0;

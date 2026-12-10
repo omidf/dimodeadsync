@@ -1,13 +1,16 @@
 //! Optional noteskin packs and per-player asset selections.
 
 use crate::itg::{IniData, NoteskinData, load_noteskin_data_cached};
-use serde::{Deserialize, Serialize};
+use deadlib_hash::Xxh64;
+use deadlib_serialize::json;
+
+mod wire;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::hash::Hasher;
 use std::path::{Component, Path, PathBuf};
-use twox_hash::XxHash64;
+pub use wire::{Choice, FileSwap, Manifest, MetricSwap, Skin};
 
 /// Customizable visual parts, in menu order.
 pub const SLOTS: [&str; 11] = [
@@ -29,57 +32,6 @@ const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SKINS: usize = 16;
 const MAX_CHOICES: usize = 1024;
 
-/// A versioned, self-described collection of customizable noteskins.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    pub schema: u32,
-    pub id: String,
-    pub version: String,
-    pub source: String,
-    pub skins: Vec<Skin>,
-}
-
-/// A base noteskin with named choices and a compact preview atlas.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Skin {
-    pub id: String,
-    pub base: String,
-    pub preview: String,
-    pub options: Vec<Choice>,
-}
-
-/// One replacement set for one visual part.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Choice {
-    pub slot: String,
-    pub id: String,
-    pub label: String,
-    pub cell: u16,
-    pub files: Vec<FileSwap>,
-    #[serde(default)]
-    pub metrics: Vec<MetricSwap>,
-}
-
-/// A base-relative filename replaced by a pack-relative source file.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileSwap {
-    pub target: String,
-    pub source: String,
-}
-
-/// A metric applied before noteskin compilation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MetricSwap {
-    pub section: String,
-    pub key: String,
-    pub value: String,
-}
-
 /// A validated pack installed outside the eager noteskin texture scan.
 #[derive(Clone, Debug)]
 pub struct InstalledPack {
@@ -99,7 +51,7 @@ pub struct Selection {
 #[derive(Debug)]
 pub enum Error {
     Io(std::io::Error),
-    Json(serde_json::Error),
+    Json(json::DecodeError),
     Invalid(String),
 }
 
@@ -119,8 +71,8 @@ impl From<std::io::Error> for Error {
         Self::Io(value)
     }
 }
-impl From<serde_json::Error> for Error {
-    fn from(value: serde_json::Error) -> Self {
+impl From<json::DecodeError> for Error {
+    fn from(value: json::DecodeError) -> Self {
         Self::Json(value)
     }
 }
@@ -230,7 +182,7 @@ impl InstalledPack {
             return Err(Error::Invalid("noteskin manifest exceeds 4 MiB".into()));
         }
         let bytes = fs::read(path)?;
-        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        let manifest: Manifest = json::decode_slice(&bytes)?;
         if manifest.schema != 1
             || !valid_id(&manifest.id)
             || manifest.version.is_empty()
@@ -255,7 +207,7 @@ impl InstalledPack {
                 )));
             }
             let preview = checked_path_with_root(root, &skin.preview, Some(&canonical_root))?;
-            if image::image_dimensions(preview).map_err(|e| Error::Invalid(e.to_string()))?
+            if deadlib_image_io::dimensions(&preview).map_err(|e| Error::Invalid(e.to_string()))?
                 != (2048, 2048)
             {
                 return Err(Error::Invalid(
@@ -265,7 +217,7 @@ impl InstalledPack {
             validate_choices(&canonical_root, &base, skin)?;
         }
         let root = canonical_root;
-        let mut hash = XxHash64::default();
+        let mut hash = Xxh64::default();
         hash.write(&bytes);
         hash.write(root.to_string_lossy().as_bytes());
         Ok(Self {
@@ -291,23 +243,33 @@ impl InstalledPack {
         selection: &Selection,
         mut include: impl FnMut(&str, &str) -> bool,
     ) -> String {
-        use std::fmt::Write;
-
-        let mut hash = XxHash64::default();
+        let mut hash = Xxh64::default();
         hash.write(self.fingerprint.as_bytes());
         hash.write(selection.skin.as_bytes());
         let mut separator = b'?';
         for (slot, id) in &selection.options {
             if include(slot, id) {
-                hash.write(&[separator]);
+                hash.write_u8(separator);
                 hash.write(slot.as_bytes());
-                hash.write(b"=");
+                hash.write_u8(b'=');
                 hash.write(id.as_bytes());
                 separator = b'&';
             }
         }
-        let mut key = String::with_capacity(selection.skin.len() + 17);
-        write!(key, "{}-{:016x}", selection.skin, hash.finish()).expect("writing to a String");
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut suffix = *b"-0000000000000000";
+        for (pair, byte) in suffix[1..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(hash.finish().to_be_bytes())
+        {
+            *pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]];
+        }
+        let mut key = String::with_capacity(selection.skin.len() + suffix.len());
+        key.push_str(&selection.skin);
+        // SAFETY: The suffix contains only the hyphen and ASCII hex digits.
+        key.push_str(unsafe { str::from_utf8_unchecked(&suffix) });
         key
     }
 
@@ -454,7 +416,7 @@ pub fn discover(roots: &[PathBuf]) -> Vec<InstalledPack> {
             }
             match InstalledPack::load(&dir) {
                 Ok(pack) if seen.len() + pack.manifest.skins.len() > MAX_SKINS => {
-                    log::warn!(
+                    deadlib_log::warn!(
                         "Skipping noteskin pack beyond the preview budget: {}",
                         dir.display()
                     );
@@ -469,11 +431,11 @@ pub fn discover(roots: &[PathBuf]) -> Vec<InstalledPack> {
                     seen.extend(pack.manifest.skins.iter().map(|skin| skin.id.clone()));
                     found.push(pack);
                 }
-                Ok(_) => log::warn!(
+                Ok(_) => deadlib_log::warn!(
                     "Skipping noteskin pack with duplicate skin IDs: {}",
                     dir.display()
                 ),
-                Err(error) => log::warn!("Cannot load noteskin pack {}: {error}", dir.display()),
+                Err(error) => deadlib_log::warn!("Cannot load noteskin pack {}: {error}", dir.display()),
             }
         }
     }

@@ -3,8 +3,8 @@
 //! Applications install their logical bounds and surface dimensions independently.
 //! Until configured, the current bounds span -1 to 1 and the pixel size is zero.
 
-use glam::Mat4 as Matrix4;
-use glam::Vec3;
+use deadlib_math::Mat4 as Matrix4;
+use deadlib_math::Vec3;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -37,7 +37,7 @@ impl Metrics {
     /// Bounds must be finite, with positive width and height.
     #[must_use]
     pub fn projection(self) -> Matrix4 {
-        glam::camera::rh::proj::opengl::orthographic(
+        deadlib_math::Mat4::orthographic_rh_gl(
             self.left,
             self.right,
             self.bottom,
@@ -46,6 +46,69 @@ impl Metrics {
             1.0,
         )
     }
+}
+
+/// Perspective for a top-left layout plane. Objects at Z=0 keep their layout
+/// positions, and positive Z moves toward the eye. The field of view is horizontal.
+#[must_use]
+pub fn menu_perspective(
+    [width, height]: [f32; 2],
+    [vanish_x, vanish_y]: [f32; 2],
+    horizontal_fov_deg: f32,
+) -> Option<(Matrix4, Matrix4)> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let half_w = 0.5 * width;
+    let half_h = 0.5 * height;
+    let tan_theta = (0.5 * horizontal_fov_deg).to_radians().tan();
+    if !tan_theta.is_finite() || tan_theta.abs() < 1e-6 {
+        return None;
+    }
+    let dist = half_w / tan_theta;
+    if !dist.is_finite() || dist <= 0.0 {
+        return None;
+    }
+
+    let reverse_viewport = |at: f32, size: f32| {
+        if size < 1e-6 {
+            0.0
+        } else {
+            (at / size).mul_add(-size, size)
+        }
+    };
+    let vp_x = reverse_viewport(vanish_x, width) - half_w;
+    let vp_y = reverse_viewport(vanish_y, height) - half_h;
+    let left = (vp_x - half_w) / dist;
+    let right = (vp_x + half_w) / dist;
+    let bottom = (vp_y + half_h) / dist;
+    let top = (vp_y - half_h) / dist;
+    let near = 1.0_f32;
+    let far = dist + 1000.0_f32;
+    let projection = Matrix4::from_cols_array(&[
+        2.0 * near / (right - left),
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        2.0 * near / (top - bottom),
+        0.0,
+        0.0,
+        (right + left) / (right - left),
+        (top + bottom) / (top - bottom),
+        -(far + near) / (far - near),
+        -1.0,
+        0.0,
+        0.0,
+        -2.0 * far * near / (far - near),
+        0.0,
+    ]);
+    let eye = Vec3::new(-vp_x + half_w, -vp_y + half_h, dist);
+    let at = Vec3::new(eye.x, eye.y, 0.0);
+    Some((
+        projection,
+        deadlib_math::Mat4::look_at_rh(eye, at, Vec3::Y),
+    ))
 }
 
 // Logical bounds and surface pixels are independent, caller-owned choices.
@@ -58,6 +121,28 @@ thread_local! {
 #[inline(always)]
 pub fn set_current_metrics(m: Metrics) {
     CURRENT_METRICS.with(|c| c.set(m));
+}
+
+/// Returns the exact logical bounds installed on the calling thread.
+#[inline(always)]
+#[must_use]
+pub fn current_metrics() -> Metrics {
+    CURRENT_METRICS.with(Cell::get)
+}
+
+/// Runs a presentation operation in temporary logical bounds, restoring the
+/// calling thread's exact previous bounds on return or unwind. Surface pixels
+/// and overscan remain independent of this logical camera scope.
+pub fn with_current_metrics<R>(metrics: Metrics, operation: impl FnOnce() -> R) -> R {
+    struct Restore(Metrics);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_current_metrics(self.0);
+        }
+    }
+    let previous = CURRENT_METRICS.with(|current| current.replace(metrics));
+    let _restore = Restore(previous);
+    operation()
 }
 
 /// Updates surface pixels without changing the current logical bounds.
@@ -226,6 +311,37 @@ pub fn widescale(n43: f32, n169: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_metrics_restore_exact_bounds_after_nested_return_and_unwind() {
+        fn bits(m: Metrics) -> [u32; 4] {
+            [m.left, m.right, m.top, m.bottom].map(f32::to_bits)
+        }
+        let original = Metrics {
+            left: -123.5,
+            right: 730.5,
+            top: 208.25,
+            bottom: -271.75,
+        };
+        let target = Metrics::centered(8.0, 6.0);
+        let pixels = current_window_px();
+        with_current_metrics(original, || {
+            let value = with_current_metrics(target, || {
+                assert_eq!(bits(current_metrics()), bits(target));
+                let panic = std::panic::catch_unwind(|| {
+                    with_current_metrics(Metrics::centered(3.0, 2.0), || {
+                        panic!("render callback failed");
+                    });
+                });
+                assert!(panic.is_err());
+                assert_eq!(bits(current_metrics()), bits(target));
+                assert_eq!(current_window_px(), pixels);
+                42
+            });
+            assert_eq!(value, 42);
+            assert_eq!(bits(current_metrics()), bits(original));
+        });
+    }
 
     #[test]
     fn centering_matrix_zero_is_identity() {

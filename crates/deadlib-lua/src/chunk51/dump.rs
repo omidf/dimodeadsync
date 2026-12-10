@@ -3,7 +3,7 @@ use super::Wire;
 use crate::memory::fallible::{self, SliceExt, VecExt};
 use crate::{
     Error, ErrorKind,
-    bytecode::{Constant, ProgramData, Prototype},
+    bytecode::{Constant, ProgramOwner, Prototype},
 };
 
 mod jumps;
@@ -32,6 +32,26 @@ impl Output {
         let n = i32::try_from(n).map_err(|_| fail())?;
         self.block(&n.to_ne_bytes())?;
         Ok(())
+    }
+    fn words(&mut self, mut words: &[u32]) -> Result<(), Error> {
+        self.integer(words.len())?;
+        while let Some((&first, tail)) = words.split_first() {
+            self.bytes.try_extend_from_slice(&first.to_ne_bytes())?;
+            let start = self.bytes.len();
+            // Fill the space already reserved so growth occurs at the same word.
+            let room = (self.bytes.capacity() - start) / 4;
+            let (batch, remaining) = tail.split_at(tail.len().min(room));
+            if !batch.is_empty() {
+                let end = start + batch.len() * 4;
+                self.bytes.resize(end, 0);
+                let (out, _) = self.bytes[start..end].as_chunks_mut::<4>();
+                for (out, &word) in out.iter_mut().zip(batch) {
+                    *out = word.to_ne_bytes();
+                }
+            }
+            words = remaining;
+        }
+        self.end()
     }
     fn string(&mut self, value: Option<&[u8]>) -> Result<(), Error> {
         self.block(&value.map_or(0, |s| s.len() + 1).to_ne_bytes())?;
@@ -72,17 +92,17 @@ enum Task<'a> {
     Debug(&'a Prototype, Body<'a>),
 }
 
-pub(crate) fn dump(data: &ProgramData, entry: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn dump(data: &ProgramOwner, entry: usize) -> Result<Vec<u8>, Error> {
     Ok(serialize(data, entry, false)?.bytes)
 }
 pub(crate) fn dump_blocks(
-    data: &ProgramData,
+    data: &ProgramOwner,
     entry: usize,
 ) -> Result<(Vec<u8>, Vec<usize>), Error> {
     let output = serialize(data, entry, true)?;
     Ok((output.bytes, output.ends.unwrap()))
 }
-fn serialize(data: &ProgramData, entry: usize, blocks: bool) -> Result<Output, Error> {
+fn serialize(data: &ProgramOwner, entry: usize, blocks: bool) -> Result<Output, Error> {
     let mut output = Output {
         bytes: fallible::with_capacity(256)?,
         ends: blocks.then(Vec::new),
@@ -106,7 +126,7 @@ fn serialize(data: &ProgramData, entry: usize, blocks: bool) -> Result<Output, E
                 } else {
                     Some(source)
                 })?;
-                for line in p.debug.defined {
+                for line in p.defined {
                     output.block(&line.to_ne_bytes())?;
                 }
                 let (stack, vararg, constants) = match &body {
@@ -118,19 +138,15 @@ fn serialize(data: &ProgramData, entry: usize, blocks: bool) -> Result<Output, E
                     Body::Source(lowered) => (
                         lowered.stack,
                         (u8::from(p.vararg) * 2) | (u8::from(p.compat_arg) * 5),
-                        p.constants.len(),
+                        p.constants().len(),
                     ),
                 };
                 for flag in [p.upvalues.len() as u8, p.params as u8, vararg, stack] {
                     output.block(&[flag])?;
                 }
-                output.integer(body.code().len())?;
-                for word in body.code() {
-                    output.bytes.try_extend_from_slice(&word.to_ne_bytes())?;
-                }
-                output.end()?;
+                output.words(body.code())?;
                 output.integer(constants)?;
-                for k in &p.constants[..constants] {
+                for k in &p.constants()[..constants] {
                     match k {
                         Constant::Nil => output.block(&[0])?,
                         Constant::Boolean(b) => {
@@ -141,9 +157,14 @@ fn serialize(data: &ProgramData, entry: usize, blocks: bool) -> Result<Output, E
                             output.block(&[3])?;
                             output.block(&n.to_ne_bytes())?;
                         }
-                        Constant::String(s) => {
+                        Constant::String(_)
+                        | Constant::PooledString { .. }
+                        | Constant::SharedString(_) => {
                             output.block(&[4])?;
-                            output.string(Some(s))?;
+                            let bytes = k
+                                .string(p.constant_strings())
+                                .expect("verified constant string");
+                            output.string(Some(bytes))?;
                         }
                     }
                 }
@@ -158,21 +179,17 @@ fn serialize(data: &ProgramData, entry: usize, blocks: bool) -> Result<Output, E
                 )?;
             }
             Task::Debug(p, body) => {
-                output.integer(body.lines().len())?;
-                for line in body.lines() {
-                    output.bytes.try_extend_from_slice(&line.to_ne_bytes())?;
-                }
-                output.end()?;
+                output.words(body.lines())?;
                 let remapped = match &body {
                     Body::Source(lowered) => lowered.locals.as_deref(),
                     _ => None,
                 };
-                let count = remapped.map_or(p.debug.locals.len(), <[_]>::len);
+                let count = remapped.map_or(p.debug.locals().len(), <[_]>::len);
                 output.integer(count)?;
                 for index in 0..count {
                     let local =
-                        &p.debug.locals[remapped.map_or(index, |ranges| ranges[index].index)];
-                    output.string(Some(&local.name))?;
+                        &p.debug.locals()[remapped.map_or(index, |ranges| ranges[index].index)];
+                    output.string(Some(p.debug.name(&local.name)))?;
                     let bounds = match (&body, remapped) {
                         (Body::Native(wire), _) => wire.locals[index],
                         (Body::Source(_), Some(ranges)) => [ranges[index].start, ranges[index].end],
@@ -187,11 +204,11 @@ fn serialize(data: &ProgramData, entry: usize, blocks: bool) -> Result<Output, E
                 }
                 let count = match &body {
                     Body::Native(wire) => wire.names,
-                    Body::Source(_) => p.debug.upvalues.len(),
+                    Body::Source(_) => p.debug.upvalues().len(),
                 };
                 output.integer(count)?;
-                for name in &p.debug.upvalues[..count] {
-                    output.string(Some(name))?;
+                for name in &p.debug.upvalues()[..count] {
+                    output.string(Some(p.debug.name(name)))?;
                 }
             }
         }

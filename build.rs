@@ -1,4 +1,6 @@
-use fs_extra::dir::{CopyOptions, copy};
+#[path = "build_support/copy_assets.rs"]
+mod asset_copy;
+
 use std::{
     error::Error,
     fs,
@@ -15,7 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     embed_windows_icon()?;
 
     let target_dir = compute_target_dir()?;
-    copy_assets(&target_dir)?;
+    asset_copy::copy_assets(Path::new("assets"), &target_dir)?;
 
     Ok(())
 }
@@ -32,10 +34,14 @@ fn configure_windows_stack() {
     // frame, especially in debug builds. Windows binaries default to a 1 MiB
     // stack reserve, which is smaller than the reserve we effectively get on
     // Unix and can overflow while entering gameplay through a window callback.
-    match target_env.as_str() {
-        "msvc" => println!("cargo:rustc-link-arg-bins=/STACK:{STACK_RESERVE_BYTES}"),
-        "gnu" => println!("cargo:rustc-link-arg-bins=-Wl,--stack,{STACK_RESERVE_BYTES}"),
-        _ => println!("cargo:rustc-link-arg-bins=/STACK:{STACK_RESERVE_BYTES}"),
+    // The custom full-song replay tests construct the same gameplay state on
+    // their main thread, so they need the same reserve as the game binary.
+    let argument = match target_env.as_str() {
+        "gnu" => format!("-Wl,--stack,{STACK_RESERVE_BYTES}"),
+        _ => format!("/STACK:{STACK_RESERVE_BYTES}"),
+    };
+    for target in ["bins", "tests"] {
+        println!("cargo:rustc-link-arg-{target}={argument}");
     }
 }
 
@@ -65,10 +71,17 @@ fn compute_target_dir() -> Result<PathBuf, Box<dyn Error>> {
     // custom profiles. A profile like `[profile.local] inherits = "release"`
     // builds into `target/local/` but reports PROFILE=release, so deriving from
     // OUT_DIR keeps copied assets with the binary that will run.
-    if let Ok(out_dir) = std::env::var("OUT_DIR")
-        && let Some(profile_dir) = PathBuf::from(out_dir).ancestors().nth(3)
-    {
-        return Ok(profile_dir.to_path_buf());
+    if let Some(out_dir) = std::env::var_os("OUT_DIR") {
+        // Cargo can place a package directory between build/ and the unit
+        // hash. The profile directory is the parent of build/ in either layout.
+        let out_dir = PathBuf::from(out_dir);
+        if let Some(profile_dir) = out_dir
+            .ancestors()
+            .find(|path| path.file_name().is_some_and(|name| name == "build"))
+            .and_then(Path::parent)
+        {
+            return Ok(profile_dir.to_path_buf());
+        }
     }
 
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
@@ -76,15 +89,6 @@ fn compute_target_dir() -> Result<PathBuf, Box<dyn Error>> {
     let base = std::env::var("CARGO_TARGET_DIR")
         .map_or_else(|_| manifest_dir.join("target"), PathBuf::from);
     Ok(base.join(profile))
-}
-
-fn copy_assets(target_dir: &Path) -> Result<(), Box<dyn Error>> {
-    if fs::metadata("assets").is_ok() {
-        let mut options = CopyOptions::new();
-        options.overwrite = true;
-        copy("assets", target_dir, &options)?;
-    }
-    Ok(())
 }
 
 fn emit_build_info() {

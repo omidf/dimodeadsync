@@ -2,13 +2,22 @@ use crate::act;
 use crate::fonts::machine_font_key;
 use crate::i18n;
 use crate::i18n::{tr, tr_fmt};
-use deadlib_assets::AssetManager;
+use deadlib_assets::AssetView;
+pub use deadsync_gameplay::music_wheel::MusicWheelEntry;
+use deadsync_gameplay::music_wheel::{RandomSongPool, WheelRandomAction, wheel_entry_index};
 use deadsync_config::null_or_die::GraphOrigin;
 use deadsync_config::theme::{
     BreakdownStyle, NewPackMode, SelectMusicPatternInfoMode, SelectMusicSeriesSource,
     SelectMusicSort, SyncGraphMode,
 };
+use deadsync_core::input::MAX_PLAYERS;
 use deadsync_theme::FontRole;
+use deadsync_theme::select_music::{
+    SELECT_MUSIC_DIFFICULTY_ROWS, SELECT_MUSIC_WHEEL_ROWS, SelectMusicDifficultyRow,
+    SelectMusicPlayerView, SelectMusicPrompt, SelectMusicSongView, SelectMusicView,
+    SelectMusicWheelAction, SelectMusicWheelRow,
+};
+use deadsync_theme::views::ScoreboxSideView;
 use null_or_die::GraphOrientation;
 
 use crate::color;
@@ -27,12 +36,11 @@ use crate::screens::{DensityGraphSlot, DensityGraphSource, Screen, input as scre
 use crate::views::{
     MUSIC_WHEEL_SLOT_COUNT, MusicWheelRankSource, MusicWheelRuntimeRequest, MusicWheelRuntimeView,
     MusicWheelSideRuntimeRequest, MusicWheelSlotRuntimeRequest, ProfilePickerView,
-    ScoreboxSideView, SelectMusicDownloadView, SelectMusicHistorySideView, SelectMusicHistoryView,
+    SelectMusicDownloadView, SelectMusicHistorySideView, SelectMusicHistoryView,
     SelectMusicInitView, SelectMusicLastPlayedView, SelectMusicLeaderboardRequest,
     SelectMusicPadProfileView, SelectMusicPlaylistView, SelectMusicPolicyView,
     SelectMusicProfileView, SelectMusicRuntimeView, SelectMusicScoreboxRequest,
-    SelectMusicSessionView, SimplyLoveContentReloadEvent, SimplyLoveContentReloadPhase,
-    SimplyLoveLobbyRuntimeView,
+    SelectMusicSessionView,
 };
 use crate::{SimplyLoveEffect as ThemeEffect, SimplyLoveInputResult as ThemeInputResult};
 use deadlib_platform::input::{KeyCode, PadDir, PadEvent, RawKeyboardEvent};
@@ -47,6 +55,7 @@ use deadlib_present::space::{
     widescale,
 };
 use deadlib_render_core::{BlendMode, MeshVertex, SamplerDesc, SamplerFilter};
+use deadsync_assets::progress::{ContentReloadEvent, ContentReloadPhase};
 use deadsync_chart::song::{chart_ix_for_steps_index, format_display_bpm_range};
 use deadsync_chart::{
     ChartData, ChartDisplayBpm, STANDARD_DIFFICULTY_COUNT, STANDARD_DIFFICULTY_NAMES, SongData,
@@ -54,16 +63,21 @@ use deadsync_chart::{
 };
 use deadsync_config::theme::GameFlag;
 use deadsync_core::input::InputSource;
+use deadsync_gameplay::song_launch::{
+    SongLaunchPrompt, SongLaunchRequest, SongSelection, synchronize_song_charts,
+};
 use deadsync_input::{InputEvent, Keymap, VirtualAction, with_keymap};
 use deadsync_online::lobbies as lobby_data;
+use deadsync_online::lobby_selection::{self, LocalSongSelection, RemoteSelectionOutcome};
+use deadsync_online::lobby_wait::{LobbyWaitReason, LocalLobbyPlayers, SelectMusicLobbySession};
 use deadsync_profile as profile_data;
 use deadsync_profile::favorites_view::ascii_case_insensitive_cmp;
 use deadsync_profile::pad_config_sync::{AppliedPadConfig, PadConfigIntent};
+use deadsync_profile_gameplay::gameplay_play_style_from_profile;
+use deadsync_profile_gameplay::stage_charts::{SelectMusicJoinContext, select_music_join_charts};
 use deadsync_score as score_data;
 use deadsync_simfile::bpm::{BpmTimeline, beat_at_sec_from_bpms, sec_at_beat_from_bpms};
-use deadsync_simfile::playlist::{
-    normalize_song_path as normalize_lobby_song_path, song_pack_and_dir_name,
-};
+use deadsync_simfile::playlist::song_pack_and_dir_name;
 use deadsync_simfile::song_sort::{
     GroupedSongs, SongSortGroup, alpha_group_char, artist_grouped_songs, bpm_grouped_songs,
     genre_grouped_songs, length_grouped_songs, meter_grouped_songs, song_title_cmp,
@@ -72,8 +86,8 @@ use deadsync_simfile::song_sort::{
 use deadsync_simfile::sync_offset::SongOffsetSyncChange;
 use deadsync_theme::views::{AudioPlaybackView, SmxAssignmentPadView, SmxAssignmentView};
 use deadsync_theme::{AudioCut, AudioRequest};
-use log::{debug, warn};
-use rustc_hash::{FxHashMap, FxHashSet};
+use deadlib_log::{debug, warn};
+use deadlib_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -136,9 +150,6 @@ const SYNC_BEAT_RATE_MIN_ELAPSED_SECS: f32 = 0.5;
 // Cycles through AuthorCredit, Description, ChartName every 2 seconds.
 const STEP_ARTIST_CYCLE_SECONDS: f32 = 2.0;
 
-// ITGmania metric: ScreenSelectMusic ShowOptionsMessageSeconds (fallback: 1.5).
-const SHOW_OPTIONS_MESSAGE_SECONDS: f32 = 1.5;
-
 // Simply Love BGAnimations/ScreenSelectMusic background.lua white flash overlay.
 const SL_BG_FLASH_SLEEP_SECONDS: f32 = 0.6;
 const SL_BG_FLASH_FADE_SECONDS: f32 = 0.5;
@@ -162,10 +173,6 @@ const ENTERING_OPTIONS_FADE_OUT_SECONDS: f32 = 0.125;
 const ENTERING_OPTIONS_HIBERNATE_SECONDS: f32 = 0.1;
 const ENTERING_OPTIONS_FADE_IN_SECONDS: f32 = 0.125;
 const ENTERING_OPTIONS_HOLD_SECONDS: f32 = 1.0;
-const ENTERING_OPTIONS_TOTAL_SECONDS: f32 = ENTERING_OPTIONS_FADE_OUT_SECONDS
-    + ENTERING_OPTIONS_HIBERNATE_SECONDS
-    + ENTERING_OPTIONS_FADE_IN_SECONDS
-    + ENTERING_OPTIONS_HOLD_SECONDS;
 
 // Simply Love BGAnimations/ScreenSelectMusic overlay/EscapeFromEventMode.lua prompt.
 const SL_EXIT_PROMPT_BG_ALPHA: f32 = 0.925;
@@ -620,9 +627,9 @@ struct PreviewMarker {
 }
 
 #[inline(always)]
-fn sl_selection_anim_beat(entry_opt: Option<&MusicWheelEntry>, state: &State) -> f32 {
-    match entry_opt {
-        Some(MusicWheelEntry::Song(song)) => preview_song_sec(state).map_or_else(
+fn sl_selection_anim_beat(song: Option<&Arc<SongData>>, state: &State) -> f32 {
+    match song {
+        Some(song) => preview_song_sec(state).map_or_else(
             || state.session_elapsed * song.max_bpm.max(1.0) as f32 / 60.0,
             |sec| {
                 if state
@@ -645,7 +652,7 @@ fn sl_selection_anim_beat(entry_opt: Option<&MusicWheelEntry>, state: &State) ->
 /// or steady fallbacks when nothing is previewing. Used by the app to beat-lock
 /// SMX pad background animations on song select.
 pub fn selection_anim_beat(state: &State) -> f32 {
-    sl_selection_anim_beat(state.entries.get(state.selected_index), state)
+    sl_selection_anim_beat(focused_song(state), state)
 }
 
 fn prepare_scorebox_presentation(
@@ -693,7 +700,7 @@ pub fn sync_runtime_view(state: &mut State, view: SelectMusicRuntimeView) {
     }
     state.audio_playback = view.audio_playback;
     if let Some(lobby) = view.lobby {
-        state.lobby_view = lobby;
+        state.lobby_session.sync_runtime_view(lobby);
     }
     if let Some(downloads) = view.downloads {
         state.downloads = downloads;
@@ -705,7 +712,10 @@ pub fn sync_runtime_view(state: &mut State, view: SelectMusicRuntimeView) {
         requests::apply_view(state, requestline);
         rebuild_select_music_menu(state);
     }
-    if let Some(settings) = view.settings {
+    if let Some(mut settings) = view.settings {
+        // The mounted screen keeps its theme policy until the next application start.
+        settings.policy.interaction.show_random_entries =
+            state.policy.interaction.show_random_entries;
         state.arrow_bounce_offset = settings.arrow_bounce_offset;
         state.policy = settings.policy;
         pad_config::set_fsr_enabled(&mut state.pad_config_overlay, state.policy.fsr_profiles);
@@ -853,6 +863,48 @@ fn fallback_banner_key(active_color_index: i32) -> Arc<str> {
     FALLBACK_BANNER_KEYS[active_color_index.rem_euclid(12) as usize].clone()
 }
 
+/// Choose the built-in artwork when the selected wheel item has no loaded banner.
+pub fn resolve_wheel_banner(loaded: Option<Arc<str>>, had_path: bool, color_index: i32) -> Arc<str> {
+    loaded.unwrap_or_else(|| fallback_banner_key(if had_path { 0 } else { color_index }))
+}
+
+/// Install a prepared density graph at the wheel's existing refresh boundary.
+pub fn set_density_graph(
+    state: &mut State,
+    slot: DensityGraphSlot,
+    chart: Option<DensityGraphSource>,
+) {
+    let mesh = build_density_graph_mesh(chart, is_wide());
+    match slot {
+        DensityGraphSlot::SelectMusicP1 => state.current_graph_mesh = mesh,
+        DensityGraphSlot::SelectMusicP2 => state.current_graph_mesh_p2 = mesh,
+    }
+}
+
+fn build_density_graph_mesh(
+    chart_opt: Option<DensityGraphSource>,
+    wide_screen: bool,
+) -> Option<Arc<[MeshVertex]>> {
+    let graph_w = if wide_screen { 286.0 } else { 276.0 };
+    let graph_h = 64.0;
+    chart_opt.and_then(|chart| {
+        let verts = super::components::shared::density::build_density_histogram_mesh(
+            &chart.measure_nps_vec,
+            chart.max_nps,
+            &chart.measure_seconds_vec,
+            chart.first_second,
+            chart.last_second,
+            graph_w,
+            graph_h,
+            0.0,
+            graph_w,
+            None,
+            1.0,
+        );
+        (!verts.is_empty()).then(|| Arc::from(verts))
+    })
+}
+
 // Optimized formatter
 fn fmt_music_rate(rate: f32) -> Arc<str> {
     let rate = if rate.is_finite() { rate } else { 1.0 };
@@ -921,13 +973,6 @@ impl InputId {
             slot: ev.input_slot,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum OutPromptState {
-    None,
-    PressStartForOptions { elapsed: f32 },
-    EnteringOptions { elapsed: f32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1034,7 +1079,7 @@ impl ExitCodeTracker {
 }
 
 struct ReloadUiState {
-    phase: SimplyLoveContentReloadPhase,
+    phase: ContentReloadPhase,
     line2: String,
     line3: String,
     songs_done: usize,
@@ -1051,7 +1096,7 @@ struct ReloadUiState {
 impl ReloadUiState {
     fn new() -> Self {
         Self {
-            phase: SimplyLoveContentReloadPhase::Songs,
+            phase: ContentReloadPhase::Songs,
             line2: String::new(),
             line3: String::new(),
             songs_done: 0,
@@ -1066,7 +1111,7 @@ impl ReloadUiState {
         }
     }
 
-    fn set_phase(&mut self, phase: SimplyLoveContentReloadPhase) {
+    fn set_phase(&mut self, phase: ContentReloadPhase) {
         if self.phase != phase {
             self.phase = phase;
             self.phase_started_at = Instant::now();
@@ -1233,21 +1278,6 @@ const fn saved_sort(sort: WheelSortMode) -> Option<SelectMusicSort> {
     })
 }
 
-#[derive(Clone, Debug)]
-pub enum MusicWheelEntry {
-    PackHeader {
-        name: Arc<str>,
-        original_index: usize,
-        banner_path: Option<Arc<Path>>,
-        song_count: usize,
-        pack_key: Option<Arc<str>>,
-        /// Set on both a series header and its child pack headers. A series
-        /// header is distinguished by its absent `pack_key`.
-        parent_series: Option<Arc<str>>,
-    },
-    Song(Arc<SongData>),
-}
-
 enum MediaPathSource {
     SongBanner(Arc<SongData>),
     SongCdTitle(Arc<SongData>),
@@ -1262,53 +1292,6 @@ impl MediaPathSource {
             Self::SongCdTitle(song) => song.cdtitle_path.as_deref(),
             Self::Shared(path) => Some(path),
         }
-    }
-}
-
-impl MusicWheelEntry {
-    #[must_use]
-    pub fn pack_key(&self) -> Option<&str> {
-        match self {
-            Self::PackHeader {
-                pack_key: Some(key),
-                ..
-            } => Some(key.as_ref()),
-            _ => None,
-        }
-    }
-
-    /// Stable identity for an openable pack section. Real packs use their
-    /// directory group name so duplicate `DisplayTitle` values remain
-    /// distinct; virtual sort sections fall back to their visible name.
-    /// Series headers return `None` so a parent with the same name as a child
-    /// pack cannot capture pack-focus lookups.
-    #[must_use]
-    pub fn section_key(&self) -> Option<&str> {
-        match self {
-            Self::PackHeader {
-                pack_key: Some(key),
-                ..
-            } => Some(key.as_ref()),
-            Self::PackHeader {
-                name,
-                parent_series: None,
-                ..
-            } => Some(name.as_ref()),
-            Self::PackHeader { .. } | Self::Song(_) => None,
-        }
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_series_header(&self) -> bool {
-        matches!(
-            self,
-            Self::PackHeader {
-                pack_key: None,
-                parent_series: Some(_),
-                ..
-            }
-        )
     }
 }
 
@@ -1383,6 +1366,7 @@ impl FolderStatsCache {
                         pack_by_song.insert(Arc::as_ptr(song) as usize, pack_index);
                     }
                 }
+                MusicWheelEntry::Random(_) => {}
             }
         }
         let summaries = std::iter::repeat_with(FolderStatsPackSummaries::default)
@@ -1697,6 +1681,9 @@ pub struct State {
     /// Per-side online fetch timeline on the selection-animation clock.
     scorebox_fetch_phase: [crate::scorebox::ScoreboxFetchPhase; 2],
     pub wheel_offset_from_selection: f32,
+    chance_lock_velocity: Option<f32>,
+    random_song_pool: Option<RandomSongPool>,
+    portal_song: Option<Arc<SongData>>,
     pub current_banner_key: Arc<str>,
     pub current_cdtitle_key: Option<Arc<str>>,
     pub current_graph_mesh: Option<Arc<[MeshVertex]>>,
@@ -1711,7 +1698,7 @@ pub struct State {
     step_artist_cycle_base: f32,
 
     // Internal state
-    out_prompt: OutPromptState,
+    song_launch_prompt: SongLaunchPrompt,
     exit_prompt: ExitPromptState,
     song_delete_prompt: Option<SongDeletePromptState>,
     reload_ui: Option<ReloadUiState>,
@@ -1744,7 +1731,6 @@ pub struct State {
     profile_picker: ProfilePickerView,
     profile_switch_overlay: Option<profile_boxes::State>,
     profile_switch_overlay_is_late_join: bool,
-    pending_replay: Option<select_music_menu::ReplayStartPayload>,
     select_music_menu: select_music_menu::State,
     leaderboard: select_music_menu::LeaderboardOverlayState,
     downloads_overlay: select_music_menu::DownloadsOverlayState,
@@ -1759,6 +1745,7 @@ pub struct State {
     /// throughput, and allocation churn. Worst-case cached-sort switching work
     /// is the subsequent bounded visible-list rebuild.
     all_entries: Arc<[MusicWheelEntry]>,
+    wheel_sections: WheelSectionIndex,
     series_entries: Arc<[MusicWheelEntry]>,
     group_entries: Arc<[MusicWheelEntry]>,
     folder_stats: FolderStatsCache,
@@ -1853,7 +1840,7 @@ pub struct State {
     currently_playing_preview_start_sec: Option<f32>,
     currently_playing_preview_length_sec: Option<f32>,
     audio_playback: AudioPlaybackView,
-    lobby_view: SimplyLoveLobbyRuntimeView,
+    lobby_session: SelectMusicLobbySession,
     lobby_hud_cache: RefCell<lobby_hud::LobbyHudCache>,
     arrow_bounce_offset: f32,
     policy: SelectMusicPolicyView,
@@ -1881,18 +1868,8 @@ pub struct State {
     music_wheel_moved: bool,
     prev_selected_index: usize,
     time_since_selection_change: f32,
-    lobby_last_joined_code: Option<String>,
-    /// Main-thread, screen-lifetime, single-entry identity for the last remote
-    /// selection applied to the wheel. Stable hits only compare borrowed text;
-    /// replacement allocates at most the three identity strings below.
-    lobby_last_applied_remote_song: Option<LobbySongKey>,
-    /// One failed remote identity plus the wheel generation it searched. A miss
-    /// performs no work until content replacement can change the lookup result.
-    lobby_last_failed_remote_song: Option<FailedLobbySong>,
     lobby_notice_text: Option<String>,
     lobby_notice_time_left: f32,
-    lobby_disconnect_hold_p1: Option<Instant>,
-    lobby_disconnect_hold_p2: Option<Instant>,
 
     // Caches to avoid O(N) ops in hot paths
     cached_song: Option<Arc<SongData>>,
@@ -2076,34 +2053,6 @@ pub fn is_difficulty_playable(
     song.has_standard_difficulty(chart_type, difficulty_index)
 }
 
-fn sync_versus_music_selection(state: &mut State, song: &SongData, chart_type: &str) {
-    let p1_changed = state.cached_steps_index_p1 != state.selected_steps_index;
-    let p2_changed = state.cached_steps_index_p2 != state.p2_selected_steps_index;
-    if !p1_changed && !p2_changed {
-        return;
-    }
-
-    let p1_music = song.chart_music_path(chart_type, state.selected_steps_index);
-    let p2_music = song.chart_music_path(chart_type, state.p2_selected_steps_index);
-    // Partner styles play one chart, so both sides always follow one selection.
-    let partner = state.session.play_style.is_couple() || state.session.play_style.is_routine();
-    if p1_music == p2_music && !partner {
-        return;
-    }
-
-    if p2_changed {
-        state.selected_steps_index = state.p2_selected_steps_index;
-        if state.selected_steps_index < STANDARD_DIFFICULTY_COUNT {
-            state.preferred_difficulty_index = state.selected_steps_index;
-        }
-    } else {
-        state.p2_selected_steps_index = state.selected_steps_index;
-        if state.p2_selected_steps_index < STANDARD_DIFFICULTY_COUNT {
-            state.p2_preferred_difficulty_index = state.p2_selected_steps_index;
-        }
-    }
-}
-
 fn ensure_chart_cache_for_song(
     state: &mut State,
     song: &Arc<SongData>,
@@ -2111,7 +2060,15 @@ fn ensure_chart_cache_for_song(
     is_versus: bool,
 ) {
     if is_versus {
-        sync_versus_music_selection(state, song.as_ref(), chart_type);
+        let (steps, preferred) = synchronize_song_charts(
+            song,
+            gameplay_play_style_from_profile(state.session.play_style),
+            Some([state.cached_steps_index_p1, state.cached_steps_index_p2]),
+            [state.selected_steps_index, state.p2_selected_steps_index],
+            [state.preferred_difficulty_index, state.p2_preferred_difficulty_index],
+        );
+        [state.selected_steps_index, state.p2_selected_steps_index] = steps;
+        [state.preferred_difficulty_index, state.p2_preferred_difficulty_index] = preferred;
     }
 
     let song_changed = state
@@ -2214,20 +2171,63 @@ fn apply_initial_steps_for_song(
     false
 }
 
-/// Resolve both player slots to real charts without changing their preferences.
-pub fn select_preferred_steps(state: &mut State) {
-    let Some(MusicWheelEntry::Song(song)) = state.entries.get(state.selected_index).cloned() else {
-        return;
+/// Apply loaded preferences to changed wheel slots, retaining unchanged charts.
+/// The primary slot belongs to the active side in singles and P1 in versus.
+pub fn apply_profile_preferences(state: &mut State, preferred_difficulties: [Option<usize>; 2]) {
+    let song = match state.entries.get(state.selected_index) {
+        Some(MusicWheelEntry::Song(song)) => Some(song.clone()),
+        _ => None,
     };
     let chart_type = state.session.play_style.chart_type();
-    apply_initial_steps_for_song(state, song.as_ref(), chart_type, None);
+    if let Some(preferred) = preferred_difficulties[0] {
+        state.preferred_difficulty_index = preferred;
+        state.selected_steps_index = song
+            .as_ref()
+            .and_then(|song| song.best_steps_index(chart_type, preferred))
+            .unwrap_or(preferred);
+    }
+    if let Some(preferred) = preferred_difficulties[1] {
+        state.p2_preferred_difficulty_index = preferred;
+        state.p2_selected_steps_index = song
+            .as_ref()
+            .and_then(|song| song.best_steps_index(chart_type, preferred))
+            .unwrap_or(preferred);
+    }
+    trigger_immediate_refresh(state);
+    prime_displayed_chart_data(state);
 }
 
-fn meter_steps_index(song: &SongData, chart_type: &str, meter: u32) -> Option<usize> {
-    (0..song.steps_len(chart_type)).rev().find(|&index| {
-        song.chart_for_steps_index(chart_type, index)
-            .is_some_and(|chart| chart.meter == meter)
-    })
+/// ITGmania's PlayerJoined selects the first playable chart for the new player.
+pub fn apply_player_join(
+    state: &mut State,
+    session: SelectMusicSessionView,
+    join_side: profile_data::PlayerSide,
+    preferred_difficulties: [usize; 2],
+) {
+    let song = match state.entries.get(state.selected_index) {
+        Some(MusicWheelEntry::Song(song)) => Some(song.as_ref()),
+        _ => None,
+    };
+    let plan = select_music_join_charts(
+        SelectMusicJoinContext {
+            active_side: session.player_side,
+            join_side,
+            selected_steps: state.selected_steps_index,
+            preferred_difficulty: state.preferred_difficulty_index,
+            p1_profile_preferred: preferred_difficulties[0],
+            p2_profile_preferred: preferred_difficulties[1],
+        },
+        song,
+        session.play_style,
+    );
+    state.session = session;
+    state.selected_steps_index = plan.selected_steps;
+    state.preferred_difficulty_index = plan.preferred_difficulty;
+    state.p2_selected_steps_index = plan.p2_selected_steps;
+    state.p2_preferred_difficulty_index = plan.p2_preferred_difficulty;
+
+    trigger_immediate_refresh(state);
+    prime_displayed_chart_data(state);
 }
 
 fn meter_sort_section_meter(sort_mode: WheelSortMode, section: Option<&str>) -> Option<u32> {
@@ -2237,53 +2237,52 @@ fn meter_sort_section_meter(sort_mode: WheelSortMode, section: Option<&str>) -> 
     section?.parse().ok()
 }
 
-fn wheel_steps_index(
-    song: &SongData,
-    chart_type: &str,
-    sort_mode: WheelSortMode,
-    section: Option<&str>,
-    preferred: usize,
-) -> Option<usize> {
-    if let Some(meter) = meter_sort_section_meter(sort_mode, section)
-        && let Some(index) = meter_steps_index(song, chart_type, meter)
-    {
-        return Some(index);
-    }
-    song.best_steps_index(chart_type, preferred)
-}
-
 fn select_wheel_steps(state: &mut State, song: &SongData) {
     let chart_type = state.session.play_style.chart_type();
-    let section = state.expanded_pack_name.as_deref();
-    if let Some(index) = wheel_steps_index(
-        song,
-        chart_type,
-        state.sort_mode,
-        section,
-        state.preferred_difficulty_index,
-    ) {
+    let section = state.expanded_pack_name.as_deref().filter(|_| {
+        !matches!(
+            state.entries.get(state.selected_index),
+            Some(MusicWheelEntry::Random(_))
+        )
+    });
+    let meter_index = meter_sort_section_meter(state.sort_mode, section)
+        .and_then(|meter| song.steps_index_for_meter(chart_type, meter));
+    if let Some(index) = meter_index
+        .or_else(|| song.best_steps_index(chart_type, state.preferred_difficulty_index))
+    {
         state.selected_steps_index = index;
     }
-    if let Some(index) = wheel_steps_index(
-        song,
-        chart_type,
-        state.sort_mode,
-        section,
-        state.p2_preferred_difficulty_index,
-    ) {
+    if let Some(index) = meter_index
+        .or_else(|| song.best_steps_index(chart_type, state.p2_preferred_difficulty_index))
+    {
         state.p2_selected_steps_index = index;
     }
 }
 
 fn rebuild_displayed_entries(state: &mut State) {
+    state.wheel_sections.sync(&state.all_entries);
     fill_displayed_entries(
         &mut state.entries,
-        &state.all_entries,
+        &state.wheel_sections,
         state.expanded_series_name.as_deref(),
         state.expanded_pack_name.as_deref(),
         state.policy.interaction.wheel_style,
         state.policy.interaction.hide_inactive_series,
     );
+    if state.policy.interaction.show_random_entries {
+        let pool = state
+            .random_song_pool
+            .get_or_insert_with(RandomSongPool::default);
+        pool.sync(&state.all_entries, state.session.play_style.chart_type());
+        if !pool.is_empty() {
+            state.entries.extend([
+                MusicWheelEntry::Random(WheelRandomAction::Reveal),
+                MusicWheelEntry::Random(WheelRandomAction::Portal),
+            ]);
+        }
+    }
+    state.chance_lock_velocity = None;
+    state.portal_song = None;
     if state.entries.is_empty() {
         state.wheel_offset_from_selection = 0.0;
     }
@@ -2296,6 +2295,35 @@ fn clear_wheel_item_bg(state: &mut State) {
     state.wheel_item_bg_layout = None;
 }
 
+/// Boundaries between contiguous song runs in the current immutable sort.
+/// Reopening a section can skip hidden runs entirely. A replacement sort
+/// rebuilds the boundaries and reuses their storage.
+#[derive(Default)]
+struct WheelSectionIndex {
+    source: Arc<[MusicWheelEntry]>,
+    boundaries: Vec<usize>,
+    has_pack_headers: bool,
+}
+
+impl WheelSectionIndex {
+    fn sync(&mut self, source: &Arc<[MusicWheelEntry]>) {
+        if Arc::ptr_eq(&self.source, source) {
+            return;
+        }
+        self.source = Arc::clone(source);
+        self.boundaries.clear();
+        self.has_pack_headers = false;
+        for (index, entry) in source.iter().enumerate() {
+            match entry {
+                MusicWheelEntry::Song(_) => continue,
+                MusicWheelEntry::PackHeader { .. } => self.has_pack_headers = true,
+                MusicWheelEntry::Random(_) => {}
+            }
+            self.boundaries.push(index);
+        }
+    }
+}
+
 #[cfg(test)]
 fn build_displayed_entries(
     all_entries: &[MusicWheelEntry],
@@ -2305,9 +2333,11 @@ fn build_displayed_entries(
     hide_inactive_series: bool,
 ) -> Vec<MusicWheelEntry> {
     let mut entries = Vec::with_capacity(all_entries.len());
+    let mut sections = WheelSectionIndex::default();
+    sections.sync(&Arc::from(all_entries));
     fill_displayed_entries(
         &mut entries,
-        all_entries,
+        &sections,
         expanded_series_name,
         expanded_pack_name,
         wheel_style,
@@ -2318,18 +2348,16 @@ fn build_displayed_entries(
 
 fn fill_displayed_entries(
     entries: &mut Vec<MusicWheelEntry>,
-    all_entries: &[MusicWheelEntry],
+    sections: &WheelSectionIndex,
     expanded_series_name: Option<&str>,
     expanded_pack_name: Option<&str>,
     wheel_style: deadsync_config::theme::SelectMusicWheelStyle,
     hide_inactive_series: bool,
 ) {
+    let all_entries = &sections.source;
     entries.clear();
     entries.reserve(all_entries.len());
-    let has_pack_headers = all_entries
-        .iter()
-        .any(|entry| matches!(entry, MusicWheelEntry::PackHeader { .. }));
-    if !has_pack_headers {
+    if !sections.has_pack_headers {
         entries.extend_from_slice(all_entries);
         return;
     }
@@ -2346,9 +2374,9 @@ fn fill_displayed_entries(
         hide_inactive_series && expanded_series_name.is_some() && expanded_pack_name.is_none();
     let show_only_active_series_header = show_only_active_pack || focus_open_series;
 
-    let mut current_pack_key: Option<&str> = None;
-    let mut current_pack_visible = false;
-    for entry in all_entries {
+    let mut show_songs = false;
+    for (boundary, &index) in sections.boundaries.iter().enumerate() {
+        let entry = &all_entries[index];
         match entry {
             MusicWheelEntry::PackHeader {
                 name,
@@ -2356,8 +2384,7 @@ fn fill_displayed_entries(
                 parent_series,
                 ..
             } if pack_key.is_none() && parent_series.is_some() => {
-                current_pack_key = None;
-                current_pack_visible = false;
+                show_songs = false;
                 if !show_only_active_series_header || expanded_series_name == Some(name.as_ref()) {
                     entries.push(entry.clone());
                 }
@@ -2369,22 +2396,27 @@ fn fill_displayed_entries(
                 ..
             } => {
                 let section_key = pack_key.as_deref().unwrap_or_else(|| name.as_ref());
-                current_pack_key = Some(section_key);
                 let parent_is_open = parent_series
                     .as_deref()
                     .is_none_or(|parent| expanded_series_name == Some(parent));
-                current_pack_visible = parent_is_open
+                let pack_visible = parent_is_open
                     && (!focus_open_series || parent_series.as_deref() == expanded_series_name)
                     && (!show_only_active_pack || expanded_pack_name == Some(section_key));
-                if current_pack_visible {
+                if pack_visible {
                     entries.push(entry.clone());
                 }
+                show_songs = pack_visible && expanded_pack_name == Some(section_key);
             }
-            MusicWheelEntry::Song(_) => {
-                if current_pack_visible && expanded_pack_name == current_pack_key {
-                    entries.push(entry.clone());
-                }
-            }
+            MusicWheelEntry::Song(_) => unreachable!("song entries are inside the indexed runs"),
+            MusicWheelEntry::Random(_) => entries.push(entry.clone()),
+        }
+        if show_songs {
+            let end = sections
+                .boundaries
+                .get(boundary + 1)
+                .copied()
+                .unwrap_or(all_entries.len());
+            entries.extend_from_slice(&all_entries[index + 1..end]);
         }
     }
 }
@@ -2395,6 +2427,61 @@ fn selected_song_arc(state: &State) -> Option<Arc<SongData>> {
         Some(MusicWheelEntry::Song(song)) => Some(song.clone()),
         _ => None,
     }
+}
+
+/// The currently playable song, including the stable preview of a Random row.
+#[must_use]
+pub fn focused_song(state: &State) -> Option<&Arc<SongData>> {
+    match state.entries.get(state.selected_index) {
+        Some(MusicWheelEntry::Song(song)) => Some(song),
+        Some(MusicWheelEntry::Random(WheelRandomAction::Portal)) => state.portal_song.as_ref(),
+        _ => None,
+    }
+}
+
+fn choose_random_song(state: &State, action: WheelRandomAction) -> Option<Arc<SongData>> {
+    let session = state.session;
+    let preferred = std::array::from_fn(|side| {
+        session.joined[side].then_some(if side == 1 && session.play_style.is_versus() {
+            state.p2_preferred_difficulty_index
+        } else {
+            state.preferred_difficulty_index
+        })
+    });
+    let section = match action {
+        WheelRandomAction::Portal => state.expanded_pack_name.as_deref(),
+        WheelRandomAction::Reveal => None,
+    };
+    state
+        .random_song_pool
+        .as_ref()?
+        .pick(preferred, section, rand::random())
+        .cloned()
+}
+
+fn prepare_portal_song(state: &mut State) {
+    if state.portal_song.is_some() {
+        return;
+    }
+    if let Some(song) = choose_random_song(state, WheelRandomAction::Portal) {
+        select_wheel_steps(state, &song);
+        state.portal_song = Some(song);
+    }
+}
+
+fn song_choice(state: &State, song: Arc<SongData>) -> SongSelection {
+    SongSelection {
+        song,
+        steps: [state.selected_steps_index, state.p2_selected_steps_index],
+        preferred: [
+            state.preferred_difficulty_index,
+            state.p2_preferred_difficulty_index,
+        ],
+    }
+}
+
+pub fn selected_song_choice(state: &State) -> Option<SongSelection> {
+    focused_song(state).map(|song| song_choice(state, Arc::clone(song)))
 }
 
 fn reload_selected_song(state: &State) -> Option<ThemeEffect> {
@@ -2413,7 +2500,7 @@ fn song_delete_shortcut_allowed(state: &State) -> bool {
     state.policy.allow_song_deletion
         && state.nav_key_held_direction.is_none()
         && state.wheel_offset_from_selection.abs() < 0.0001
-        && state.out_prompt == OutPromptState::None
+        && state.song_launch_prompt == SongLaunchPrompt::Hidden
         && state.exit_prompt == ExitPromptState::None
         && state.song_delete_prompt.is_none()
         && !delayed_selection_updates_blocked(state)
@@ -2461,7 +2548,205 @@ fn close_song_delete_prompt(state: &mut State) {
 /// The song currently highlighted on the music wheel, if the cursor is on a
 /// song (not a pack header). Used to resolve its per-song SMX pad background.
 pub fn highlighted_song(state: &State) -> Option<Arc<SongData>> {
-    selected_song_arc(state)
+    focused_song(state).cloned()
+}
+
+fn difficulty_rows<'a>(
+    state: &'a State,
+    song: Option<&'a Arc<SongData>>,
+) -> ([SelectMusicDifficultyRow<'a>; SELECT_MUSIC_DIFFICULTY_ROWS], [usize; MAX_PLAYERS]) {
+    let chart_type = state.session.play_style.chart_type();
+    let cached_song = song.filter(|song| {
+        state
+            .cached_song
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, song))
+            && state.cached_chart_type == chart_type
+    });
+    let edits = cached_song
+        .and_then(|song| {
+            state.cached_edits.as_ref().filter(|cache| {
+                Arc::ptr_eq(&cache.song, song) && cache.chart_type == chart_type
+            })
+        })
+        .map_or(&[][..], |cache| cache.indices.as_slice());
+    let count = NUM_STANDARD_DIFFICULTIES + edits.len();
+    let selections = if song.is_some() {
+        [state.selected_steps_index, state.p2_selected_steps_index]
+    } else {
+        [state.preferred_difficulty_index, state.p2_preferred_difficulty_index]
+    }
+    .map(|index| index.min(count - 1));
+    let focus = if state.session.play_style.is_versus() {
+        selections[0].max(selections[1])
+    } else {
+        selections[0]
+    };
+    let first = focus.saturating_sub(SELECT_MUSIC_DIFFICULTY_ROWS - 1);
+
+    let rows = std::array::from_fn(|slot| {
+        let step_index = first + slot;
+        let chart = cached_song.and_then(|song| {
+            chart_ix_for_steps_index(&state.cached_standard_chart_ixs, step_index, edits)
+                .and_then(|chart_ix| song.charts.get(chart_ix))
+        });
+        SelectMusicDifficultyRow { step_index, chart }
+    });
+    (rows, selections)
+}
+
+pub(super) fn select_wheel_rows<'a>(
+    entries: &'a [MusicWheelEntry],
+    center: usize,
+    translated: bool,
+    is_expanded: impl Fn(&MusicWheelEntry) -> bool,
+) -> [Option<SelectMusicWheelRow<'a>>; SELECT_MUSIC_WHEEL_ROWS] {
+    if entries.is_empty() {
+        return [None; SELECT_MUSIC_WHEEL_ROWS];
+    }
+    std::array::from_fn(|slot| {
+        let offset = slot as isize - (SELECT_MUSIC_WHEEL_ROWS / 2) as isize;
+        let entry = &entries[wheel_entry_index(center, offset, entries.len())];
+        Some(match entry {
+            MusicWheelEntry::Song(song) => SelectMusicWheelRow {
+                title: song.display_title(translated),
+                subtitle: song.display_subtitle(translated),
+                artist: if translated && !song.translit_artist.trim().is_empty() {
+                    &song.translit_artist
+                } else {
+                    &song.artist
+                },
+                song_count: None,
+                expanded: false,
+                action: None,
+            },
+            MusicWheelEntry::PackHeader { name, song_count, .. } => SelectMusicWheelRow {
+                title: name,
+                subtitle: "",
+                artist: "",
+                song_count: Some(*song_count),
+                expanded: is_expanded(entry),
+                action: None,
+            },
+            MusicWheelEntry::Random(action) => SelectMusicWheelRow {
+                title: "",
+                subtitle: "",
+                artist: "",
+                song_count: None,
+                expanded: false,
+                action: Some(match action {
+                    WheelRandomAction::Reveal => SelectMusicWheelAction::RevealSong,
+                    WheelRandomAction::Portal => SelectMusicWheelAction::PreviewedSong,
+                }),
+            },
+        })
+    })
+}
+
+/// Read the wheel and prepared chart and media data without cloning songs or rebuilding caches.
+pub fn select_music_view<'a>(
+    state: &'a State,
+    stage_number: usize,
+    loaded_banner: Option<&'a Arc<str>>,
+) -> SelectMusicView<'a> {
+    let translated = state.music_wheel.translated_titles;
+    let rows = select_wheel_rows(&state.entries, state.selected_index, translated, |entry| {
+        if entry.is_series_header() {
+            matches!(entry, MusicWheelEntry::PackHeader { name, .. }
+                if state.expanded_series_name.as_deref() == Some(name.as_ref()))
+        } else {
+            entry.section_key().is_some_and(|key| {
+                state.expanded_pack_name.as_deref() == Some(key)
+            })
+        }
+    });
+    let song = focused_song(state);
+    let play_style = state.session.play_style;
+    let charts = immediate_selected_charts(state, play_style);
+    let (difficulty_rows, step_indexes) = difficulty_rows(state, song);
+    let prompt = if state.reload_ui.is_some() || delayed_selection_updates_blocked(state) {
+        SelectMusicPrompt::Hidden
+    } else {
+        match state.song_launch_prompt {
+            SongLaunchPrompt::Hidden => SelectMusicPrompt::Hidden,
+            SongLaunchPrompt::OfferOptions => SelectMusicPrompt::OfferOptions,
+            SongLaunchPrompt::EnteringOptions => SelectMusicPrompt::EnteringOptions,
+        }
+    };
+    SelectMusicView {
+        session_style: deadsync_theme::select_music::SessionStyleView {
+            double: play_style.is_double(),
+            versus: play_style.is_versus(),
+            primary_side: profile_data::player_side_index(state.session.player_side),
+        },
+        rows,
+        wheel_offset: state.wheel_offset_from_selection,
+        wheel_locked: state.chance_lock_velocity.is_some(),
+        sort: {
+            use deadsync_theme::select_music::SelectMusicSortView as Sort;
+            match state.sort_mode {
+                WheelSortMode::Series => Sort::Series,
+                WheelSortMode::Group => Sort::Group,
+                WheelSortMode::Title => Sort::Title,
+                WheelSortMode::Artist => Sort::Artist,
+                WheelSortMode::Genre => Sort::Genre,
+                WheelSortMode::Bpm => Sort::Bpm,
+                WheelSortMode::Length => Sort::Length,
+                WheelSortMode::Meter => Sort::Meter,
+                WheelSortMode::Popularity => Sort::Popularity { side: None },
+                WheelSortMode::Recent => Sort::Recent { side: None },
+                WheelSortMode::TopGrades => Sort::TopGrades { side: None },
+                WheelSortMode::PopularityP1 | WheelSortMode::PopularityP2 => Sort::Popularity {
+                    side: Some(usize::from(state.sort_mode == WheelSortMode::PopularityP2)),
+                },
+                WheelSortMode::RecentP1 | WheelSortMode::RecentP2 => Sort::Recent {
+                    side: Some(usize::from(state.sort_mode == WheelSortMode::RecentP2)),
+                },
+                WheelSortMode::TopGradesP1 | WheelSortMode::TopGradesP2 => Sort::TopGrades {
+                    side: Some(usize::from(state.sort_mode == WheelSortMode::TopGradesP2)),
+                },
+                WheelSortMode::Favorites(side) => Sort::Favorites {
+                    side: usize::from(side == profile_data::PlayerSide::P2),
+                },
+                WheelSortMode::Playlist => Sort::Playlist,
+            }
+        },
+        selection_beat: selection_anim_beat(state),
+        song: song.map(|song| SelectMusicSongView {
+            music_length_seconds: song.music_length_seconds,
+            title: song.display_title(translated),
+            subtitle: song.display_subtitle(translated),
+            artist: if translated && !song.translit_artist.is_empty() {
+                &song.translit_artist
+            } else {
+                &song.artist
+            },
+            display_bpm: &song.display_bpm,
+            display_bpm_range: song.chart_display_bpm_range(charts[if play_style.is_versus() {
+                profile_data::player_side_index(state.session.player_side)
+            } else { 0 }]),
+        }),
+        banner_texture: loaded_banner.filter(|key| {
+            state.policy.media.show_banners && key.as_ref() == state.current_banner_key.as_ref()
+        }),
+        players: std::array::from_fn(|side| {
+            let slot = if play_style.is_versus() { side } else { 0 };
+            let joined = state.session.joined[side];
+            let chart = charts[slot].filter(|_| joined);
+            SelectMusicPlayerView {
+                joined,
+                name: state.profiles.display_names[side].as_ref(),
+                chart,
+                step_index: step_indexes[slot],
+                local_records: state.scoreboxes[side]
+                    .local_records(chart.map(|chart| chart.short_hash.as_str())),
+            }
+        }),
+        difficulty_rows,
+        stage_number: state.policy.presentation.show_stage_display.then_some(stage_number),
+        music_rate: state.session.music_rate,
+        prompt,
+    }
 }
 
 fn song_entry_index(entries: &[MusicWheelEntry], target_song: &Arc<SongData>) -> Option<usize> {
@@ -2496,6 +2781,7 @@ fn group_name_for_song(
                     return current_pack_key.map(Arc::clone);
                 }
             }
+            MusicWheelEntry::Random(_) => {}
         }
     }
     None
@@ -2521,7 +2807,7 @@ fn series_name_for_song(
             MusicWheelEntry::Song(song) if Arc::ptr_eq(song, target_song) => {
                 return current_series.map(Arc::clone);
             }
-            MusicWheelEntry::Song(_) => {}
+            MusicWheelEntry::Song(_) | MusicWheelEntry::Random(_) => {}
         }
     }
     None
@@ -2559,7 +2845,7 @@ fn selected_group_header_for_folder_stats(
             .pack_by_key
             .get(pack_key.as_ref())
             .copied(),
-        MusicWheelEntry::PackHeader { .. } => None,
+        MusicWheelEntry::PackHeader { .. } | MusicWheelEntry::Random(_) => None,
         MusicWheelEntry::Song(song) => state
             .folder_stats
             .pack_by_song
@@ -2571,7 +2857,7 @@ fn selected_group_header_for_folder_stats(
         MusicWheelEntry::PackHeader {
             name, banner_path, ..
         } => Some((pack_index, name.as_ref(), banner_path.as_ref())),
-        MusicWheelEntry::Song(_) => None,
+        MusicWheelEntry::Song(_) | MusicWheelEntry::Random(_) => None,
     }
 }
 
@@ -2612,7 +2898,7 @@ fn build_folder_stats_summary(
         .iter()
         .filter_map(|entry| match entry {
             MusicWheelEntry::Song(song) => Some(song.as_ref()),
-            MusicWheelEntry::PackHeader { .. } => None,
+            MusicWheelEntry::PackHeader { .. } | MusicWheelEntry::Random(_) => None,
         });
     let summary = score_data::folder_stats_summary(songs, target_chart_type, difficulty, |hash| {
         history_score(history, hash)
@@ -2665,7 +2951,7 @@ fn first_header_name(entries: &[MusicWheelEntry]) -> Option<Arc<str>> {
         MusicWheelEntry::PackHeader { name, pack_key, .. } => {
             Some(Arc::clone(pack_key.as_ref().unwrap_or(name)))
         }
-        MusicWheelEntry::Song(_) => None,
+        MusicWheelEntry::Song(_) | MusicWheelEntry::Random(_) => None,
     })
 }
 
@@ -2687,7 +2973,7 @@ fn songs_from_entries(grouped_entries: &[MusicWheelEntry]) -> Vec<Arc<SongData>>
         .iter()
         .filter_map(|e| match e {
             MusicWheelEntry::Song(song) => Some(song.clone()),
-            MusicWheelEntry::PackHeader { .. } => None,
+            MusicWheelEntry::PackHeader { .. } | MusicWheelEntry::Random(_) => None,
         })
         .collect()
 }
@@ -3314,6 +3600,7 @@ fn build_favorites_view_entries_with_label(
                     loose_songs.push(song.clone());
                 }
             }
+            MusicWheelEntry::Random(_) => {}
         }
     }
     if current_pack_is_favorited && let Some(header_index) = current_header_index {
@@ -3364,7 +3651,7 @@ fn build_favorites_view_entries_with_label(
 fn favorite_header_name(entries: &[MusicWheelEntry], index: usize) -> &str {
     match entries.get(index) {
         Some(MusicWheelEntry::PackHeader { name, .. }) => name,
-        Some(MusicWheelEntry::Song(_)) | None => "",
+        Some(MusicWheelEntry::Song(_) | MusicWheelEntry::Random(_)) | None => "",
     }
 }
 
@@ -3649,7 +3936,7 @@ pub fn init(init_view: SelectMusicInitView) -> State {
     let mut pack_total_seconds_by_index = vec![0.0_f64; total_packs];
     let pack_color_indices = song_group_color_indices(song_cache);
     let mut wheel_song_meta =
-        FxHashMap::with_capacity_and_hasher(total_songs, rustc_hash::FxBuildHasher::default());
+        FxHashMap::with_capacity_and_hasher(total_songs, deadlib_hash::FxBuildHasher::default());
     let mut scored_pack_names = FxHashSet::default();
 
     let last_played = init_view.last_played.clone();
@@ -3881,6 +4168,7 @@ pub fn init(init_view: SelectMusicInitView) -> State {
 
     let mut state = State {
         all_entries: Arc::clone(&group_entries),
+        wheel_sections: WheelSectionIndex::default(),
         series_entries,
         group_entries,
         folder_stats,
@@ -3906,7 +4194,9 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         playlist_views: init_view.playlists,
         history: init_view.history,
         active_playlist_id: None,
-        entries: Vec::with_capacity(cached_sort_capacity),
+        entries: Vec::with_capacity(
+            cached_sort_capacity + 2 * usize::from(interaction.show_random_entries),
+        ),
         wheel_content_generation: next_wheel_content_generation(),
         selected_index: 0,
         selected_steps_index: initial_diff_index,
@@ -3918,7 +4208,10 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         scorebox_cycle_clocks: Default::default(),
         scorebox_fetch_phase: Default::default(),
         wheel_offset_from_selection: 0.0,
-        out_prompt: OutPromptState::None,
+        chance_lock_velocity: None,
+        random_song_pool: None,
+        portal_song: None,
+        song_launch_prompt: SongLaunchPrompt::Hidden,
         exit_prompt: ExitPromptState::None,
         song_delete_prompt: None,
         reload_ui: None,
@@ -3943,7 +4236,6 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         profile_picker: init_view.profile_picker,
         profile_switch_overlay: None,
         profile_switch_overlay_is_late_join: false,
-        pending_replay: None,
         select_music_menu: select_music_menu::State::Hidden,
         leaderboard: select_music_menu::LeaderboardOverlayState::Hidden,
         downloads_overlay: select_music_menu::DownloadsOverlayState::Hidden,
@@ -4011,7 +4303,7 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         currently_playing_preview_start_sec: None,
         currently_playing_preview_length_sec: None,
         audio_playback: deadsync_theme::views::AudioPlaybackView::default(),
-        lobby_view: SimplyLoveLobbyRuntimeView::default(),
+        lobby_session: SelectMusicLobbySession::default(),
         lobby_hud_cache: RefCell::new(lobby_hud::LobbyHudCache::default()),
         arrow_bounce_offset: 0.0,
         policy: init_view.policy,
@@ -4044,13 +4336,8 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         heart_rate_view: heart_rate::HeartRateView::default(),
         prev_selected_index: 0,
         time_since_selection_change: 0.0,
-        lobby_last_joined_code: None,
-        lobby_last_applied_remote_song: None,
-        lobby_last_failed_remote_song: None,
         lobby_notice_text: None,
         lobby_notice_time_left: 0.0,
-        lobby_disconnect_hold_p1: None,
-        lobby_disconnect_hold_p2: None,
         step_artist_cycle_base: 0.0,
         cached_song: None,
         cached_bpm_timeline: BpmTimeline::default(),
@@ -4140,6 +4427,7 @@ pub fn init_placeholder() -> State {
 
     State {
         all_entries: Arc::from([]),
+        wheel_sections: WheelSectionIndex::default(),
         series_entries: Arc::from([]),
         group_entries: Arc::from([]),
         folder_stats: FolderStatsCache::default(),
@@ -4177,7 +4465,10 @@ pub fn init_placeholder() -> State {
         scorebox_cycle_clocks: Default::default(),
         scorebox_fetch_phase: Default::default(),
         wheel_offset_from_selection: 0.0,
-        out_prompt: OutPromptState::None,
+        chance_lock_velocity: None,
+        random_song_pool: None,
+        portal_song: None,
+        song_launch_prompt: SongLaunchPrompt::Hidden,
         exit_prompt: ExitPromptState::None,
         song_delete_prompt: None,
         reload_ui: None,
@@ -4202,7 +4493,6 @@ pub fn init_placeholder() -> State {
         profile_picker: ProfilePickerView::default(),
         profile_switch_overlay: None,
         profile_switch_overlay_is_late_join: false,
-        pending_replay: None,
         select_music_menu: select_music_menu::State::Hidden,
         leaderboard: select_music_menu::LeaderboardOverlayState::Hidden,
         downloads_overlay: select_music_menu::DownloadsOverlayState::Hidden,
@@ -4270,7 +4560,7 @@ pub fn init_placeholder() -> State {
         currently_playing_preview_start_sec: None,
         currently_playing_preview_length_sec: None,
         audio_playback: deadsync_theme::views::AudioPlaybackView::default(),
-        lobby_view: SimplyLoveLobbyRuntimeView::default(),
+        lobby_session: SelectMusicLobbySession::default(),
         lobby_hud_cache: RefCell::new(lobby_hud::LobbyHudCache::default()),
         arrow_bounce_offset: 0.0,
         policy: SelectMusicPolicyView::default(),
@@ -4303,13 +4593,8 @@ pub fn init_placeholder() -> State {
         heart_rate_view: heart_rate::HeartRateView::default(),
         prev_selected_index: 0,
         time_since_selection_change: 0.0,
-        lobby_last_joined_code: None,
-        lobby_last_applied_remote_song: None,
-        lobby_last_failed_remote_song: None,
         lobby_notice_text: None,
         lobby_notice_time_left: 0.0,
-        lobby_disconnect_hold_p1: None,
-        lobby_disconnect_hold_p2: None,
         step_artist_cycle_base: 0.0,
         cached_song: None,
         cached_bpm_timeline: BpmTimeline::default(),
@@ -4350,6 +4635,13 @@ fn music_wheel_change(state: &mut State, dist: isize, sound: WheelChangeSound) {
     if dist == 0 {
         return;
     }
+    if let Some(velocity) = &mut state.chance_lock_velocity {
+        if !matches!(sound, WheelChangeSound::Silent) {
+            *velocity = 7.0 * dist.signum() as f32;
+            queue_sfx(state, "assets/sounds/expand.ogg");
+        }
+        return;
+    }
     state.music_wheel_moved = true;
     let num_entries = state.entries.len();
     if num_entries == 0 {
@@ -4359,13 +4651,13 @@ fn music_wheel_change(state: &mut State, dist: isize, sound: WheelChangeSound) {
         return;
     }
 
-    if dist > 0 {
-        state.selected_index = (state.selected_index + 1) % num_entries;
-        state.wheel_offset_from_selection += 1.0;
-    } else if dist < 0 {
-        state.selected_index = (state.selected_index + num_entries - 1) % num_entries;
-        state.wheel_offset_from_selection -= 1.0;
+    let direction = dist.signum();
+    let index = wheel_entry_index(state.selected_index, direction, num_entries);
+    if index != state.selected_index {
+        state.portal_song = None;
+        state.selected_index = index;
     }
+    state.wheel_offset_from_selection += direction as f32;
     state.time_since_selection_change = 0.0;
     // Audio belongs to the wheel movement, not the final selected index of the
     // next update. Two presses between frames must play two independent clicks.
@@ -4375,7 +4667,7 @@ fn music_wheel_change(state: &mut State, dist: isize, sound: WheelChangeSound) {
             && music_wheel_hold_spin_speed(state.policy.interaction.wheel_switch_speed)
                 < MUSIC_WHEEL_MAX_SOUND_SPEED
     {
-        queue_sfx(state, "assets/sounds/change.ogg");
+        queue_audio(state, AudioRequest::PlayUiCue(deadsync_theme::UiCue::Wheel));
     }
 }
 
@@ -4452,7 +4744,7 @@ fn maybe_prewarm_replaygain_for_pack(
                     paths.push(path);
                 }
             }
-            MusicWheelEntry::Song(_) => {}
+            MusicWheelEntry::Song(_) | MusicWheelEntry::Random(_) => {}
         }
     }
     state.last_replaygain_prewarmed_pack = Some(pack);
@@ -4638,14 +4930,18 @@ fn clear_stale_preview(
 
 #[inline(always)]
 fn preview_hotkey_allowed(state: &State) -> bool {
-    state.out_prompt == OutPromptState::None
+    state.song_launch_prompt == SongLaunchPrompt::Hidden
         && state.exit_prompt == ExitPromptState::None
         && !delayed_selection_updates_blocked(state)
 }
 
 #[inline(always)]
 fn preview_mute_allowed(state: &State) -> bool {
-    preview_hotkey_allowed(state) && select_music_lobby_lock_text(state).is_none()
+    preview_hotkey_allowed(state)
+        && state
+            .lobby_session
+            .wait_reason(local_lobby_players(state.session))
+            .is_none()
 }
 
 #[inline(always)]
@@ -4860,7 +5156,7 @@ fn toggle_favorite_for_selected_entry(state: &mut State, side: profile_data::Pla
             );
             finish_favorite_toggle(state, is_now_favorite);
         }
-        Some(MusicWheelEntry::PackHeader { .. }) | None => {}
+        Some(MusicWheelEntry::PackHeader { .. } | MusicWheelEntry::Random(_)) | None => {}
     }
 }
 
@@ -5076,7 +5372,8 @@ fn hide_select_music_menu(state: &mut State) {
 
 #[inline(always)]
 fn try_open_select_music_menu(state: &mut State) -> bool {
-    if state.menu_chord_mask & (MENU_CHORD_LEFT | MENU_CHORD_RIGHT)
+    if state.chance_lock_velocity.is_none()
+        && state.menu_chord_mask & (MENU_CHORD_LEFT | MENU_CHORD_RIGHT)
         == (MENU_CHORD_LEFT | MENU_CHORD_RIGHT)
         && chord_times_are_simultaneous(
             state.menu_chord_left_pressed_at,
@@ -5104,7 +5401,7 @@ fn try_open_select_music_menu_with_select_start(
     select_held: bool,
     pressed: bool,
 ) -> bool {
-    if !pressed || !select_held {
+    if !pressed || !select_held || state.chance_lock_velocity.is_some() {
         return false;
     }
     // Simply Love parity: holding Select and pressing Start opens SortMenu.
@@ -5892,57 +6189,57 @@ fn start_reload_song_dirs(state: &mut State, pack_dirs: Vec<PathBuf>) -> ThemeEf
 
 pub fn sync_reload_events(
     state: &mut State,
-    events: impl IntoIterator<Item = SimplyLoveContentReloadEvent>,
+    events: impl IntoIterator<Item = ContentReloadEvent>,
 ) {
     let Some(reload) = state.reload_ui.as_mut() else {
         return;
     };
     for event in events {
         match event {
-            SimplyLoveContentReloadEvent::Phase(phase) => {
+            ContentReloadEvent::Phase(phase) => {
                 reload.set_phase(phase);
                 reload.line2.clear();
                 reload.line3.clear();
             }
-            SimplyLoveContentReloadEvent::Song {
+            ContentReloadEvent::Song {
                 done,
                 total,
                 pack,
                 song,
             } => {
-                reload.set_phase(SimplyLoveContentReloadPhase::Songs);
+                reload.set_phase(ContentReloadPhase::Songs);
                 reload.songs_done = done;
                 reload.songs_total = total;
                 reload.line2 = pack;
                 reload.line3 = song;
             }
-            SimplyLoveContentReloadEvent::Course {
+            ContentReloadEvent::Course {
                 done,
                 total,
                 group,
                 course,
             } => {
-                reload.set_phase(SimplyLoveContentReloadPhase::Courses);
+                reload.set_phase(ContentReloadPhase::Courses);
                 reload.courses_done = done;
                 reload.courses_total = total;
                 reload.line2 = group;
                 reload.line3 = course;
             }
-            SimplyLoveContentReloadEvent::ReplayGain {
+            ContentReloadEvent::ReplayGain {
                 done,
                 total,
                 line2,
                 line3,
             } => {
-                reload.set_phase(SimplyLoveContentReloadPhase::ReplayGain);
+                reload.set_phase(ContentReloadPhase::ReplayGain);
                 reload.replaygain_done = done;
                 reload.replaygain_total = total;
                 reload.line2 = line2;
                 reload.line3 = line3;
             }
-            SimplyLoveContentReloadEvent::Artwork { .. }
-            | SimplyLoveContentReloadEvent::Noteskins { .. } => {}
-            SimplyLoveContentReloadEvent::Finished { song_packs } => {
+            ContentReloadEvent::Artwork { .. }
+            | ContentReloadEvent::Noteskins { .. } => {}
+            ContentReloadEvent::Finished { song_packs } => {
                 reload.done = true;
                 reload.song_packs = Some(song_packs);
             }
@@ -5952,7 +6249,7 @@ pub fn sync_reload_events(
 
 #[inline(always)]
 fn reload_progress(reload: &ReloadUiState) -> (usize, usize, f32) {
-    let (done, mut total) = if reload.phase == SimplyLoveContentReloadPhase::ReplayGain {
+    let (done, mut total) = if reload.phase == ContentReloadPhase::ReplayGain {
         (reload.replaygain_done, reload.replaygain_total)
     } else {
         (
@@ -6015,11 +6312,11 @@ fn push_reload_overlay(actors: &mut Vec<Actor>, reload: &ReloadUiState, active_c
         z(1450)
     ));
     let phase_label = match reload.phase {
-        SimplyLoveContentReloadPhase::Songs => tr("Init", "LoadingSongsText"),
-        SimplyLoveContentReloadPhase::Courses => tr("Init", "LoadingCoursesText"),
-        SimplyLoveContentReloadPhase::Artwork => tr("Init", "CachingArtworkText"),
-        SimplyLoveContentReloadPhase::Noteskins => tr("Init", "CompilingNoteskinsText"),
-        SimplyLoveContentReloadPhase::ReplayGain => tr("Init", "AnalyzingLoudnessText"),
+        ContentReloadPhase::Songs => tr("Init", "LoadingSongsText"),
+        ContentReloadPhase::Courses => tr("Init", "LoadingCoursesText"),
+        ContentReloadPhase::Artwork => tr("Init", "CachingArtworkText"),
+        ContentReloadPhase::Noteskins => tr("Init", "CompilingNoteskinsText"),
+        ContentReloadPhase::ReplayGain => tr("Init", "AnalyzingLoudnessText"),
     };
     actors.push(act!(text:
         font("miso"):
@@ -6485,6 +6782,7 @@ fn push_null_or_die_overlay_unreserved(
     if sync_heat_source(overlay).is_some() {
         actors.push(Actor::Sprite {
             align: [0.0, 0.0],
+            vertex_color_encoding: Default::default(),
             offset: [graph_x, graph_y],
             world_z: 0.0,
             size: [SizeSpec::Px(graph_w), SizeSpec::Px(graph_h)],
@@ -6553,11 +6851,13 @@ fn push_null_or_die_overlay_unreserved(
 
     if let Some(mesh) = overlay.curve_mesh.clone() {
         actors.push(Actor::ReusableMesh {
+            vertex_range: None,
             align: [0.0, 0.0],
             offset: [graph_x, graph_y],
             size: [SizeSpec::Px(graph_w), SizeSpec::Px(graph_h)],
             tint: [1.0; 4],
             vertices: mesh,
+            vertex_color_encoding: Default::default(),
             visible: true,
             blend: BlendMode::Alpha,
             z: SYNC_OVERLAY_Z + 6,
@@ -7397,7 +7697,7 @@ const fn steps_index_for_side(
     }
 }
 
-const fn set_steps_index_for_side(
+pub(super) const fn set_steps_index_for_side(
     state: &mut State,
     play_style: profile_data::PlayStyle,
     side: profile_data::PlayerSide,
@@ -7541,8 +7841,11 @@ fn handle_lobby_overlay_input(state: &mut State, ev: &InputEvent) -> ThemeEffect
         return ThemeEffect::None;
     }
 
-    let outcome =
-        lobby_overlay::handle_input(&mut state.lobby_overlay, ev, &state.lobby_view.snapshot);
+    let outcome = lobby_overlay::handle_input(
+        &mut state.lobby_overlay,
+        ev,
+        &state.lobby_session.runtime_view().snapshot,
+    );
     apply_lobby_input_outcome(state, outcome)
 }
 
@@ -7638,92 +7941,6 @@ const fn selected_steps_index_for_sync(state: &State) -> usize {
     }
 }
 
-#[inline(always)]
-const fn preferred_steps_index_for_sync(state: &State) -> usize {
-    match (state.session.play_style, state.session.player_side) {
-        (
-            profile_data::PlayStyle::Versus | profile_data::PlayStyle::PumpVersus
-            | profile_data::PlayStyle::Couple
-            | profile_data::PlayStyle::PumpCouple
-            | profile_data::PlayStyle::Routine
-            | profile_data::PlayStyle::PumpRoutine,
-            profile_data::PlayerSide::P2,
-        ) => state.p2_preferred_difficulty_index,
-        _ => state.preferred_difficulty_index,
-    }
-}
-
-#[inline(always)]
-const fn set_selected_steps_index_for_sync(state: &mut State, steps_index: usize) {
-    match (state.session.play_style, state.session.player_side) {
-        (
-            profile_data::PlayStyle::Versus | profile_data::PlayStyle::PumpVersus
-            | profile_data::PlayStyle::Couple
-            | profile_data::PlayStyle::PumpCouple
-            | profile_data::PlayStyle::Routine
-            | profile_data::PlayStyle::PumpRoutine,
-            profile_data::PlayerSide::P2,
-        ) => {
-            state.p2_selected_steps_index = steps_index;
-            if steps_index < STANDARD_DIFFICULTY_COUNT {
-                state.p2_preferred_difficulty_index = steps_index;
-            }
-        }
-        _ => {
-            state.selected_steps_index = steps_index;
-            if steps_index < STANDARD_DIFFICULTY_COUNT {
-                state.preferred_difficulty_index = steps_index;
-            }
-        }
-    }
-}
-
-fn pack_and_song_name_from_lobby_path(song_path: &str) -> Option<(String, String)> {
-    deadsync_simfile::playlist::pack_and_song_name_from_path(song_path)
-}
-
-fn find_song_by_lobby_path(state: &State, song_path: &str) -> Option<Arc<SongData>> {
-    let needle = normalize_lobby_song_path(song_path);
-    let needle_leaf = needle.rsplit('/').next().unwrap_or(needle.as_str());
-    let needle_pack_and_song = pack_and_song_name_from_lobby_path(song_path);
-    if let Some(song) = state.group_entries.iter().find_map(|entry| match entry {
-        MusicWheelEntry::Song(song) => lobby_song_path(song.as_ref(), &state.song_scan_roots)
-            .filter(|path| path.eq_ignore_ascii_case(needle.as_str()))
-            .map(|_| song.clone()),
-        _ => None,
-    }) {
-        return Some(song);
-    }
-
-    let mut leaf_match = None;
-    for pack in &state.song_packs {
-        for song in &pack.songs {
-            let Some(path) = lobby_song_path(song.as_ref(), &state.song_scan_roots) else {
-                continue;
-            };
-            if path.eq_ignore_ascii_case(needle.as_str()) {
-                return Some(song.clone());
-            }
-            if let Some((needle_pack, needle_song)) = needle_pack_and_song.as_ref()
-                && let Some((pack_dir, song_dir)) = song_pack_and_dir_name(song.as_ref())
-                && pack_dir.eq_ignore_ascii_case(needle_pack.as_str())
-                && song_dir.eq_ignore_ascii_case(needle_song.as_str())
-            {
-                return Some(song.clone());
-            }
-            if leaf_match.is_none()
-                && path
-                    .rsplit('/')
-                    .next()
-                    .is_some_and(|leaf| leaf.eq_ignore_ascii_case(needle_leaf))
-            {
-                leaf_match = Some(song.clone());
-            }
-        }
-    }
-    leaf_match
-}
-
 fn debug_screen_name(screen_name: &str) -> String {
     let screen_name = screen_name.trim();
     if screen_name.is_empty() || screen_name.eq_ignore_ascii_case("NoScreen") {
@@ -7735,28 +7952,10 @@ fn debug_screen_name(screen_name: &str) -> String {
         .to_string()
 }
 
-fn local_lobby_player_count(session: SelectMusicSessionView) -> usize {
-    let mut count = 0usize;
-    for side in [profile_data::PlayerSide::P1, profile_data::PlayerSide::P2] {
-        if session.side_joined(side) {
-            count += 1;
-        }
-    }
-    if count == 0 { 1 } else { count }
-}
-
-fn local_lobby_side_is_active(
-    session: SelectMusicSessionView,
-    side: profile_data::PlayerSide,
-) -> bool {
-    let p1_joined = session.side_joined(profile_data::PlayerSide::P1);
-    let p2_joined = session.side_joined(profile_data::PlayerSide::P2);
-    if !(p1_joined || p2_joined) {
-        return session.player_side == side;
-    }
-    match side {
-        profile_data::PlayerSide::P1 => p1_joined,
-        profile_data::PlayerSide::P2 => p2_joined,
+const fn local_lobby_players(session: SelectMusicSessionView) -> LocalLobbyPlayers {
+    LocalLobbyPlayers {
+        joined: session.joined,
+        player_side: session.player_side,
     }
 }
 
@@ -7765,48 +7964,9 @@ fn set_lobby_notice(state: &mut State, text: impl Into<String>) {
     state.lobby_notice_time_left = 2.5;
 }
 
-const fn clear_lobby_disconnect_holds(state: &mut State) {
-    state.lobby_disconnect_hold_p1 = None;
-    state.lobby_disconnect_hold_p2 = None;
-}
-
-fn set_lobby_disconnect_hold(
-    state: &mut State,
-    side: profile_data::PlayerSide,
-    started_at: Option<Instant>,
-) {
-    match side {
-        profile_data::PlayerSide::P1
-            if local_lobby_side_is_active(state.session, profile_data::PlayerSide::P1) =>
-        {
-            state.lobby_disconnect_hold_p1 = started_at;
-        }
-        profile_data::PlayerSide::P2
-            if local_lobby_side_is_active(state.session, profile_data::PlayerSide::P2) =>
-        {
-            state.lobby_disconnect_hold_p2 = started_at;
-        }
-        _ => {}
-    }
-}
-
-fn lobby_disconnect_hold_elapsed(state: &State) -> Option<f32> {
-    [
-        state.lobby_disconnect_hold_p1,
-        state.lobby_disconnect_hold_p2,
-    ]
-    .into_iter()
-    .flatten()
-    .map(|started_at| started_at.elapsed().as_secs_f32())
-    .max_by(f32::total_cmp)
-}
 
 fn sync_chart_label(chart: &ChartData) -> String {
-    if chart.difficulty.eq_ignore_ascii_case("edit") && !chart.description.trim().is_empty() {
-        format!("{} ({})", chart.difficulty, chart.description)
-    } else {
-        chart.difficulty.clone()
-    }
+    lobby_selection::chart_label(chart)
 }
 
 pub(crate) fn selected_chart_ix_for_sync(
@@ -7819,176 +7979,36 @@ pub(crate) fn selected_chart_ix_for_sync(
     chart_ix_for_steps_index(&standard, steps_index, edits.as_slice())
 }
 
+fn local_lobby_song_selection(state: &State) -> LocalSongSelection {
+    LocalSongSelection {
+        play_style: state.session.play_style,
+        player_side: state.session.player_side,
+        music_rate: state.session.music_rate,
+        selected_steps: [state.selected_steps_index, state.p2_selected_steps_index],
+        preferred_steps: [
+            state.preferred_difficulty_index,
+            state.p2_preferred_difficulty_index,
+        ],
+    }
+}
+
 fn build_local_lobby_song_info(state: &State) -> Option<lobby_data::LobbySongInfo> {
-    let song = selected_song_arc(state)?;
-    let song_path = lobby_song_path(song.as_ref(), &state.song_scan_roots)?;
-    let chart_type = state.session.play_style.chart_type();
-    let chart = song.chart_for_steps_index(chart_type, selected_steps_index_for_sync(state))?;
-    Some(lobby_data::LobbySongInfo {
-        song_path,
-        title: Some(song.display_full_title(false)),
-        artist: Some(song.artist.clone()),
-        song_length_seconds: Some(song.music_length_seconds),
-        chart_hash: Some(chart.short_hash.clone()),
-        chart_type: Some(chart.chart_type.clone()),
-        chart_label: Some(sync_chart_label(chart)),
-        rate: Some(state.session.music_rate),
-    })
-}
-
-#[derive(Debug)]
-struct LobbySongKey {
-    song_path: Box<str>,
-    chart_hash: Box<str>,
-    chart_type: Box<str>,
-    rate_bits: u32,
-}
-
-impl LobbySongKey {
-    fn new(song_info: &lobby_data::LobbySongInfo) -> Self {
-        Self {
-            song_path: normalize_lobby_song_path(song_info.song_path.as_str()).into_boxed_str(),
-            chart_hash: song_info.chart_hash.as_deref().unwrap_or("").into(),
-            chart_type: song_info.chart_type.as_deref().unwrap_or("").into(),
-            rate_bits: song_info.rate.unwrap_or(1.0).to_bits(),
-        }
-    }
-
-    fn matches(&self, song_info: &lobby_data::LobbySongInfo) -> bool {
-        lobby_song_paths_match(&self.song_path, song_info.song_path.as_str())
-            && self.chart_hash.as_ref() == song_info.chart_hash.as_deref().unwrap_or("")
-            && self.chart_type.as_ref() == song_info.chart_type.as_deref().unwrap_or("")
-            && self.rate_bits == song_info.rate.unwrap_or(1.0).to_bits()
-    }
-}
-
-#[derive(Debug)]
-struct FailedLobbySong {
-    key: LobbySongKey,
-    content_generation: u64,
-}
-
-impl FailedLobbySong {
-    fn matches(&self, song_info: &lobby_data::LobbySongInfo, content_generation: u64) -> bool {
-        self.content_generation == content_generation && self.key.matches(song_info)
-    }
-}
-
-fn lobby_song_paths_match(left: &str, right: &str) -> bool {
-    lobby_song_path_parts(left).eq(lobby_song_path_parts(right))
-}
-
-fn lobby_song_path_parts(path: &str) -> impl Iterator<Item = &str> {
-    path.trim()
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty())
-}
-
-fn lobby_song_matches_remote_selection(
-    local_song_info: &lobby_data::LobbySongInfo,
-    remote_song_info: &lobby_data::LobbySongInfo,
-) -> bool {
-    if !lobby_song_paths_match(
-        local_song_info.song_path.as_str(),
-        remote_song_info.song_path.as_str(),
-    ) {
-        return false;
-    }
-
-    lobby_song_metadata_matches_remote_selection(local_song_info, remote_song_info)
-}
-
-fn lobby_song_metadata_matches_remote_selection(
-    local_song_info: &lobby_data::LobbySongInfo,
-    remote_song_info: &lobby_data::LobbySongInfo,
-) -> bool {
-    if let Some(remote_chart_hash) = remote_song_info
-        .chart_hash
-        .as_deref()
-        .filter(|chart_hash| !chart_hash.is_empty())
-        && local_song_info.chart_hash.as_deref() != Some(remote_chart_hash)
-    {
-        return false;
-    }
-
-    if let Some(remote_chart_type) = remote_song_info
-        .chart_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|chart_type| !chart_type.is_empty())
-        && !local_song_info
-            .chart_type
-            .as_deref()
-            .is_some_and(|chart_type| chart_type.eq_ignore_ascii_case(remote_chart_type))
-    {
-        return false;
-    }
-
-    if let Some(remote_rate) = remote_song_info
-        .rate
-        .filter(|rate| rate.is_finite() && *rate > 0.0)
-        && !local_song_info
-            .rate
-            .is_some_and(|local_rate| (local_rate - remote_rate).abs() < 0.0005)
-    {
-        return false;
-    }
-
-    true
-}
-
-fn lobby_player_on_screen(player: &lobby_data::LobbyPlayer, screen_name: &str) -> bool {
-    player.screen_name.eq_ignore_ascii_case(screen_name)
-}
-
-fn select_music_lobby_lock_text_for(
-    joined: &lobby_data::JoinedLobby,
-    local_player_count: usize,
-    reconnect_status_text: Option<&str>,
-) -> Option<String> {
-    if joined.players.len() <= local_player_count {
-        return None;
-    }
-    if let Some(text) = reconnect_status_text {
-        return Some(text.to_string());
-    }
-
-    let any_in_gameplay = joined
-        .players
-        .iter()
-        .any(|player| lobby_player_on_screen(player, "ScreenGameplay"));
-    let any_in_eval = joined
-        .players
-        .iter()
-        .any(|player| lobby_player_on_screen(player, "ScreenEvaluationStage"));
-    let all_in_select_music = joined
-        .players
-        .iter()
-        .all(|player| lobby_player_on_screen(player, "ScreenSelectMusic"));
-    if any_in_eval {
-        return Some(tr("Lobby", "WaitingForPlayersEvaluation").to_string());
-    }
-    // SL-OnlineHelpers.lua allows song selection once a song is selected and
-    // nobody remains in evaluation. ITGmania's pre-song radar stats can report
-    // minesHit > 0 while paused, so scores cannot gate arrival in Gameplay.
-    if joined.song_info.is_some() {
-        return None;
-    }
-    if any_in_gameplay {
-        return Some(tr("Lobby", "WaitingForPlayersGameplay").to_string());
-    }
-    if all_in_select_music {
-        return None;
-    }
-
-    Some(tr("Lobby", "WaitingForSync").to_string())
+    let song = focused_song(state)?;
+    lobby_selection::local_song_info(song.as_ref(), local_lobby_song_selection(state))
 }
 
 fn apply_remote_lobby_song_selection(
     state: &mut State,
     song_info: &lobby_data::LobbySongInfo,
 ) -> bool {
-    let Some(target_song) = find_song_by_lobby_path(state, song_info.song_path.as_str()) else {
+    let Some(target_song) = lobby_selection::resolve_remote_song(
+        song_info.song_path.as_str(),
+        state.group_entries.iter().filter_map(|entry| match entry {
+            MusicWheelEntry::Song(song) => Some(song),
+            _ => None,
+        }),
+        &state.song_packs,
+    ) else {
         return false;
     };
 
@@ -7997,27 +8017,31 @@ fn apply_remote_lobby_song_selection(
     let old_rate = state.session.music_rate;
     focus_song_from_search(state, &target_song);
 
-    let target_chart_type = state.session.play_style.chart_type();
-    if let Some(chart_hash) = song_info.chart_hash.as_deref()
-        && let Some(index) = target_song.steps_index_for_chart_hash(target_chart_type, chart_hash)
-    {
-        set_selected_steps_index_for_sync(state, index);
-    } else if let Some(index) =
-        target_song.best_steps_index(target_chart_type, preferred_steps_index_for_sync(state))
-    {
-        set_selected_steps_index_for_sync(state, index);
-    }
-
-    let mut rate_changed = false;
-    if let Some(rate) = song_info
-        .rate
-        .filter(|rate| rate.is_finite() && *rate > 0.0)
-    {
-        let rate = rate.clamp(0.5, 3.0);
-        if (rate - old_rate).abs() >= 0.0005 {
-            set_music_rate(state, rate);
-            rate_changed = true;
+    let options = lobby_selection::remote_song_options(
+        target_song.as_ref(),
+        song_info,
+        local_lobby_song_selection(state),
+        old_rate,
+    );
+    if let Some(chart) = options.chart {
+        let (selected_steps, preferred_difficulty) = if chart.player_index == 1 {
+            (
+                &mut state.p2_selected_steps_index,
+                &mut state.p2_preferred_difficulty_index,
+            )
+        } else {
+            (
+                &mut state.selected_steps_index,
+                &mut state.preferred_difficulty_index,
+            )
+        };
+        *selected_steps = chart.steps_index;
+        if let Some(index) = chart.preferred_difficulty_index {
+            *preferred_difficulty = index;
         }
+    }
+    if let Some(rate) = options.music_rate {
+        set_music_rate(state, rate);
     }
 
     state.prev_selected_index = state.selected_index;
@@ -8038,9 +8062,7 @@ fn apply_remote_lobby_song_selection(
     state.last_requested_chart_hash = None;
     state.last_requested_chart_hash_p2 = None;
 
-    if rate_changed
-        || old_song_path != lobby_song_path(target_song.as_ref(), &state.song_scan_roots)
-    {
+    if options.should_clear_preview(old_song_path.as_deref(), target_song.as_ref()) {
         clear_preview(state);
     }
 
@@ -8048,26 +8070,14 @@ fn apply_remote_lobby_song_selection(
 }
 
 fn publish_lobby_confirmed_song_selection(state: &mut State) {
-    let snapshot = &state.lobby_view.snapshot;
-    let Some(joined) = snapshot.joined_lobby.as_ref() else {
+    let snapshot = &state.lobby_session.runtime_view().snapshot;
+    let Some(song_info) = lobby_selection::confirmed_song_to_publish(
+        snapshot,
+        local_lobby_players(state.session),
+        || build_local_lobby_song_info(state),
+    ) else {
         return;
     };
-    if joined.players.len() <= local_lobby_player_count(state.session) {
-        return;
-    }
-    if !matches!(snapshot.connection, lobby_data::ConnectionState::Connected) {
-        return;
-    }
-
-    let Some(song_info) = build_local_lobby_song_info(state) else {
-        return;
-    };
-
-    if joined.song_info.as_ref().is_some_and(|remote_song_info| {
-        lobby_song_matches_remote_selection(&song_info, remote_song_info)
-    }) {
-        return;
-    }
 
     queue_online(
         state,
@@ -8076,94 +8086,88 @@ fn publish_lobby_confirmed_song_selection(state: &mut State) {
 }
 
 fn sync_lobby_select_music(state: &mut State) {
-    let snapshot = std::sync::Arc::clone(&state.lobby_view.snapshot);
+    let snapshot = std::sync::Arc::clone(&state.lobby_session.runtime_view().snapshot);
     sync_lobby_select_music_with(state, &snapshot);
 }
 
 fn sync_lobby_select_music_with(state: &mut State, snapshot: &lobby_data::Snapshot) {
-    let Some(joined) = snapshot.joined_lobby.as_ref() else {
-        state.lobby_last_joined_code = None;
-        state.lobby_last_applied_remote_song = None;
-        state.lobby_last_failed_remote_song = None;
+    let step = state
+        .lobby_session
+        .prepare_selection_sync(snapshot, state.wheel_content_generation);
+    if let Some(presence) = step.presence {
+        queue_online(
+            state,
+            crate::SimplyLoveOnlineRequest::Lobby(crate::SimplyLoveLobbyRequest::UpdateMachineState {
+                screen_name: presence.screen_name,
+                ready: presence.ready,
+            }),
+        );
+    }
+
+    let Some(song_info) = step.remote_to_apply else {
         return;
     };
-
-    if state.lobby_last_joined_code.as_deref() != Some(joined.code.as_str()) {
-        state.lobby_last_joined_code = Some(joined.code.clone());
-        state.lobby_last_applied_remote_song = None;
-        state.lobby_last_failed_remote_song = None;
-    }
-
-    if !matches!(snapshot.connection, lobby_data::ConnectionState::Connected) {
-        state.lobby_last_failed_remote_song = None;
-        return;
-    }
-
-    // Always republish SelectMusic presence here. The online layer already dedupes
-    // identical machine-state payloads, and SelectMusic can be re-entered multiple
-    // times during a session while this screen state persists locally.
-    queue_online(
-        state,
-        crate::SimplyLoveOnlineRequest::Lobby(crate::SimplyLoveLobbyRequest::UpdateMachineState {
-            screen_name: "ScreenSelectMusic",
-            ready: true,
-        }),
-    );
-
-    if let Some(song_info) = joined.song_info.as_ref() {
-        let already_applied = state
-            .lobby_last_applied_remote_song
-            .as_ref()
-            .is_some_and(|key| key.matches(song_info));
-        let failed_without_content_change = state
-            .lobby_last_failed_remote_song
-            .as_ref()
-            .is_some_and(|failed| failed.matches(song_info, state.wheel_content_generation));
-        if !already_applied && !failed_without_content_change {
-            if apply_remote_lobby_song_selection(state, song_info) {
-                state.lobby_last_applied_remote_song = Some(LobbySongKey::new(song_info));
-                state.lobby_last_failed_remote_song = None;
-            } else {
-                let matched_path = find_song_by_lobby_path(state, song_info.song_path.as_str())
-                    .and_then(|song| lobby_song_path(song.as_ref(), &state.song_scan_roots));
-                let player_screens = joined
-                    .players
-                    .iter()
-                    .map(|player| {
-                        format!(
-                            "{}={}",
-                            player.label,
-                            debug_screen_name(player.screen_name.as_str())
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                warn!(
-                    "Lobby remote song could not be resolved locally: remote_path='{}' matched_path={:?} local_selected={:?} screens=[{}]",
-                    song_info.song_path,
-                    matched_path,
-                    build_local_lobby_song_info(state).map(|song| song.song_path),
-                    player_screens,
-                );
-                state.lobby_last_failed_remote_song = Some(FailedLobbySong {
-                    key: LobbySongKey::new(song_info),
-                    content_generation: state.wheel_content_generation,
-                });
-            }
-        }
+    let outcome = if apply_remote_lobby_song_selection(state, song_info) {
+        RemoteSelectionOutcome::Resolved
     } else {
-        state.lobby_last_failed_remote_song = None;
-    }
+        let matched_path = lobby_selection::resolve_remote_song(
+            song_info.song_path.as_str(),
+            state.group_entries.iter().filter_map(|entry| match entry {
+                MusicWheelEntry::Song(song) => Some(song),
+                _ => None,
+            }),
+            &state.song_packs,
+        )
+        .and_then(|song| lobby_song_path(song.as_ref(), &state.song_scan_roots));
+        let players = snapshot
+            .joined_lobby
+            .as_ref()
+            .map_or(&[][..], |joined| joined.players.as_slice());
+        let player_screens = players
+            .iter()
+            .map(|player| {
+                format!(
+                    "{}={}",
+                    player.label,
+                    debug_screen_name(player.screen_name.as_str())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        warn!(
+            "Lobby remote song could not be resolved locally: remote_path='{}' matched_path={:?} local_selected={:?} screens=[{}]",
+            song_info.song_path,
+            matched_path,
+            build_local_lobby_song_info(state).map(|song| song.song_path),
+            player_screens,
+        );
+        RemoteSelectionOutcome::Unresolved
+    };
+    state.lobby_session.record_selection_attempt(
+        song_info,
+        state.wheel_content_generation,
+        outcome,
+    );
 }
 
 fn select_music_lobby_lock_text(state: &State) -> Option<String> {
-    let snapshot = &state.lobby_view.snapshot;
-    let joined = snapshot.joined_lobby.as_ref()?;
-    select_music_lobby_lock_text_for(
-        joined,
-        local_lobby_player_count(state.session),
-        state.lobby_view.reconnect_status_text.as_deref(),
-    )
+    match state
+        .lobby_session
+        .wait_reason(local_lobby_players(state.session))?
+    {
+        LobbyWaitReason::Reconnecting => state
+            .lobby_session
+            .runtime_view()
+            .reconnect_status_text
+            .clone(),
+        LobbyWaitReason::WaitingForGameplay => {
+            Some(tr("Lobby", "WaitingForPlayersGameplay").to_string())
+        }
+        LobbyWaitReason::WaitingForEvaluation => {
+            Some(tr("Lobby", "WaitingForPlayersEvaluation").to_string())
+        }
+        LobbyWaitReason::WaitingForSync => Some(tr("Lobby", "WaitingForSync").to_string()),
+    }
 }
 
 fn select_music_lobby_status_text(state: &State) -> Option<String> {
@@ -8172,8 +8176,9 @@ fn select_music_lobby_status_text(state: &State) -> Option<String> {
     }
     let mut text = select_music_lobby_lock_text(state)?;
     text.push('\n');
-    if let Some(elapsed) = lobby_disconnect_hold_elapsed(state) {
-        let remaining = (state.lobby_view.disconnect_hold_seconds - elapsed).ceil() as i32;
+    if let Some(elapsed) = state.lobby_session.disconnect_hold_elapsed() {
+        let remaining =
+            (state.lobby_session.runtime_view().disconnect_hold_seconds - elapsed).ceil() as i32;
         let remaining = remaining.max(0);
         i18n::tr_fmt_into(
             &mut text,
@@ -8746,7 +8751,7 @@ fn selected_pack_sync_paths(state: &State, target_pack_key: &str) -> Vec<PathBuf
             MusicWheelEntry::Song(song) if current_pack_key == Some(target_pack_key) => {
                 paths.push(song.simfile_path.clone());
             }
-            MusicWheelEntry::Song(_) => {}
+            MusicWheelEntry::Song(_) | MusicWheelEntry::Random(_) => {}
         }
     }
     unique_sync_paths(&paths)
@@ -9597,10 +9602,8 @@ fn handle_replay_overlay_input(state: &mut State, ev: &InputEvent) -> ThemeEffec
             ThemeEffect::None
         }
         select_music_menu::ReplayInputOutcome::StartGameplay(payload) => {
-            state.pending_replay = Some(payload);
-            state.out_prompt = OutPromptState::None;
             queue_sfx(state, "assets/sounds/start.ogg");
-            ThemeEffect::Navigate(Screen::Gameplay)
+            ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::StartReplay(payload))
         }
         select_music_menu::ReplayInputOutcome::None => ThemeEffect::None,
     }
@@ -10276,6 +10279,9 @@ fn collapse_expanded_pack(state: &mut State, pack: Arc<str>) {
 }
 
 fn close_open_section_one_level(state: &mut State) {
+    if state.chance_lock_velocity.is_some() {
+        return;
+    }
     if let Some(pack) = state.expanded_pack_name.take() {
         collapse_expanded_pack(state, pack);
         return;
@@ -10309,10 +10315,34 @@ fn close_open_section_one_level(state: &mut State) {
 /// the double-tap Up/Down and Select+Left/Right paths. No-op on pack headers
 /// or when no playable chart exists in that direction.
 fn step_difficulty_for_side(state: &mut State, side: profile_data::PlayerSide, easier: bool) {
-    let Some(MusicWheelEntry::Song(song)) = state.entries.get(state.selected_index) else {
+    let play_style = state.session.play_style;
+    match state.entries.get(state.selected_index) {
+        Some(MusicWheelEntry::Random(WheelRandomAction::Reveal)) => {
+            let last = STANDARD_DIFFICULTY_COUNT - 1;
+            let preferred = steps_index_for_side(
+                play_style,
+                side,
+                state.preferred_difficulty_index,
+                state.p2_preferred_difficulty_index,
+            )
+            .min(last);
+            let next = if easier {
+                preferred.saturating_sub(1)
+            } else {
+                (preferred + 1).min(last)
+            };
+            if next != preferred {
+                set_steps_index_for_side(state, play_style, side, next);
+                queue_difficulty_sound(state, easier);
+            }
+            return;
+        }
+        Some(MusicWheelEntry::Random(WheelRandomAction::Portal)) => prepare_portal_song(state),
+        _ => {}
+    }
+    let Some(song) = focused_song(state) else {
         return;
     };
-    let play_style = state.session.play_style;
     let target_chart_type = play_style.chart_type();
     let list_len = song.steps_len(target_chart_type);
     let cur = steps_index_for_side(
@@ -10343,15 +10373,17 @@ fn step_difficulty_for_side(state: &mut State, side: profile_data::PlayerSide, e
     if let Some(new_idx) = new_idx {
         set_steps_index_for_side(state, play_style, side, new_idx);
         state.step_artist_cycle_base = state.session_elapsed;
-        queue_sfx(
-            state,
-            if easier {
-                "assets/sounds/easier.ogg"
-            } else {
-                "assets/sounds/harder.ogg"
-            },
-        );
+        queue_difficulty_sound(state, easier);
     }
+}
+
+fn queue_difficulty_sound(state: &mut State, easier: bool) {
+    let cue = if easier {
+        "assets/sounds/easier.ogg"
+    } else {
+        "assets/sounds/harder.ogg"
+    };
+    queue_sfx(state, cue);
 }
 
 pub fn handle_pad_dir(
@@ -10478,7 +10510,7 @@ fn handle_pad_dir_impl(
                 let is_up = matches!(dir, PadDir::Up);
                 if matches!(
                     state.entries.get(state.selected_index),
-                    Some(MusicWheelEntry::Song(_))
+                    Some(MusicWheelEntry::Song(_) | MusicWheelEntry::Random(_))
                 ) {
                     let now = timestamp;
 
@@ -10559,7 +10591,7 @@ fn handle_pad_dir_p2(
         let is_up = matches!(dir, PadDir::Up);
         if matches!(
             state.entries.get(state.selected_index),
-            Some(MusicWheelEntry::Song(_))
+            Some(MusicWheelEntry::Song(_) | MusicWheelEntry::Random(_))
         ) {
             let now = timestamp;
 
@@ -10615,7 +10647,7 @@ pub fn handle_confirm(state: &mut State, effects: &mut Vec<ThemeEffect>) {
 
 fn handle_confirm_impl(state: &mut State) -> ThemeEffect {
     clear_nav_hold(state);
-    if state.out_prompt != OutPromptState::None {
+    if state.song_launch_prompt != SongLaunchPrompt::Hidden {
         return ThemeEffect::None;
     }
     if state.entries.is_empty() {
@@ -10623,19 +10655,24 @@ fn handle_confirm_impl(state: &mut State) -> ThemeEffect {
         return ThemeEffect::None;
     }
     match state.entries.get(state.selected_index).cloned() {
-        Some(MusicWheelEntry::Song(song)) => {
-            publish_lobby_confirmed_song_selection(state);
-            queue_sfx(state, "assets/sounds/start.ogg");
-            // ITGmania parity: force sample preview to start on selection finalize.
-            if state.policy.media.show_previews && !state.preview_music_muted {
-                sync_preview_song(
-                    state,
-                    Some(&song),
-                    state.policy.media.preview_loop,
-                    state.policy.media.preview_starts_immediately,
-                );
+        Some(MusicWheelEntry::Song(song)) => confirm_song(state, song),
+        Some(MusicWheelEntry::Random(WheelRandomAction::Portal)) => {
+            prepare_portal_song(state);
+            if let Some(song) = focused_song(state).cloned() {
+                confirm_song(state, song)
+            } else {
+                ThemeEffect::None
             }
-            state.out_prompt = OutPromptState::PressStartForOptions { elapsed: 0.0 };
+        }
+        Some(MusicWheelEntry::Random(WheelRandomAction::Reveal)) => {
+            if let Some(song) = choose_random_song(state, WheelRandomAction::Reveal) {
+                focus_song_from_search(state, &song);
+                select_wheel_steps(state, &song);
+                state.wheel_offset_from_selection = 0.3;
+                state.chance_lock_velocity = Some(0.0);
+                state.wheel_change_sound_handled = true;
+                queue_sfx(state, "assets/sounds/start.ogg");
+            }
             ThemeEffect::None
         }
         Some(entry @ MusicWheelEntry::PackHeader { .. }) if entry.is_series_header() => {
@@ -10726,6 +10763,22 @@ fn handle_confirm_impl(state: &mut State) -> ThemeEffect {
         }
         None => ThemeEffect::None,
     }
+}
+
+fn confirm_song(state: &mut State, song: Arc<SongData>) -> ThemeEffect {
+    publish_lobby_confirmed_song_selection(state);
+    queue_sfx(state, "assets/sounds/start.ogg");
+    if state.policy.media.show_previews && !state.preview_music_muted {
+        sync_preview_song(
+            state,
+            Some(&song),
+            state.policy.media.preview_loop,
+            state.policy.media.preview_starts_immediately,
+        );
+    }
+    ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::SongLaunch(
+        SongLaunchRequest::Confirm(song_choice(state, song)),
+    ))
 }
 
 /// Maps a raw keyboard press to a Select Music menu action using the
@@ -11015,6 +11068,9 @@ fn handle_raw_key_event_impl(
     alt_held: bool,
     logo_held: bool,
 ) -> ThemeInputResult {
+    if state.chance_lock_velocity.is_some() {
+        return ThemeInputResult::ignored();
+    }
     if handle_srpg_shop_raw_key(state, key) {
         return ThemeInputResult::consumed(ThemeEffect::None);
     }
@@ -11155,7 +11211,11 @@ fn handle_raw_key_event_impl(
         return ThemeInputResult::consumed(ThemeEffect::None);
     }
 
-    if select_music_lobby_lock_text(state).is_some() {
+    if state
+        .lobby_session
+        .wait_reason(local_lobby_players(state.session))
+        .is_some()
+    {
         return ThemeInputResult::ignored();
     }
 
@@ -11286,16 +11346,15 @@ fn handle_input_impl(
         return handle_song_delete_prompt_input(state, ev);
     }
 
-    if state.out_prompt != OutPromptState::None {
+    if state.song_launch_prompt != SongLaunchPrompt::Hidden {
         if ev.pressed
             && matches!(ev.action, VirtualAction::p1_start | VirtualAction::p2_start)
-            && matches!(
-                state.out_prompt,
-                OutPromptState::PressStartForOptions { .. }
-            )
+            && state.song_launch_prompt == SongLaunchPrompt::OfferOptions
         {
             queue_sfx(state, "assets/sounds/start.ogg");
-            state.out_prompt = OutPromptState::EnteringOptions { elapsed: 0.0 };
+            return ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::SongLaunch(
+                SongLaunchRequest::PlayerOptions,
+            ));
         }
         return ThemeEffect::None;
     }
@@ -11358,32 +11417,8 @@ fn handle_input_impl(
         return handle_profile_switch_overlay_input(state, ev, effects);
     }
 
-    if select_music_lobby_lock_text(state).is_some() {
-        match ev.action {
-            VirtualAction::p1_start => {
-                if ev.pressed {
-                    set_lobby_disconnect_hold(
-                        state,
-                        profile_data::PlayerSide::P1,
-                        Some(ev.timestamp),
-                    );
-                } else {
-                    set_lobby_disconnect_hold(state, profile_data::PlayerSide::P1, None);
-                }
-            }
-            VirtualAction::p2_start => {
-                if ev.pressed {
-                    set_lobby_disconnect_hold(
-                        state,
-                        profile_data::PlayerSide::P2,
-                        Some(ev.timestamp),
-                    );
-                } else {
-                    set_lobby_disconnect_hold(state, profile_data::PlayerSide::P2, None);
-                }
-            }
-            _ => {}
-        }
+    let local_players = local_lobby_players(state.session);
+    if state.lobby_session.handle_input(local_players, ev) {
         return ThemeEffect::None;
     }
 
@@ -11656,7 +11691,8 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
         state.smx_pads.clone_from(&smx.pads);
     }
     process_smx_pad_profile_events(state);
-    let lobby_locked = select_music_lobby_lock_text(state).is_some();
+    let local_players = local_lobby_players(state.session);
+    let lobby_locked = state.lobby_session.wait_reason(local_players).is_some();
     if state.lobby_notice_time_left > 0.0 {
         state.lobby_notice_time_left = (state.lobby_notice_time_left - dt.max(0.0)).max(0.0);
         if state.lobby_notice_time_left <= 0.0 {
@@ -11673,18 +11709,14 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
         state.last_steps_nav_time_p1 = None;
         state.last_steps_nav_dir_p2 = None;
         state.last_steps_nav_time_p2 = None;
-        if lobby_disconnect_hold_elapsed(state)
-            .is_some_and(|elapsed| elapsed >= state.lobby_view.disconnect_hold_seconds)
-        {
-            clear_lobby_disconnect_holds(state);
-            queue_online(
-                state,
-                crate::SimplyLoveOnlineRequest::Lobby(crate::SimplyLoveLobbyRequest::Disconnect),
-            );
-            set_lobby_notice(state, "Disconnected from lobby.");
-        }
-    } else {
-        clear_lobby_disconnect_holds(state);
+    }
+    let lobby_update = state.lobby_session.update(local_players);
+    if lobby_update.disconnect_requested {
+        queue_online(
+            state,
+            crate::SimplyLoveOnlineRequest::Lobby(crate::SimplyLoveLobbyRequest::Disconnect),
+        );
+        set_lobby_notice(state, "Disconnected from lobby.");
     }
 
     if state.reload_ui.is_some() {
@@ -11704,7 +11736,11 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
         update_overlay_nav_hold(state);
         return ThemeEffect::None;
     }
-    lobby_overlay::update_overlay(&mut state.lobby_overlay, dt, &state.lobby_view.snapshot);
+    lobby_overlay::update_overlay(
+        &mut state.lobby_overlay,
+        dt,
+        &state.lobby_session.runtime_view().snapshot,
+    );
     queue_lobby_sounds(state);
     if pack_sync::poll(state) {
         if crate::screens::pack_sync::update(&mut state.pack_sync_overlay, dt) {
@@ -11734,31 +11770,8 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
         return start_reload_song_dirs(state, reload_dirs);
     }
 
-    match state.out_prompt {
-        OutPromptState::PressStartForOptions { elapsed } => {
-            let elapsed = elapsed + dt.max(0.0);
-            if elapsed >= SHOW_OPTIONS_MESSAGE_SECONDS {
-                // Preserve the v0.5.855 transition semantics: the prompt is
-                // finished before Gameplay entry begins. The shell can retain
-                // the previously presented frame while asynchronous loading
-                // completes, but this state must not survive a later return.
-                clear_preview(state);
-                state.out_prompt = OutPromptState::None;
-                return ThemeEffect::NavigateNoFade(Screen::Gameplay);
-            }
-            state.out_prompt = OutPromptState::PressStartForOptions { elapsed };
-            return ThemeEffect::None;
-        }
-        OutPromptState::EnteringOptions { elapsed } => {
-            let elapsed = elapsed + dt.max(0.0);
-            if elapsed >= ENTERING_OPTIONS_TOTAL_SECONDS {
-                state.out_prompt = OutPromptState::None;
-                return ThemeEffect::NavigateNoFade(Screen::PlayerOptions);
-            }
-            state.out_prompt = OutPromptState::EnteringOptions { elapsed };
-            return ThemeEffect::None;
-        }
-        OutPromptState::None => {}
+    if state.song_launch_prompt != SongLaunchPrompt::Hidden {
+        return ThemeEffect::None;
     }
 
     if let ExitPromptState::Active {
@@ -11806,8 +11819,21 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
         update_overlay_nav_hold(state);
     }
 
-    let wheel_moving = advance_nav_hold(state, dt);
-    if wheel_moving {
+    let wheel_moving = state.chance_lock_velocity.is_none() && advance_nav_hold(state, dt);
+    if let Some(velocity) = &mut state.chance_lock_velocity
+        && dt > 0.0
+    {
+        let dt = dt.clamp(0.0, 0.1);
+        let offset = state.wheel_offset_from_selection.clamp(-0.3, 0.3);
+        *velocity = (*velocity - 7.0 * offset) * (1.0 - 4.0 * dt);
+        let offset = velocity.mul_add(dt, offset).clamp(-0.3, 0.3);
+        if offset.abs() < 0.01 && velocity.abs() < 0.01 {
+            *velocity = 0.0;
+            state.wheel_offset_from_selection = 0.0;
+        } else {
+            state.wheel_offset_from_selection = offset;
+        }
+    } else if wheel_moving {
         match state.nav_key_held_direction {
             Some(dir) => music_wheel_update_hold_scroll(state, dt, dir),
             None => music_wheel_settle_offset(state, dt),
@@ -11824,7 +11850,7 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
         state.policy.interaction.wheel_switch_speed,
         dt,
     ) || selection_changed && !wheel_change_handled {
-        queue_sfx(state, "assets/sounds/change.ogg");
+        queue_audio(state, AudioRequest::PlayUiCue(deadsync_theme::UiCue::Wheel));
     }
     if selection_changed {
         state.prev_selected_index = state.selected_index;
@@ -11833,10 +11859,7 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
         state.cdtitle_spin_elapsed = 0.0;
         state.cdtitle_anim_elapsed = 0.0;
 
-        if matches!(
-            state.entries.get(state.selected_index),
-            Some(MusicWheelEntry::PackHeader { .. })
-        ) {
+        if focused_song(state).is_none() {
             state.displayed_chart_p1 = None;
             state.displayed_chart_p2 = None;
         }
@@ -11847,10 +11870,14 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
         }
     }
 
-    let selected_song_for_cache = match state.entries.get(state.selected_index) {
-        Some(MusicWheelEntry::Song(song)) => Some(song.clone()),
-        _ => None,
-    };
+    if matches!(
+        state.entries.get(state.selected_index),
+        Some(MusicWheelEntry::Random(WheelRandomAction::Portal))
+    ) && allow_gs_fetch_for_selection(state)
+    {
+        prepare_portal_song(state);
+    }
+    let selected_song_for_cache = focused_song(state).cloned();
     if let Some(song) = selected_song_for_cache {
         let play_style = state.session.play_style;
         ensure_chart_cache_for_song(
@@ -11872,10 +11899,7 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
 
     // Keep banner/CDTitle aligned to the restored wheel selection even while
     // overlays are visible; only preview/GS fetches are paused under overlays.
-    let selected_song = match state.entries.get(state.selected_index) {
-        Some(MusicWheelEntry::Song(song)) => Some(song.clone()),
-        _ => None,
-    };
+    let selected_song = focused_song(state).cloned();
     clear_stale_preview(
         state,
         selected_song.as_ref(),
@@ -12203,7 +12227,15 @@ pub fn refresh_from_song_packs(state: &mut State, song_packs: Vec<SongPack>) {
     refresh_after_reload(state, song_packs);
 }
 
+pub fn release_chance_lock(state: &mut State) {
+    if state.chance_lock_velocity.take().is_some() {
+        state.wheel_offset_from_selection = 0.0;
+        clear_nav_hold(state);
+    }
+}
+
 pub fn reset_preview_after_gameplay(state: &mut State, history: SelectMusicHistoryView) {
+    release_chance_lock(state);
     state.history = history;
     state.folder_stats.clear_summaries();
     let was_recent_sort = state.sort_mode == WheelSortMode::Recent;
@@ -12229,7 +12261,7 @@ pub fn reset_preview_after_gameplay(state: &mut State, history: SelectMusicHisto
 }
 
 pub fn prime_displayed_chart_data(state: &mut State) {
-    let Some(MusicWheelEntry::Song(song)) = state.entries.get(state.selected_index) else {
+    let Some(song) = focused_song(state) else {
         state.displayed_chart_p1 = None;
         state.displayed_chart_p2 = None;
         return;
@@ -12249,16 +12281,10 @@ pub fn prime_displayed_chart_data(state: &mut State) {
         .map(|chart_ix| DisplayedChart { song, chart_ix });
 }
 
-pub const fn take_pending_replay(
-    state: &mut State,
-) -> Option<select_music_menu::ReplayStartPayload> {
-    state.pending_replay.take()
-}
-
 #[inline(always)]
 pub fn allows_late_join(state: &State) -> bool {
     state.reload_ui.is_none()
-        && state.out_prompt == OutPromptState::None
+        && state.song_launch_prompt == SongLaunchPrompt::Hidden
         && state.exit_prompt == ExitPromptState::None
         && state.select_music_menu.is_hidden()
         && matches!(
@@ -12278,17 +12304,13 @@ pub fn allows_late_join(state: &State) -> bool {
         && !state.pad_config_overlay_visible
 }
 
-#[must_use]
-pub const fn gameplay_preload_due(state: &State) -> bool {
-    matches!(
-        state.out_prompt,
-        OutPromptState::PressStartForOptions { .. }
-    )
+pub fn sync_song_launch_prompt(state: &mut State, prompt: SongLaunchPrompt) {
+    state.song_launch_prompt = prompt;
 }
 
-#[must_use]
-pub const fn gameplay_preload_cancelled(state: &State) -> bool {
-    matches!(state.out_prompt, OutPromptState::EnteringOptions { .. })
+pub fn stop_song_launch_preview(state: &mut State, effects: &mut Vec<ThemeEffect>) {
+    clear_preview(state);
+    append_pending_runtime(state, ThemeEffect::None, effects);
 }
 
 // Fast non-allocating formatters where possible
@@ -12335,8 +12357,9 @@ fn format_chart_length_hashed(key: i32) -> Arc<str> {
 
 #[inline(always)]
 fn allow_gs_fetch_for_selection(state: &State) -> bool {
-    state.nav_key_held_direction.is_none()
-        && state.wheel_offset_from_selection.abs() < 0.0001
+    (state.chance_lock_velocity.is_some()
+        || (state.nav_key_held_direction.is_none()
+            && state.wheel_offset_from_selection.abs() < 0.0001))
         && state.time_since_selection_change >= PREVIEW_DELAY_SECONDS
 }
 
@@ -12521,6 +12544,7 @@ fn test_folder_stats_song(index: usize) -> Arc<SongData> {
         .iter()
         .enumerate()
         .map(|(difficulty_index, difficulty)| ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".to_string(),
             difficulty: (*difficulty).to_string(),
             description: String::new(),
@@ -12599,6 +12623,7 @@ fn test_media_song(index: usize) -> Arc<SongData> {
         first_second: 0.0,
         total_length_seconds: 120,
         precise_last_second_seconds: 120.0,
+        precise_note_first_second_seconds: None,
         precise_note_last_second_seconds: Some(120.0),
         last_second_hint: 0.0,
         charts: Vec::new(),
@@ -12608,7 +12633,7 @@ fn test_media_song(index: usize) -> Arc<SongData> {
 fn push_folder_stats_overlay(
     actors: &mut Vec<Actor>,
     state: &State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     side: profile_data::PlayerSide,
     display_name: &str,
     target_chart_type: &str,
@@ -12791,7 +12816,7 @@ const fn solo_runtime_side(
 
 #[inline(always)]
 fn selected_chart_cache_matches(state: &State, play_style: profile_data::PlayStyle) -> bool {
-    let Some(MusicWheelEntry::Song(song)) = state.entries.get(state.selected_index) else {
+    let Some(song) = focused_song(state) else {
         return false;
     };
     state
@@ -12805,7 +12830,7 @@ fn immediate_selected_charts(
     state: &State,
     play_style: profile_data::PlayStyle,
 ) -> [Option<&ChartData>; 2] {
-    let Some(MusicWheelEntry::Song(song)) = state.entries.get(state.selected_index) else {
+    let Some(song) = focused_song(state) else {
         return [None, None];
     };
     if !selected_chart_cache_matches(state, play_style) {
@@ -12838,6 +12863,7 @@ pub struct MusicWheelRuntimeToken {
     play_style: profile_data::PlayStyle,
     fetch_allowed: bool,
     policy: crate::views::SelectMusicWheelPolicyView,
+    show_golf_pars: bool,
 }
 
 pub fn music_wheel_runtime_token(state: &State) -> MusicWheelRuntimeToken {
@@ -12854,6 +12880,7 @@ pub fn music_wheel_runtime_token(state: &State) -> MusicWheelRuntimeToken {
         play_style,
         fetch_allowed: allow_gs_fetch_for_selection(state),
         policy: state.policy.wheel,
+        show_golf_pars: state.policy.presentation.show_golf_pars,
     }
 }
 
@@ -12884,7 +12911,13 @@ pub fn music_wheel_runtime_request(state: &State) -> MusicWheelRuntimeRequest<'_
         ],
         play_style,
         Some(&state.wheel_song_meta),
-        meter_sort_section_meter(state.sort_mode, state.expanded_pack_name.as_deref()),
+        music_wheel::WheelSlotOptions {
+            sort_meter: meter_sort_section_meter(
+                state.sort_mode,
+                state.expanded_pack_name.as_deref(),
+            ),
+            show_golf_pars: state.policy.presentation.show_golf_pars,
+        },
     );
     let (selected_chart_hashes, selected_is_srpg, selected_is_itl) =
         match slots[MUSIC_WHEEL_SLOT_COUNT / 2] {
@@ -13095,7 +13128,7 @@ mod select_heart_rate_tests {
 pub fn push_actors(
     actors: &mut Vec<Actor>,
     state: &State,
-    asset_manager: &AssetManager,
+    asset_manager: &dyn AssetView,
     stage_number: usize,
     visual_policy: crate::views::SimplyLoveVisualPolicyView,
 ) {
@@ -13328,7 +13361,9 @@ pub fn push_actors(
                 format_padded_time((total_sec / f64::from(music_rate)) as f32),
             )
         }
-        None => (cached_str_ref(""), cached_str_ref(""), cached_str_ref("")),
+        Some(MusicWheelEntry::Random(_)) | None => {
+            (cached_str_ref(""), cached_str_ref(""), cached_str_ref(""))
+        }
     };
 
     let info_box_children = state
@@ -13359,7 +13394,10 @@ pub fn push_actors(
 
     let cycle_elapsed = state.session_elapsed - state.step_artist_cycle_base;
 
-    let step_artist_expanded = presentation.step_artist_expanded && !is_versus;
+    let step_artist_expanded = !is_versus && matches!(
+        presentation.step_artist_box_mode,
+        deadsync_config::theme::SelectMusicStepArtistBoxMode::Expanded
+    );
     let step_artist_layout = if step_artist_expanded {
         step_artist_bar::StepArtistBarLayout::Expanded
     } else {
@@ -13560,6 +13598,7 @@ pub fn push_actors(
                     size: [SizeSpec::Px(panel_w), SizeSpec::Px(graph_h)],
                     tint: [1.0; 4],
                     vertices: mesh,
+                    vertex_color_encoding: Default::default(),
                     visible: true,
                     blend: BlendMode::Alpha,
                     z: 0,
@@ -14105,81 +14144,17 @@ pub fn push_actors(
     let lst_cy = screen_center_y() + 67.0;
     actors.push(act!(quad: align(0.5, 0.5): xy(lst_cx, lst_cy): setsize(32.0, 152.0): z(120): diffuse(UI_BOX_BG_COLOR[0], UI_BOX_BG_COLOR[1], UI_BOX_BG_COLOR[2], UI_BOX_BG_COLOR[3])));
 
-    const VISIBLE_STEPS_SLOTS: usize = 5;
-    let (steps_song, sel_p1, sel_p2) = match entry_opt {
-        Some(MusicWheelEntry::Song(song)) => (
-            Some(song),
-            state.selected_steps_index,
-            state.p2_selected_steps_index,
-        ),
-        _ => (
-            None,
-            state.preferred_difficulty_index,
-            state.p2_preferred_difficulty_index,
-        ),
+    let steps_song = match entry_opt {
+        Some(MusicWheelEntry::Song(song)) => Some(song),
+        _ => None,
     };
-    let steps_cache_matches = match steps_song {
-        Some(song) => {
-            state
-                .cached_song
-                .as_ref()
-                .is_some_and(|cached_song| Arc::ptr_eq(cached_song, song))
-                && state.cached_chart_type == target_chart_type
-        }
-        None => false,
-    };
-    let edit_indices: &[usize] = if steps_cache_matches {
-        state
-            .cached_edits
-            .as_ref()
-            .and_then(|cache| {
-                let song = steps_song?;
-                (Arc::ptr_eq(&cache.song, song) && cache.chart_type == target_chart_type)
-                    .then_some(cache.indices.as_slice())
-            })
-            .unwrap_or(&[])
-    } else {
-        &[]
-    };
-    let list_len = if steps_song.is_some() {
-        NUM_STANDARD_DIFFICULTIES + edit_indices.len()
-    } else {
-        NUM_STANDARD_DIFFICULTIES
-    };
-    let sel_p1 = sel_p1.min(list_len.saturating_sub(1));
-    let sel_p2 = sel_p2.min(list_len.saturating_sub(1));
-    let focus_sel = if is_versus {
-        sel_p1.max(sel_p2)
-    } else {
-        sel_p1
-    };
-    let top_index = if list_len > VISIBLE_STEPS_SLOTS {
-        // Simply Love: keep Edit charts off-screen until you scroll past Expert.
-        // Once you're in Edit charts, keep the selected chart in the bottom slot and
-        // shift the other difficulties upward as you move deeper.
-        focus_sel
-            .saturating_sub(VISIBLE_STEPS_SLOTS - 1)
-            .min(list_len - VISIBLE_STEPS_SLOTS)
-    } else {
-        0
-    };
-
-    for slot in 0..VISIBLE_STEPS_SLOTS {
+    const VISIBLE_STEPS_SLOTS: usize = SELECT_MUSIC_DIFFICULTY_ROWS;
+    let (difficulty_rows, [sel_p1, sel_p2]) = difficulty_rows(state, steps_song);
+    let top_index = difficulty_rows[0].step_index;
+    for (slot, row) in difficulty_rows.into_iter().enumerate() {
         let y = (slot as i32 - 2) as f32 * 30.0;
         actors.push(act!(quad: align(0.5, 0.5): xy(lst_cx, lst_cy + y): setsize(28.0, 28.0): z(121): diffuse(0.059, 0.059, 0.059, 1.0)));
-        let idx = top_index + slot;
-        if idx >= list_len {
-            continue;
-        }
-        let chart = if steps_cache_matches {
-            steps_song.and_then(|song| {
-                chart_ix_for_steps_index(&state.cached_standard_chart_ixs, idx, edit_indices)
-                    .and_then(|chart_ix| song.charts.get(chart_ix))
-            })
-        } else {
-            None
-        };
-        if let Some(chart) = chart {
+        if let Some(chart) = row.chart {
             let c = color::difficulty_rgba_with_scheme(
                 &chart.difficulty,
                 state.active_color_index,
@@ -14190,7 +14165,7 @@ pub fn push_actors(
     }
 
     // Music Wheel
-    let selection_animation_beat = sl_selection_anim_beat(entry_opt, state);
+    let selection_animation_beat = selection_anim_beat(state);
     music_wheel::push(
         actors,
         music_wheel::MusicWheelParams {
@@ -14429,6 +14404,20 @@ pub fn push_actors(
         ));
     }
 
+    push_select_music_overlays(actors, state, asset_manager, visual_policy, true, None);
+}
+
+/// Draw the existing auxiliary screens over whichever wheel layout the shell mounted.
+pub fn push_select_music_overlays(
+    actors: &mut Vec<Actor>,
+    state: &State,
+    asset_manager: &dyn AssetView,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+    show_launch_prompt: bool,
+    profile_picker_renderer: Option<
+        fn(&mut Vec<Actor>, deadsync_theme::profile_picker::ProfilePickerScreenView<'_>, bool),
+    >,
+) {
     if let Some(reload) = &state.reload_ui {
         push_reload_overlay(actors, reload, state.active_color_index);
         return;
@@ -14444,6 +14433,10 @@ pub fn push_actors(
         return;
     }
     if let Some(overlay) = state.profile_switch_overlay.as_ref() {
+        if let Some(render) = profile_picker_renderer {
+            profile_boxes::with_screen_view(overlay, 1.0, |view| render(actors, view, true));
+            return;
+        }
         actors.push(act!(quad:
             align(0.0, 0.0):
             xy(0.0, 0.0):
@@ -14540,14 +14533,24 @@ pub fn push_actors(
         actors,
         &state.lobby_overlay,
         state.active_color_index,
-        &state.lobby_view.snapshot,
-        state.lobby_view.reconnect_status_text.as_deref(),
+        &state.lobby_session.runtime_view().snapshot,
+        state
+            .lobby_session
+            .runtime_view()
+            .reconnect_status_text
+            .as_deref(),
         state.policy.machine_font,
     ) {
         return;
     }
 
-    if let Some(joined) = state.lobby_view.snapshot.joined_lobby.as_ref() {
+    if let Some(joined) = state
+        .lobby_session
+        .runtime_view()
+        .snapshot
+        .joined_lobby
+        .as_ref()
+    {
         let mut cache = state.lobby_hud_cache.borrow_mut();
         lobby_hud::push_cached_panel(
             actors,
@@ -14613,7 +14616,7 @@ pub fn push_actors(
     }
 
     // Simply Love ScreenSelectMusic out transition: "Press &START; for options"
-    if state.out_prompt != OutPromptState::None {
+    if show_launch_prompt && state.song_launch_prompt != SongLaunchPrompt::Hidden {
         actors.push(act!(quad:
             align(0.0, 0.0): xy(0.0, 0.0):
             zoomto(screen_width(), screen_height()):
@@ -14624,8 +14627,8 @@ pub fn push_actors(
             linear(TRANSITION_OUT_DURATION): cropbottom(-0.5): alpha(1.0)
         ));
 
-        match state.out_prompt {
-            OutPromptState::PressStartForOptions { .. } => {
+        match state.song_launch_prompt {
+            SongLaunchPrompt::OfferOptions => {
                 actors.push(act!(text:
                     font(machine_font_key(state.policy.machine_font, FontRole::Header)):
                     settext(tr("SelectMusic", "PressStartForOptions")):
@@ -14636,7 +14639,7 @@ pub fn push_actors(
                     z(1401)
                 ));
             }
-            OutPromptState::EnteringOptions { .. } => {
+            SongLaunchPrompt::EnteringOptions => {
                 // Fade out "Press Start for options"
                 actors.push(act!(text:
                     font(machine_font_key(state.policy.machine_font, FontRole::Header)):
@@ -14663,7 +14666,7 @@ pub fn push_actors(
                     sleep(ENTERING_OPTIONS_HOLD_SECONDS)
                 ));
             }
-            OutPromptState::None => {}
+            SongLaunchPrompt::Hidden => {}
         }
     }
 
@@ -14824,7 +14827,7 @@ fn push_song_delete_prompt(actors: &mut Vec<Actor>, state: &State) {
     ));
 }
 
-pub fn get_actors(state: &State, asset_manager: &AssetManager, stage_number: usize) -> Vec<Actor> {
+pub fn get_actors(state: &State, asset_manager: &dyn AssetView, stage_number: usize) -> Vec<Actor> {
     let mut actors = Vec::with_capacity(256);
     push_actors(
         &mut actors,
@@ -15030,20 +15033,107 @@ fn handle_exit_prompt_input(state: &mut State, ev: &InputEvent) -> ThemeEffect {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fallback_banner_key_preserves_color_cycle() {
+        assert_eq!(super::resolve_wheel_banner(None, false, 0).as_ref(), "banner1.png");
+        assert_eq!(super::resolve_wheel_banner(None, true, -1).as_ref(), "banner1.png");
+        assert_eq!(super::resolve_wheel_banner(None, false, -1).as_ref(), "banner12.png");
+    }
+
+    #[test]
+    fn density_graph_wrapper_handles_missing_and_populated_charts() {
+        assert!(super::build_density_graph_mesh(None, false).is_none());
+        let source = super::DensityGraphSource {
+            max_nps: 8.0,
+            measure_nps_vec: vec![2.0, 8.0, 4.0],
+            measure_seconds_vec: vec![0.0, 1.0, 2.0],
+            first_second: 0.0,
+            last_second: 2.0,
+        };
+
+        assert!(super::build_density_graph_mesh(Some(source), true).is_some());
+    }
+
     use super::{
         PREVIEW_DELAY_SECONDS, SyncGraphCols, WheelSortMode, append_pending_runtime,
-        banner_texture_key, build_displayed_entries, build_local_lobby_song_info,
+        banner_texture_key, build_displayed_entries,
         build_playlist_entries_from_text, build_playlist_song_lookup, build_sync_heat_image,
         current_preview_path, delayed_selection_updates_blocked, dispatch_menu_action,
         first_song_entry_index, handle_downloads_overlay_raw_key,
         handle_profile_switch_overlay_input, init_placeholder, keymap_has_player_input,
         maybe_prewarm_replaygain_for_pack, maybe_refresh_select_music_leaderboard,
         prepend_pending_effect, profile_boxes, reset_preview_after_gameplay,
-        select_music_lobby_lock_text, select_music_lobby_lock_text_for, solo_runtime_side,
+        select_music_lobby_lock_text, solo_runtime_side,
         steps_index_for_side, sync_beat_axis_rows, sync_beat_marker_rows, sync_beat_row_y,
-        sync_bias_axis_pos, sync_graph_cols, sync_lobby_select_music, sync_low_confidence_warning,
+        sync_bias_axis_pos, sync_graph_cols, sync_low_confidence_warning,
         sync_overlay_graph_size,
     };
+
+    #[test]
+    fn replay_selection_emits_the_selected_recording_with_its_start_cue() {
+        use super::{AudioRequest, ThemeEffect, score_data, select_music_menu};
+        use crate::SimplyLoveRuntimeRequest;
+        use deadsync_core::input::InputSource;
+        use deadsync_input::{InputEvent, VirtualAction};
+        use std::time::Instant;
+
+        let mut state = select_lr_state(
+            deadsync_profile::PlayStyle::Single,
+            deadsync_profile::PlayerSide::P1,
+        );
+        let replay = vec![score_data::ReplayEdge {
+            event_music_time_ns: 15,
+            lane_index: 0,
+            pressed: true,
+            source: InputSource::Keyboard,
+        }];
+        let edge_storage = replay.as_ptr();
+        super::sync_machine_replays(
+            &mut state,
+            vec![score_data::MachineReplayEntry {
+                rank: 1,
+                name: "AAA".into(),
+                score: 9876.0,
+                date: String::new(),
+                is_fail: false,
+                replay_beat0_time_ns: 10,
+                replay,
+            }],
+        );
+        select_music_menu::update_replay_overlay(
+            &mut state.replay_overlay,
+            select_music_menu::REPLAY_INPUT_LOCK_SECONDS,
+        );
+        let now = Instant::now();
+        let event = InputEvent::new(
+            VirtualAction::p1_start,
+            0,
+            true,
+            InputSource::Keyboard,
+            now,
+            0,
+            now,
+            now,
+        );
+        let effect = super::handle_replay_overlay_input(&mut state, &event);
+        let mut effects = Vec::new();
+        append_pending_runtime(&mut state, effect, &mut effects);
+        let [
+            ..,
+            ThemeEffect::Runtime(SimplyLoveRuntimeRequest::Audio(AudioRequest::PlaySfx(
+                "assets/sounds/start.ogg",
+            ))),
+            ThemeEffect::Runtime(SimplyLoveRuntimeRequest::StartReplay(request)),
+        ] = effects.as_slice() else {
+            panic!("expected a start cue followed by the replay request");
+        };
+        assert!(matches!(
+            state.replay_overlay,
+            select_music_menu::ReplayOverlayState::Hidden
+        ));
+        assert_eq!(request.replay.as_ptr(), edge_storage);
+        assert_eq!(request.replay_beat0_time_ns, 10);
+    }
 
     #[test]
     fn music_wheel_caps_held_fast_scroll_sounds_but_not_individual_taps() {
@@ -15116,7 +15206,7 @@ mod tests {
     use deadsync_online::lobbies as lobby_data;
     use deadsync_profile as profile_data;
     use null_or_die::GraphOrientation;
-    use rustc_hash::FxHashSet;
+    use deadlib_hash::FxHashSet;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -15327,12 +15417,16 @@ mod tests {
                 .expect("test song should have a selected chart")
                 .short_hash
                 .clone();
-        let scorebox = |chart_hash: String| crate::views::ScoreboxSideView {
+        let scorebox = |chart_hash: String| deadsync_theme::views::ScoreboxSideView {
             joined: true,
             chart_hash: Some(chart_hash),
-            machine_itg: Some(crate::views::ScoreboxMachineView {
+            machine_itg: Some(deadsync_theme::views::ScoreboxMachineView {
                 name: "LEAK".to_string(),
                 score_10000: 9999.0,
+                failed: false,
+            }),
+            local_itg: Some(deadsync_theme::views::ScoreboxLocalView {
+                score_10000: 9876.0,
                 failed: false,
             }),
             ..Default::default()
@@ -15343,12 +15437,12 @@ mod tests {
             crate::views::SelectMusicRuntimeView {
                 scoreboxes: Some([
                     scorebox("previous-chart".to_string()),
-                    crate::views::ScoreboxSideView::default(),
+                    deadsync_theme::views::ScoreboxSideView::default(),
                 ]),
                 ..Default::default()
             },
         );
-        let stale_actors = super::get_actors(&state, &deadlib_assets::AssetManager::new(), 1);
+        let stale_actors = super::get_actors(&state, &deadlib_assets::AssetManager::<()>::new(), 1);
         assert!(
             !stale_actors
                 .iter()
@@ -15359,18 +15453,22 @@ mod tests {
                 .iter()
                 .any(|actor| actor_has_text(actor, "99.99%"))
         );
+        let stale = super::select_music_view(&state, 1, None).players[0];
+        assert!(stale.chart.is_some());
+        assert!(stale.local_records.machine.is_none());
+        assert!(stale.local_records.personal.is_none());
 
         super::sync_runtime_view(
             &mut state,
             crate::views::SelectMusicRuntimeView {
                 scoreboxes: Some([
-                    scorebox(current_hash),
-                    crate::views::ScoreboxSideView::default(),
+                    scorebox(current_hash.clone()),
+                    deadsync_theme::views::ScoreboxSideView::default(),
                 ]),
                 ..Default::default()
             },
         );
-        let matched_actors = super::get_actors(&state, &deadlib_assets::AssetManager::new(), 1);
+        let matched_actors = super::get_actors(&state, &deadlib_assets::AssetManager::<()>::new(), 1);
         assert!(
             matched_actors
                 .iter()
@@ -15381,6 +15479,21 @@ mod tests {
                 .iter()
                 .any(|actor| actor_has_text(actor, "99.99%"))
         );
+
+        state.session.player_side = profile_data::PlayerSide::P2;
+        state.session.joined = [false, true];
+        super::sync_runtime_view(
+            &mut state,
+            crate::views::SelectMusicRuntimeView {
+                scoreboxes: Some([scorebox(current_hash.clone()), scorebox(current_hash)]),
+                ..Default::default()
+            },
+        );
+        let [p1, p2] = super::select_music_view(&state, 1, None).players;
+        assert!(p1.chart.is_none());
+        assert!(p1.local_records.machine.is_none());
+        assert_eq!(p2.local_records.machine.unwrap().name, "LEAK");
+        assert_eq!(p2.local_records.personal.unwrap().percent(), 98.76);
     }
 
     fn versus_scorebox_state(
@@ -15409,7 +15522,7 @@ mod tests {
                     .expect("versus test song should have a chart for each side")
                     .short_hash
                     .clone();
-            state.scoreboxes[side_idx] = crate::views::ScoreboxSideView {
+            state.scoreboxes[side_idx] = deadsync_theme::views::ScoreboxSideView {
                 joined: true,
                 chart_hash: Some(chart_hash),
                 online_active: true,
@@ -15623,6 +15736,54 @@ mod tests {
         let fallback_b = banner_texture_key(&state);
         assert_eq!(fallback_a.as_ref(), "banner12.png");
         assert!(Arc::ptr_eq(&fallback_a, &fallback_b));
+    }
+
+    #[test]
+    fn shared_select_music_view_keeps_the_focused_song_and_stage_prompt() {
+        use super::MusicWheelEntry;
+
+        let mut state = init_placeholder();
+        let selected = test_song("First chart");
+        state.entries = vec![
+            MusicWheelEntry::PackHeader {
+                name: Arc::from("Pack"),
+                original_index: 0,
+                banner_path: None,
+                song_count: 2,
+                pack_key: Some(Arc::from("Pack")),
+                parent_series: None,
+            },
+            MusicWheelEntry::Song(Arc::clone(&selected)),
+            MusicWheelEntry::Song(test_song("Second chart")),
+        ];
+        state.selected_index = 1;
+        state.selected_steps_index = 3;
+        state.session.joined = [false, true];
+        state.expanded_pack_name = Some(Arc::from("Pack"));
+        state.current_banner_key = Arc::from("selected/banner");
+        state.policy.media.show_banners = true;
+        state.policy.presentation.show_stage_display = true;
+        super::sync_song_launch_prompt(&mut state, super::SongLaunchPrompt::OfferOptions);
+
+        let view = super::select_music_view(&state, 4, Some(&state.current_banner_key));
+        let center = super::SELECT_MUSIC_WHEEL_ROWS / 2;
+        assert_eq!(view.rows[0].unwrap().title, "Second chart");
+        assert_eq!(view.rows[1].unwrap().title, "Pack");
+        assert!(view.rows[center - 1].unwrap().expanded);
+        assert_eq!(view.rows[center].unwrap().title, "First chart");
+        assert_eq!(view.rows[center + 1].unwrap().title, "Second chart");
+        assert_eq!(view.song.unwrap().title, selected.title);
+        assert_eq!(view.stage_number, Some(4));
+        assert_eq!(view.prompt, super::SelectMusicPrompt::OfferOptions);
+        assert!(view.players[1].joined);
+        assert_eq!(view.players[1].step_index, 3);
+        assert!(Arc::ptr_eq(view.banner_texture.unwrap(), &state.current_banner_key));
+
+        state.test_input_overlay_visible = true;
+        let unrelated: Arc<str> = Arc::from("other/banner");
+        let view = super::select_music_view(&state, 4, Some(&unrelated));
+        assert_eq!(view.prompt, super::SelectMusicPrompt::Hidden);
+        assert!(view.banner_texture.is_none());
     }
 
     #[test]
@@ -15914,6 +16075,7 @@ mod tests {
 
     #[test]
     fn embedded_profile_consumer_preserves_sound_before_selection() {
+        crate::tests::init_paths();
         let mut state = init_placeholder();
         let mut overlay = profile_boxes::init(ProfilePickerView::default());
         profile_boxes::set_fast_switch(&mut overlay, true);
@@ -15949,6 +16111,7 @@ mod tests {
 
     #[test]
     fn embedded_profile_consumer_forwards_sound_only_effects() {
+        crate::tests::init_paths();
         let mut overlay = profile_boxes::init(ProfilePickerView::default());
         profile_boxes::set_joined(&mut overlay, false, false);
         let mut effects = Vec::with_capacity(1);
@@ -15969,6 +16132,7 @@ mod tests {
 
     #[test]
     fn embedded_profile_consumer_suppresses_cancel_navigation() {
+        crate::tests::init_paths();
         let mut state = init_placeholder();
         let mut overlay = profile_boxes::init(ProfilePickerView::default());
         profile_boxes::set_fast_switch(&mut overlay, true);
@@ -15987,8 +16151,233 @@ mod tests {
         assert!(effects.is_empty());
     }
 
+    fn late_join_chart_state(
+        style: profile_data::PlayStyle,
+        active_side: profile_data::PlayerSide,
+        difficulties: &[&str],
+        selected_steps: usize,
+    ) -> super::State {
+        let mut song = (*super::test_folder_stats_song(0)).clone();
+        let template = song.charts[0].clone();
+        song.charts = difficulties
+            .iter()
+            .enumerate()
+            .map(|(index, difficulty)| {
+                let mut chart = template.clone();
+                chart.chart_type = style.chart_type().to_string();
+                chart.difficulty = (*difficulty).to_string();
+                chart.description = format!("Chart {index}");
+                chart.short_hash = format!("join-{index}");
+                chart.music_path = Some(PathBuf::from("Songs/Join/music.ogg"));
+                chart.max_nps = 4.0 * (index + 1) as f64;
+                chart.measure_nps_vec = vec![chart.max_nps];
+                chart.measure_seconds_vec = vec![0.0];
+                chart
+            })
+            .collect();
+        let mut incompatible = template;
+        incompatible.chart_type = "dance-double".to_string();
+        song.charts.push(incompatible);
+
+        let mut state = init_placeholder();
+        state.session.play_style = style;
+        state.session.player_side = active_side;
+        state.session.joined = [
+            active_side == profile_data::PlayerSide::P1,
+            active_side == profile_data::PlayerSide::P2,
+        ];
+        state.entries = vec![super::MusicWheelEntry::Song(Arc::new(song))];
+        state.selected_index = 0;
+        state.selected_steps_index = selected_steps;
+        state.preferred_difficulty_index = 4;
+        state.p2_selected_steps_index = 2;
+        state.p2_preferred_difficulty_index = 2;
+        state.policy.media.show_previews = false;
+        super::prime_displayed_chart_data(&mut state);
+        state
+    }
+
+    fn assert_late_join_charts_and_density(state: &mut super::State, expected: [usize; 2]) {
+        assert_eq!(
+            [state.selected_steps_index, state.p2_selected_steps_index],
+            expected
+        );
+        let super::MusicWheelEntry::Song(song) = &state.entries[state.selected_index] else {
+            panic!("expected selected song");
+        };
+        let song = song.clone();
+        let charts = expected.map(|index| {
+            song.chart_for_steps_index(state.session.play_style.chart_type(), index)
+                .expect("selection must resolve to a compatible chart")
+        });
+        for (displayed, chart) in [
+            state.displayed_chart_p1.as_ref(),
+            state.displayed_chart_p2.as_ref(),
+        ]
+        .into_iter()
+        .zip(charts)
+        {
+            let displayed = displayed.expect("chart details must be available immediately");
+            assert_eq!(
+                displayed.song.charts[displayed.chart_ix].short_hash,
+                chart.short_hash
+            );
+        }
+
+        let mut graphs = [None, None];
+        for _ in 0..12 {
+            let mut effects = Vec::new();
+            super::update(
+                state,
+                1.0 / 60.0,
+                &super::SmxAssignmentView::default(),
+                &mut effects,
+            );
+            for effect in effects {
+                if let ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Media(
+                    crate::SimplyLoveMediaRequest::DensityGraph { slot, chart_opt },
+                )) = effect
+                {
+                    let index = match slot {
+                        super::DensityGraphSlot::SelectMusicP1 => 0,
+                        super::DensityGraphSlot::SelectMusicP2 => 1,
+                    };
+                    graphs[index] = chart_opt;
+                }
+            }
+            if graphs.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        for (graph, chart) in graphs.into_iter().zip(charts) {
+            let graph = graph.expect("density must refresh without moving the wheel");
+            assert!(!graph.measure_nps_vec.is_empty());
+            assert_eq!(graph.max_nps, chart.max_nps);
+            assert_eq!(graph.measure_nps_vec, chart.measure_nps_vec);
+            assert_eq!(graph.measure_seconds_vec, chart.measure_seconds_vec);
+        }
+        assert_eq!(
+            [state.selected_steps_index, state.p2_selected_steps_index],
+            expected
+        );
+    }
+
+    #[test]
+    fn late_join_guest_uses_first_playable_chart_and_retains_expert() {
+        use profile_data::{PlayStyle, PlayerSide};
+        for (single, versus) in [
+            (PlayStyle::Single, PlayStyle::Versus),
+            (PlayStyle::PumpSingle, PlayStyle::PumpVersus),
+        ] {
+            for active_side in [PlayerSide::P1, PlayerSide::P2] {
+                for (difficulties, first) in [
+                    (&["Challenge"][..], 4),
+                    (&["Hard", "Challenge"][..], 3),
+                    (&["Easy", "Challenge"][..], 1),
+                ] {
+                    for preferred in [2, 4] {
+                        let mut state = late_join_chart_state(single, active_side, difficulties, 4);
+                        let join_side = if active_side == PlayerSide::P1 {
+                            PlayerSide::P2
+                        } else {
+                            PlayerSide::P1
+                        };
+                        let joined = super::SelectMusicSessionView {
+                            play_style: versus,
+                            joined: [true, true],
+                            ..state.session
+                        };
+                        super::apply_player_join(&mut state, joined, join_side, [preferred; 2]);
+                        let expected = if active_side == PlayerSide::P1 {
+                            [4, first]
+                        } else {
+                            [first, 4]
+                        };
+                        assert_late_join_charts_and_density(&mut state, expected);
+
+                        // Confirming the already assigned Guest profile must not
+                        // replace either current chart with its saved preference.
+                        super::apply_profile_preferences(&mut state, [None, None]);
+                        assert_late_join_charts_and_density(&mut state, expected);
+                        let incumbent_preferred = if active_side == PlayerSide::P1 {
+                            state.preferred_difficulty_index
+                        } else {
+                            state.p2_preferred_difficulty_index
+                        };
+                        assert_eq!(incumbent_preferred, 4);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_join_retains_selected_edit_and_supports_edit_only_song() {
+        use profile_data::{PlayStyle, PlayerSide};
+        for active_side in [PlayerSide::P1, PlayerSide::P2] {
+            let mut state =
+                late_join_chart_state(PlayStyle::Single, active_side, &["Edit", "Edit"], 6);
+            let join_side = if active_side == PlayerSide::P1 {
+                PlayerSide::P2
+            } else {
+                PlayerSide::P1
+            };
+            let joined = super::SelectMusicSessionView {
+                play_style: PlayStyle::Versus,
+                joined: [true, true],
+                ..state.session
+            };
+            super::apply_player_join(&mut state, joined, join_side, [2; 2]);
+            super::apply_profile_preferences(&mut state, [None, None]);
+            let expected = if active_side == PlayerSide::P1 {
+                [6, 5]
+            } else {
+                [5, 6]
+            };
+            assert_late_join_charts_and_density(&mut state, expected);
+        }
+    }
+
+    #[test]
+    fn late_join_changed_profile_resolves_missing_preference_without_resetting_partner() {
+        use profile_data::{PlayStyle, PlayerSide};
+        for active_side in [PlayerSide::P1, PlayerSide::P2] {
+            let mut state = late_join_chart_state(
+                PlayStyle::Single,
+                active_side,
+                &["Easy", "Hard", "Challenge"],
+                4,
+            );
+            let join_side = if active_side == PlayerSide::P1 {
+                PlayerSide::P2
+            } else {
+                PlayerSide::P1
+            };
+            let joined = super::SelectMusicSessionView {
+                play_style: PlayStyle::Versus,
+                joined: [true, true],
+                ..state.session
+            };
+            super::apply_player_join(&mut state, joined, join_side, [2; 2]);
+            let preferences = if join_side == PlayerSide::P1 {
+                [Some(2), None]
+            } else {
+                [None, Some(2)]
+            };
+            super::apply_profile_preferences(&mut state, preferences);
+            // Missing Medium is equally far from Easy and Hard: the first wins.
+            let expected = if active_side == PlayerSide::P1 {
+                [4, 1]
+            } else {
+                [1, 4]
+            };
+            assert_late_join_charts_and_density(&mut state, expected);
+        }
+    }
+
     #[test]
     fn late_join_profile_selection_emits_fast_request() {
+        crate::tests::init_paths();
         let joining_side = profile_data::PlayerSide::P2;
         let mut overlay = profile_boxes::init_late_join(
             ProfilePickerView::default(),
@@ -16020,6 +16409,7 @@ mod tests {
 
     #[test]
     fn opening_late_join_returns_its_preview_stop_request() {
+        crate::tests::init_paths();
         let mut state = init_placeholder();
 
         let effect = open_late_join_profile_overlay(&mut state, profile_data::PlayerSide::P2);
@@ -16066,6 +16456,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: Vec::new(),
@@ -16146,7 +16537,7 @@ mod tests {
         super::push_folder_stats_overlay(
             &mut actors,
             &state,
-            &deadlib_assets::AssetManager::new(),
+            &deadlib_assets::AssetManager::<()>::new(),
             profile_data::PlayerSide::P1,
             "Rairly",
             "dance-single",
@@ -16187,18 +16578,18 @@ mod tests {
 
         let mut state = folder_stats_state();
         state.session.guest[0] = false;
-        let assets = deadlib_assets::AssetManager::new();
+        let assets = deadlib_assets::AssetManager::<()>::new();
         // Arrow-Cloud/theme v20260901.2, PerPlayer/FolderStats.lua: show
         // columns from the best earned grade down to one star, including quints.
         for (ex_percent, star_counts, sprite_states) in [
             (99.99, [0, 1, 0, 0, 0], [1, 2, 3, 4].as_slice()),
             (100.0, [1, 0, 0, 0, 0], [0, 1, 2, 3, 4].as_slice()),
         ] {
-            let imported = serde_json::from_value(serde_json::json!({
+            let wire = serde_json::json!({
                 "3": {"score": "100.00", "grade": "Quad"},
                 "2": {"score": ex_percent}
-            }))
-            .unwrap();
+            }).to_string();
+            let imported = deadlib_serialize::json::decode_str(&wire).unwrap();
             let score = scores_from_retrieve_entry_map(&imported)
                 .to_cached_itg_score()
                 .unwrap();
@@ -16410,6 +16801,7 @@ mod tests {
             first_second: 0.0,
             total_length_seconds: 0,
             precise_last_second_seconds: 0.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: None,
             last_second_hint: 0.0,
             charts: Vec::new(),
@@ -16479,12 +16871,19 @@ mod tests {
 
         let mut disabled = init_placeholder();
         disabled.entries = vec![super::MusicWheelEntry::Song(song.clone())];
-        let effect = handle_confirm(&mut disabled);
+        let ThemeEffect::Batch(effects) = handle_confirm(&mut disabled) else {
+            panic!("expected the start sound and a confirmed song");
+        };
         assert!(matches!(
-            effect,
-            ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Audio(
-                deadsync_theme::AudioRequest::PlaySfx(_)
-            ))
+            effects.as_slice(),
+            [
+                ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Audio(
+                    deadsync_theme::AudioRequest::PlaySfx(_)
+                )),
+                ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::SongLaunch(
+                    super::SongLaunchRequest::Confirm(choice)
+                )),
+            ] if Arc::ptr_eq(&choice.song, &song)
         ));
         assert!(disabled.currently_playing_preview_song.is_none());
 
@@ -16519,73 +16918,12 @@ mod tests {
     }
 
     #[test]
-    fn gameplay_prompt_finishes_at_original_deadline_and_stops_preview() {
-        let mut state = init_placeholder();
-        let mut song = (*test_song("Slow Lua Song")).clone();
-        song.music_path = Some(PathBuf::from("Slow Lua Song/music.ogg"));
-        state.entries = vec![super::MusicWheelEntry::Song(Arc::new(song))];
-        state.policy.media.show_previews = true;
-        state.policy.media.preview_starts_immediately = true;
-        let _ = handle_confirm(&mut state);
-        assert!(super::gameplay_preload_due(&state));
-
-        let smx = deadsync_theme::views::SmxAssignmentView::default();
-        let mut effects = Vec::new();
-        super::update(
-            &mut state,
-            super::SHOW_OPTIONS_MESSAGE_SECONDS,
-            &smx,
-            &mut effects,
-        );
-        assert!(matches!(
-            effects.as_slice(),
-            [
-                ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Audio(
-                    deadsync_theme::AudioRequest::StopMusic
-                )),
-                ThemeEffect::NavigateNoFade(super::Screen::Gameplay)
-            ]
-        ));
-        assert!(!super::gameplay_preload_due(&state));
-        assert!(!super::gameplay_preload_cancelled(&state));
-        assert!(state.currently_playing_preview_song.is_none());
-
-        let repeated = super::update_impl(&mut state, 1.0, &smx);
-        assert!(matches!(repeated, ThemeEffect::None));
-    }
-
-    #[test]
-    fn start_during_gameplay_prompt_still_enters_player_options() {
-        let mut state = init_placeholder();
-        state.entries = vec![super::MusicWheelEntry::Song(test_song("Options Song"))];
-        let _ = handle_confirm(&mut state);
-
-        handle_input(
-            &mut state,
-            &input_event(
-                VirtualAction::p1_start,
-                deadsync_core::input::InputSource::Gamepad,
-                true,
-            ),
-            false,
-        );
-        assert!(super::gameplay_preload_cancelled(&state));
-
-        let smx = deadsync_theme::views::SmxAssignmentView::default();
-        let effect = super::update_impl(&mut state, super::ENTERING_OPTIONS_TOTAL_SECONDS, &smx);
-        assert!(matches!(
-            effect,
-            ThemeEffect::NavigateNoFade(super::Screen::PlayerOptions)
-        ));
-    }
-
-    #[test]
     fn scorebox_sync_tracks_the_fetch_phase_per_side() {
         fn side(
             hash: &str,
             leaderboards: deadsync_score::CachedPlayerLeaderboardData,
-        ) -> crate::views::ScoreboxSideView {
-            crate::views::ScoreboxSideView {
+        ) -> deadsync_theme::views::ScoreboxSideView {
+            deadsync_theme::views::ScoreboxSideView {
                 joined: true,
                 chart_hash: Some(hash.to_string()),
                 online_active: true,
@@ -16593,11 +16931,11 @@ mod tests {
                 ..Default::default()
             }
         }
-        fn sync(state: &mut super::State, p1: crate::views::ScoreboxSideView) {
+        fn sync(state: &mut super::State, p1: deadsync_theme::views::ScoreboxSideView) {
             super::sync_runtime_view(
                 state,
                 crate::views::SelectMusicRuntimeView {
-                    scoreboxes: Some([p1, crate::views::ScoreboxSideView::default()]),
+                    scoreboxes: Some([p1, deadsync_theme::views::ScoreboxSideView::default()]),
                     ..Default::default()
                 },
             );
@@ -16702,7 +17040,7 @@ mod tests {
         .expect("test song should have a selected chart")
         .short_hash
         .clone();
-        state.scoreboxes[0] = crate::views::ScoreboxSideView {
+        state.scoreboxes[0] = deadsync_theme::views::ScoreboxSideView {
             joined: true,
             chart_hash: Some(chart_hash),
             online_active: true,
@@ -16713,7 +17051,7 @@ mod tests {
         set_current_window_px(3_686, 2_560);
         set_current_metrics(Metrics::centered(691.125, 480.0));
         let logical_width = screen_width();
-        let actors = super::get_actors(&state, &deadlib_assets::AssetManager::new(), 1);
+        let actors = super::get_actors(&state, &deadlib_assets::AssetManager::<()>::new(), 1);
         let gs_logo = actors
             .iter()
             .find_map(|actor| texture_offset(actor, "GrooveStats.png"));
@@ -16742,7 +17080,7 @@ mod tests {
                 let side_idx = profile_data::player_side_index(gs_side);
                 let state = versus_scorebox_state(incumbent, [side_idx == 0, side_idx == 1]);
 
-                let actors = super::get_actors(&state, &deadlib_assets::AssetManager::new(), 1);
+                let actors = super::get_actors(&state, &deadlib_assets::AssetManager::<()>::new(), 1);
                 let [x, _] = actors
                     .iter()
                     .find_map(|actor| texture_offset(actor, "GrooveStats.png"))
@@ -16765,7 +17103,7 @@ mod tests {
         set_current_metrics(Metrics::centered(854.0, 480.0));
         let center_x = screen_center_x();
         let state = versus_scorebox_state(profile_data::PlayerSide::P1, [true, true]);
-        let actors = super::get_actors(&state, &deadlib_assets::AssetManager::new(), 1);
+        let actors = super::get_actors(&state, &deadlib_assets::AssetManager::<()>::new(), 1);
         let mut logo_xs: Vec<_> = actors
             .iter()
             .filter_map(|actor| texture_offset(actor, "GrooveStats.png"))
@@ -17183,6 +17521,7 @@ mod tests {
                             ..Default::default()
                         },
                         interaction: crate::views::SelectMusicInteractionPolicyView {
+                            show_random_entries: false,
                             song_search_shortcut: KeyCode::KeyQ,
                             ..Default::default()
                         },
@@ -17203,11 +17542,11 @@ mod tests {
                     ..Default::default()
                 }),
                 scoreboxes: Some([
-                    crate::views::ScoreboxSideView {
+                    deadsync_theme::views::ScoreboxSideView {
                         online_active: true,
                         ..Default::default()
                     },
-                    crate::views::ScoreboxSideView::default(),
+                    deadsync_theme::views::ScoreboxSideView::default(),
                 ]),
                 leaderboard: Some(crate::views::SelectMusicLeaderboardView::default()),
                 unlock_downloads_available: Some(true),
@@ -17288,7 +17627,7 @@ mod tests {
             "unchanged profile identity stays retained"
         );
         assert_eq!(
-            state.lobby_view.snapshot.connection,
+            state.lobby_session.runtime_view().snapshot.connection,
             deadsync_online::lobbies::ConnectionState::Connected,
             "unchanged lobby view stays retained"
         );
@@ -17328,7 +17667,7 @@ mod tests {
             state.audio_playback.music_position_seconds,
         ) as f32;
         assert_eq!(
-            super::sl_selection_anim_beat(state.entries.first(), &state),
+            super::selection_anim_beat(&state),
             expected
         );
         assert!(
@@ -17343,6 +17682,11 @@ mod tests {
     fn wheel_runtime_token_tracks_selection_and_content_sources() {
         let mut state = init_placeholder();
         let stable = super::music_wheel_runtime_token(&state);
+        assert_eq!(stable, super::music_wheel_runtime_token(&state));
+
+        state.policy.presentation.show_golf_pars = true;
+        assert_ne!(stable, super::music_wheel_runtime_token(&state));
+        state.policy.presentation.show_golf_pars = false;
         assert_eq!(stable, super::music_wheel_runtime_token(&state));
 
         state.selected_index = 1;
@@ -17970,7 +18314,7 @@ mod tests {
                 super::MusicWheelEntry::PackHeader {
                     name, song_count, ..
                 } => Some((name.as_ref(), *song_count)),
-                super::MusicWheelEntry::Song(_) => None,
+                super::MusicWheelEntry::Song(_) | super::MusicWheelEntry::Random(_) => None,
             })
             .collect();
         assert_eq!(
@@ -17999,19 +18343,14 @@ mod tests {
                     .iter()
                     .filter_map(|entry| match entry {
                         super::MusicWheelEntry::Song(song) => Some(song),
-                        super::MusicWheelEntry::PackHeader { .. } => None,
+                        super::MusicWheelEntry::PackHeader { .. } | super::MusicWheelEntry::Random(_) => None,
                     })
                     .collect();
                 assert_eq!(visible_songs.len(), 1, "level {label}");
                 assert!(Arc::ptr_eq(visible_songs[0], expected_song));
-                let steps_index = super::wheel_steps_index(
-                    expected_song,
-                    "dance-single",
-                    WheelSortMode::Meter,
-                    Some(label),
-                    0,
-                )
-                .expect("folder should select a chart");
+                let steps_index = expected_song
+                    .steps_index_for_meter("dance-single", meter)
+                    .expect("folder should select a chart");
                 assert_eq!(
                     expected_song
                         .chart_for_steps_index("dance-single", steps_index)
@@ -18087,7 +18426,7 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 super::MusicWheelEntry::Song(song) => Some(song.title.as_str()),
-                super::MusicWheelEntry::PackHeader { .. } => None,
+                super::MusicWheelEntry::PackHeader { .. } | super::MusicWheelEntry::Random(_) => None,
             })
             .collect()
     }
@@ -18198,7 +18537,7 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 super::MusicWheelEntry::PackHeader { name, .. } => Some(name.as_ref()),
-                super::MusicWheelEntry::Song(_) => None,
+                super::MusicWheelEntry::Song(_) | super::MusicWheelEntry::Random(_) => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(headers, ["Pack A", "Pack B"]);
@@ -18273,7 +18612,7 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 super::MusicWheelEntry::PackHeader { name, .. } => Some(name.as_ref()),
-                super::MusicWheelEntry::Song(_) => None,
+                super::MusicWheelEntry::Song(_) | super::MusicWheelEntry::Random(_) => None,
             })
             .collect::<Vec<_>>();
 
@@ -18316,125 +18655,24 @@ mod tests {
     }
 
     #[test]
-    fn lobby_song_key_preserves_normalized_selection_identity() {
-        let song = test_lobby_song_info("Songs/Pack/Song");
-        let key = super::LobbySongKey::new(&song);
-        let mut equivalent = song;
-        equivalent.song_path = " /Songs\\Pack//Song/ ".to_string();
-
-        assert!(key.matches(&equivalent));
-        equivalent.chart_hash = Some("other-hash".to_string());
-        assert!(!key.matches(&equivalent));
-    }
-
-    #[test]
-    fn stable_lobby_selection_reuses_typed_remote_key() {
-        let mut state = init_placeholder();
-        let entry = super::MusicWheelEntry::Song(super::test_folder_stats_song(0));
-        state.group_entries = Arc::from([entry.clone()]);
-        state.entries = vec![entry];
-        let song_info = build_local_lobby_song_info(&state).expect("fixture should select a chart");
-        state.lobby_view.snapshot = Arc::new(lobby_data::Snapshot {
-            connection: lobby_data::ConnectionState::Connected,
-            joined_lobby: Some(test_joined_lobby(
-                vec![test_lobby_player("ScreenSelectMusic")],
-                Some(song_info),
-            )),
-            ..Default::default()
-        });
-
-        sync_lobby_select_music(&mut state);
-        let path_ptr = state
-            .lobby_last_applied_remote_song
-            .as_ref()
-            .expect("remote selection should be retained")
-            .song_path
-            .as_ptr();
-        state.pending_online.clear();
-
-        sync_lobby_select_music(&mut state);
-
-        assert_eq!(
-            state
-                .lobby_last_applied_remote_song
-                .as_ref()
-                .expect("stable selection should remain retained")
-                .song_path
-                .as_ptr(),
-            path_ptr
-        );
-        assert!(state.lobby_last_failed_remote_song.is_none());
-        assert!(matches!(
-            state.pending_online.as_slice(),
-            [crate::SimplyLoveOnlineRequest::Lobby(
-                crate::SimplyLoveLobbyRequest::UpdateMachineState {
-                    screen_name: "ScreenSelectMusic",
-                    ready: true,
-                }
-            )]
-        ));
-    }
-
-    #[test]
-    fn failed_remote_selection_retries_only_after_content_replacement() {
-        let mut state = init_placeholder();
-        let song_info = test_lobby_song_info("Missing/Remote Song");
-        state.lobby_view.snapshot = Arc::new(lobby_data::Snapshot {
-            connection: lobby_data::ConnectionState::Connected,
-            joined_lobby: Some(test_joined_lobby(
-                vec![test_lobby_player("ScreenSelectMusic")],
-                Some(song_info),
-            )),
-            ..Default::default()
-        });
-
-        sync_lobby_select_music(&mut state);
-        let first_ptr = state
-            .lobby_last_failed_remote_song
-            .as_ref()
-            .expect("missing selection should be retained")
-            .key
-            .song_path
-            .as_ptr();
-        sync_lobby_select_music(&mut state);
-        assert_eq!(
-            state
-                .lobby_last_failed_remote_song
-                .as_ref()
-                .expect("stable failure should remain retained")
-                .key
-                .song_path
-                .as_ptr(),
-            first_ptr
-        );
-
-        state.wheel_content_generation = state.wheel_content_generation.wrapping_add(1);
-        sync_lobby_select_music(&mut state);
-
-        assert_eq!(
-            state
-                .lobby_last_failed_remote_song
-                .as_ref()
-                .expect("replacement should retry the missing selection")
-                .content_generation,
-            state.wheel_content_generation
-        );
-    }
-
-    #[test]
     fn stable_lobby_hud_reuses_select_music_presentation() {
         let mut state = init_placeholder();
         let joined = test_joined_lobby(
             vec![test_lobby_player("ScreenSelectMusic")],
             Some(test_lobby_song_info("Pack/Song")),
         );
-        state.lobby_view.snapshot = Arc::new(lobby_data::Snapshot {
-            connection: lobby_data::ConnectionState::Connected,
-            available_lobbies: Vec::new(),
-            joined_lobby: Some(joined),
-            last_status: None,
-        });
-        let assets = deadlib_assets::AssetManager::new();
+        state
+            .lobby_session
+            .sync_runtime_view(crate::views::SimplyLoveLobbyRuntimeView {
+                snapshot: Arc::new(lobby_data::Snapshot {
+                    connection: lobby_data::ConnectionState::Connected,
+                    available_lobbies: Vec::new(),
+                    joined_lobby: Some(joined),
+                    last_status: None,
+                }),
+                ..Default::default()
+            });
+        let assets = deadlib_assets::AssetManager::<()>::new();
 
         let _ = super::get_actors(&state, &assets, 1);
         let _ = super::get_actors(&state, &assets, 1);
@@ -19331,7 +19569,12 @@ mod tests {
             last_status: None,
         };
 
-        state.lobby_view.snapshot = std::sync::Arc::new(snapshot);
+        state
+            .lobby_session
+            .sync_runtime_view(crate::views::SimplyLoveLobbyRuntimeView {
+                snapshot: std::sync::Arc::new(snapshot),
+                ..Default::default()
+            });
         assert_eq!(
             select_music_lobby_lock_text(&state).as_deref(),
             Some("Waiting for players to finish evaluation...")
@@ -20056,18 +20299,27 @@ mod tests {
     fn pump_center_confirms_select_music_prompts() {
         let mut state = init_placeholder();
         state.session.play_style = profile_data::PlayStyle::PumpSingle;
-        state.out_prompt = super::OutPromptState::PressStartForOptions { elapsed: 0.0 };
+        state.song_launch_prompt = super::SongLaunchPrompt::OfferOptions;
 
-        handle_input(
+        let effect = handle_input(
             &mut state,
             &input_event(VirtualAction::p1_center, InputSource::Gamepad, true),
             false,
         );
 
         assert!(matches!(
-            state.out_prompt,
-            super::OutPromptState::EnteringOptions { .. }
+            effect,
+            ThemeEffect::Batch(effects) if effects.iter().any(|effect| matches!(
+                effect,
+                ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::SongLaunch(
+                    super::SongLaunchRequest::PlayerOptions
+                ))
+            ))
         ));
+        assert_eq!(
+            state.song_launch_prompt,
+            super::SongLaunchPrompt::OfferOptions
+        );
     }
 
     #[test]
@@ -20616,11 +20868,13 @@ mod tests {
         };
         *banner_path = Some(Arc::clone(&shared_banner));
         let mut visible = Vec::with_capacity(all_entries.len());
+        let mut sections = super::WheelSectionIndex::default();
+        sections.sync(&all_entries.into());
         let storage = visible.as_ptr();
         let capacity = visible.capacity();
         super::fill_displayed_entries(
             &mut visible,
-            &all_entries,
+            &sections,
             None,
             Some("Pack A"),
             SelectMusicWheelStyle::Itg,
@@ -20631,7 +20885,7 @@ mod tests {
 
         super::fill_displayed_entries(
             &mut visible,
-            &all_entries,
+            &sections,
             None,
             Some("Pack B"),
             SelectMusicWheelStyle::Itg,
@@ -20647,6 +20901,46 @@ mod tests {
             panic!("visible header should preserve its banner");
         };
         assert!(Arc::ptr_eq(&shared_banner, visible_banner));
+    }
+
+    #[test]
+    fn visible_wheel_index_preserves_random_rows_and_refreshes_for_replacement() {
+        use super::{MusicWheelEntry, WheelRandomAction};
+
+        let mut source = test_entries();
+        source.insert(2, MusicWheelEntry::Random(WheelRandomAction::Portal));
+        let source: Arc<[_]> = source.into();
+        let mut sections = super::WheelSectionIndex::default();
+        let mut visible = Vec::new();
+        sections.sync(&source);
+        super::fill_displayed_entries(
+            &mut visible,
+            &sections,
+            None,
+            Some("Pack A"),
+            SelectMusicWheelStyle::Itg,
+            false,
+        );
+        assert_eq!(song_titles(&visible), ["Song A1", "Song A2"]);
+        assert!(matches!(
+            visible[2],
+            MusicWheelEntry::Random(WheelRandomAction::Portal)
+        ));
+
+        let replacement: Arc<[_]> = (0..source.len())
+            .map(|_| MusicWheelEntry::Song(test_song("Ungrouped")))
+            .collect();
+        sections.sync(&replacement);
+        super::fill_displayed_entries(
+            &mut visible,
+            &sections,
+            None,
+            None,
+            SelectMusicWheelStyle::Itg,
+            false,
+        );
+        assert_eq!(visible.len(), replacement.len());
+        assert!(visible.iter().all(|entry| matches!(entry, MusicWheelEntry::Song(_))));
     }
 
     #[test]
@@ -21218,7 +21512,7 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 super::MusicWheelEntry::PackHeader { name, .. } => Some(name.as_ref()),
-                super::MusicWheelEntry::Song(_) => None,
+                super::MusicWheelEntry::Song(_) | super::MusicWheelEntry::Random(_) => None,
             })
             .collect();
 
@@ -21263,7 +21557,7 @@ mod tests {
             .iter()
             .filter_map(|entry| match entry {
                 super::MusicWheelEntry::PackHeader { name, .. } => Some(name.as_ref()),
-                super::MusicWheelEntry::Song(_) => None,
+                super::MusicWheelEntry::Song(_) | super::MusicWheelEntry::Random(_) => None,
             })
             .collect();
 
@@ -21439,6 +21733,7 @@ mod tests {
                 super::MusicWheelEntry::PackHeader { name, song_count, .. } => {
                     format!("[{name} {song_count}]")
                 }
+                super::MusicWheelEntry::Random(_) => "[random]".to_owned(),
             })
             .collect()
     }
@@ -21754,108 +22049,4 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn lobby_lock_text_allows_joining_remote_gameplay_before_progress() {
-        let song = test_lobby_song_info("Songs/Pack/Song");
-        let joined = test_joined_lobby(
-            vec![
-                test_lobby_player("ScreenSelectMusic"),
-                test_lobby_player("ScreenGameplay"),
-            ],
-            Some(song),
-        );
-
-        assert_eq!(select_music_lobby_lock_text_for(&joined, 1, None), None);
-    }
-
-    #[test]
-    fn lobby_lock_ignores_scores() {
-        let song = test_lobby_song_info("Songs/Pack/Song");
-        let mut remote = test_lobby_player("ScreenGameplay");
-        remote.judgments = Some(lobby_data::LobbyJudgments {
-            fantastics: 1,
-            ..Default::default()
-        });
-        remote.score = Some(1.0);
-        remote.ex_score = Some(1.0);
-        let joined = test_joined_lobby(
-            vec![test_lobby_player("ScreenSelectMusic"), remote],
-            Some(song),
-        );
-
-        assert_eq!(select_music_lobby_lock_text_for(&joined, 1, None), None);
-    }
-
-    #[test]
-    fn lobby_lock_ignores_mines() {
-        // ITGmania reports possible mines minus radar mines avoided. The latter
-        // stays zero until song end, including while waiting for ready-up.
-        for player_count in [2, 4] {
-            for gameplay_count in 1..player_count {
-                for ready in [false, true] {
-                    let mut remote = test_lobby_player("ScreenGameplay");
-                    remote.ready = ready;
-                    remote.judgments = Some(lobby_data::LobbyJudgments {
-                        total_steps: 100,
-                        mines_hit: 20,
-                        total_mines: 20,
-                        ..Default::default()
-                    });
-                    remote.score = Some(0.0);
-                    remote.ex_score = Some(0.0);
-                    let mut players = vec![remote; gameplay_count];
-                    players.resize(player_count, test_lobby_player("ScreenSelectMusic"));
-                    let joined =
-                        test_joined_lobby(players, Some(test_lobby_song_info("Songs/Pack/Song")));
-
-                    assert_eq!(
-                        select_music_lobby_lock_text_for(&joined, 1, None),
-                        None,
-                        "{gameplay_count}/{player_count} players in Gameplay, ready={ready}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn lobby_lock_keeps_barriers() {
-        let mut joined = test_joined_lobby(
-            vec![
-                test_lobby_player("ScreenSelectMusic"),
-                test_lobby_player("ScreenGameplay"),
-            ],
-            None,
-        );
-        assert_eq!(
-            select_music_lobby_lock_text_for(&joined, 1, None).as_deref(),
-            Some("Waiting for players to finish gameplay...")
-        );
-
-        joined.song_info = Some(test_lobby_song_info("Songs/Pack/Song"));
-        assert_eq!(
-            select_music_lobby_lock_text_for(&joined, 1, Some("Reconnecting...")).as_deref(),
-            Some("Reconnecting...")
-        );
-
-        joined.players[1] = test_lobby_player("ScreenEvaluationStage");
-        assert_eq!(
-            select_music_lobby_lock_text_for(&joined, 1, None).as_deref(),
-            Some("Waiting for players to finish evaluation...")
-        );
-    }
-
-    #[test]
-    fn lobby_lock_text_stays_unlocked_when_remote_is_in_options() {
-        let song = test_lobby_song_info("Songs/Pack/Song");
-        let joined = test_joined_lobby(
-            vec![
-                test_lobby_player("ScreenSelectMusic"),
-                test_lobby_player("ScreenPlayerOptions"),
-            ],
-            Some(song),
-        );
-
-        assert_eq!(select_music_lobby_lock_text_for(&joined, 1, None), None);
-    }
 }

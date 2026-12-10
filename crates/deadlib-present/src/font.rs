@@ -20,10 +20,9 @@ use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use image;
-use log::{debug, trace, warn};
-use rustc_hash::{FxBuildHasher, FxHashMap};
-use smallvec::SmallVec;
+use deadlib_log::{debug, trace, warn};
+use deadlib_hash::{FxBuildHasher, FxHashMap};
+use deadlib_collection::SmallVec;
 
 const FONT_DEFAULT_CHAR: char = '\u{F8FF}'; // SM default glyph (private use)
 const DEFAULT_FONT_IMPORT: &str = "Common default";
@@ -38,7 +37,7 @@ const MAX_PREALLOCATED_GLYPH_MAPPINGS: usize = 65_536;
 #[derive(Debug)]
 pub enum FontParseError {
     Io(std::io::Error),
-    Image(image::ImageError),
+    Image(deadlib_image_io::ImageError),
     ImportRecursion { current: PathBuf, chain: String },
     MissingFontDir(PathBuf),
     NoTexturePages(PathBuf),
@@ -85,8 +84,8 @@ impl From<std::io::Error> for FontParseError {
     }
 }
 
-impl From<image::ImageError> for FontParseError {
-    fn from(value: image::ImageError) -> Self {
+impl From<deadlib_image_io::ImageError> for FontParseError {
+    fn from(value: deadlib_image_io::ImageError) -> Self {
         Self::Image(value)
     }
 }
@@ -440,7 +439,7 @@ pub fn replace_markers(text: &str) -> Cow<'_, str> {
 
     loop {
         let search_from = marker_start + 1;
-        let Some(end) = memchr::memchr2(b'&', b';', &bytes[search_from..]) else {
+        let Some(end) = deadlib_text::bytes::find2(b'&', b';', &bytes[search_from..]) else {
             break;
         };
         let marker_end = search_from + end;
@@ -455,7 +454,7 @@ pub fn replace_markers(text: &str) -> Cow<'_, str> {
             copied_through = marker_end + 1;
         }
         let search_from = marker_end + 1;
-        let Some(next) = memchr::memchr(b'&', &bytes[search_from..]) else {
+        let Some(next) = deadlib_text::bytes::find(b'&', &bytes[search_from..]) else {
             break;
         };
         marker_start = search_from + next;
@@ -534,7 +533,7 @@ impl FontTextureContext for DefaultFontTextureContext {
     }
 
     fn texture_hint_doubleres(&self, raw: &str) -> bool {
-        has_ascii_ci(raw, b"doubleres")
+        is_doubleres_in_name(raw)
     }
 }
 
@@ -724,14 +723,6 @@ impl<'a> FontPageSettings<'a> {
 /* ======================= SMALL PARSERS (NO REGEX) ======================= */
 
 #[inline(always)]
-fn strip_bom(mut s: String) -> String {
-    if s.starts_with('\u{FEFF}') {
-        s.drain(..1);
-    }
-    s
-}
-
-#[inline(always)]
 fn is_full_line_comment(s: &str) -> bool {
     let t = s.trim_start();
     t.starts_with(';') || t.starts_with('#') || t.starts_with("//")
@@ -806,15 +797,7 @@ fn parse_line_entry_raw(raw: &str) -> Option<(u32, &str)> {
 
 #[inline(always)]
 fn is_doubleres_in_name(name: &str) -> bool {
-    has_ascii_ci(name, b"doubleres")
-}
-
-#[inline(always)]
-fn has_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle))
+    deadlib_text::contains_ignore_ascii_case(name.as_bytes(), b"doubleres")
 }
 
 pub(crate) fn parse_sprite_sheet_dims_from_key(key: &str) -> (u32, u32) {
@@ -844,8 +827,8 @@ pub(crate) fn parse_sprite_sheet_dims_from_key(key: &str) -> (u32, u32) {
                 && is_sprite_sheet_left_boundary(bytes, left)
                 && is_sprite_sheet_right_boundary(bytes, right)
                 && let (Some(w), Some(h)) = (
-                    parse_ascii_digits(&bytes[left..i]),
-                    parse_ascii_digits(&bytes[i + 1..right]),
+                    deadlib_text::parse_ascii_u32(&bytes[left..i]),
+                    deadlib_text::parse_ascii_u32(&bytes[i + 1..right]),
                 )
                 && w > 0
                 && h > 0
@@ -861,21 +844,6 @@ pub(crate) fn parse_sprite_sheet_dims_from_key(key: &str) -> (u32, u32) {
     }
 
     dims.unwrap_or((1, 1))
-}
-
-#[inline(always)]
-fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut value = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(value)
 }
 
 #[inline(always)]
@@ -2441,10 +2409,8 @@ pub fn parse_with_texture_context(
     let font_dir = ini_path
         .parent()
         .ok_or_else(|| FontParseError::MissingFontDir(ini_path_buf.clone()))?;
-    let mut ini_text = fs::read_to_string(ini_path_str)?;
-    ini_text = strip_bom(ini_text);
-
-    let ini = parse_font_ini(&ini_text);
+    let ini_text = fs::read_to_string(ini_path_str)?;
+    let ini = parse_font_ini(ini_text.strip_prefix('\u{feff}').unwrap_or(&ini_text));
     let default_stroke_color = ini
         .get("common")
         .and_then(|section| section.value("defaultstrokecolor"))
@@ -2463,15 +2429,13 @@ pub fn parse_with_texture_context(
 
     let prefix = ini_path.file_stem().unwrap().to_str().unwrap();
     let texture_paths = list_texture_pages(font_dir, prefix)?;
-    if texture_paths.is_empty() {
-        return Err(FontParseError::NoTexturePages(ini_path_buf.clone()));
-    }
 
     // ---- NEW: import merge (before local pages)
     let mut required_textures: Vec<PathBuf> = Vec::new();
     let mut all_glyphs = GlyphMap::default();
     let mut stroke_texture_map: HashMap<String, String> = HashMap::new();
     let mut texture_hints_map: HashMap<String, String> = HashMap::new();
+    let mut explicit_import_metrics = None;
 
     // The implicit default layer (`is_implicit == true`) comes first so local
     // pages and explicit imports can override it.
@@ -2481,6 +2445,10 @@ pub fn parse_with_texture_context(
         if let Some(import_ini) = resolve_import_path(ini_path, spec) {
             match parse_with_texture_context(import_ini.to_string_lossy().as_ref(), texture_ctx) {
                 Ok(imported) => {
+                    if !is_implicit {
+                        explicit_import_metrics
+                            .get_or_insert((imported.font.height, imported.font.line_spacing));
+                    }
                     // Imported entries override prior import layers; local pages
                     // are merged afterward and retain final precedence.
                     merge_imported_font(
@@ -2506,8 +2474,11 @@ pub fn parse_with_texture_context(
         }
     }
 
-    // Keep track of default metrics from our main/first page (not from imports)
-    let mut default_page_metrics = (0, 0);
+    if texture_paths.is_empty() && explicit_import_metrics.is_none() {
+        return Err(FontParseError::NoTexturePages(ini_path_buf));
+    }
+    // A font consisting only of explicit imports uses its first imported page metrics.
+    let mut default_page_metrics = explicit_import_metrics.unwrap_or_default();
 
     let page_sources = texture_paths
         .iter()
@@ -2531,7 +2502,7 @@ pub fn parse_with_texture_context(
         let (num_frames_wide, num_frames_high) = *frame_dims;
         let page_name = get_page_name_from_path(tex_path);
         let page_name = page_name.as_ref();
-        let tex_dims = image::image_dimensions(tex_path)?;
+        let tex_dims = deadlib_image_io::dimensions(tex_path)?;
         required_textures.push(tex_path.clone());
 
         let total_frames = (num_frames_wide * num_frames_high) as usize;
@@ -2632,7 +2603,7 @@ pub fn parse_with_texture_context(
             let stroke_key = texture_ctx.canonical_texture_key(&stroke_path);
             let (stroke_frames_w, stroke_frames_h) = texture_ctx.sprite_sheet_dims(&stroke_key);
             let stroke_total_frames = (stroke_frames_w * stroke_frames_h) as usize;
-            let stroke_dims = image::image_dimensions(&stroke_path)?;
+            let stroke_dims = deadlib_image_io::dimensions(&stroke_path)?;
             let stroke_has_doubleres = is_doubleres_in_name(&stroke_key) || hints_doubleres;
             let (stroke_base_w, _stroke_base_h) =
                 parse_base_res_from_filename(&stroke_key).unwrap_or((stroke_dims.0, stroke_dims.1));

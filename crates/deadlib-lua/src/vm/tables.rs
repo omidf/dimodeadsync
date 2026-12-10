@@ -85,11 +85,12 @@ impl Vm {
         }
     }
     fn raw_index(&self, table: TableId, index: i64) -> Value {
-        self.tables[slot_index(table.0)].get(key(index))
+        self.tables[slot_index(table.0)].get_integer(index)
     }
     fn set_index(&mut self, table: TableId, index: i64, value: Value) -> Result<(), Error> {
         self.raw_set(table, key(index), value)
     }
+    #[inline(never)]
     pub(super) fn table_native(
         &mut self,
         id: u64,
@@ -107,80 +108,72 @@ impl Vm {
             None
         };
         let table = self.table_argument(base, count)?;
-        let len = self.tables[slot_index(table.0)].len() as i64;
+        let storage = &self.tables[slot_index(table.0)];
         let value = match id {
-            TAB_GETN => Value::Number(len as f64),
+            TAB_GETN => Value::Number(storage.len() as f64),
             TAB_SETN => return Err(failure("'setn' is obsolete")),
-            TAB_MAXN => {
-                let mut maximum = 0.0f64;
-                let mut current = Value::Nil;
-                while let Some((k, _)) = self.tables[slot_index(table.0)].next(current)? {
-                    if let Value::Number(n) = k {
-                        maximum = maximum.max(n);
-                    }
-                    current = k;
-                }
-                Value::Number(maximum)
-            }
+            TAB_MAXN => Value::Number(storage.max_numeric_key()),
             TAB_INSERT => {
+                let len = storage.len() as i64;
                 let position = match count {
                     2 => len + 1,
                     3 => self.integer_argument(base, count, 1, None)? as i32 as i64,
                     _ => return Err(failure("wrong number of arguments to 'insert'")),
                 };
                 let end = (len + 1).max(position);
-                for index in (position + 1..=end).rev() {
-                    let v = self.raw_index(table, index - 1);
-                    self.set_index(table, index, v)?;
-                }
                 let v = self.argument(base, count, count - 1);
+                if end - position >= 32
+                    && self.tables[slot_index(table.0)]
+                        .shift_scalar_array(position, end, Some(v))
+                        .is_some()
+                {
+                    return Ok(0);
+                }
+                for index in (position + 1..=end).rev() {
+                    let moved = self.raw_index(table, index - 1);
+                    self.set_index(table, index, moved)?;
+                }
                 self.set_index(table, position, v)?;
                 return Ok(0);
             }
             TAB_REMOVE => {
+                let len = storage.len() as i64;
                 let position = self.integer_argument(base, count, 1, Some(len))? as i32 as i64;
                 if position < 1 || position > len {
                     return Ok(0);
                 }
-                let value = self.raw_index(table, position);
-                for index in position..len {
-                    let v = self.raw_index(table, index + 1);
-                    self.set_index(table, index, v)?;
+                if len - position >= 32
+                    && let Some(value) =
+                        self.tables[slot_index(table.0)].shift_scalar_array(position, len, None)
+                {
+                    value
+                } else {
+                    let value = self.raw_index(table, position);
+                    for index in position..len {
+                        let v = self.raw_index(table, index + 1);
+                        self.set_index(table, index, v)?;
+                    }
+                    self.set_index(table, len, Value::Nil)?;
+                    value
                 }
-                self.set_index(table, len, Value::Nil)?;
-                value
             }
             TAB_CONCAT => {
+                let len = storage.len() as i64;
                 let first = self.integer_argument(base, count, 2, Some(1))? as i32 as i64;
                 let last = self.integer_argument(base, count, 3, Some(len))? as i32 as i64;
                 let separator = separator.expect("concat has a separator");
                 let mut output = self.try_take_buffer(0)?;
-                for index in first..=last {
-                    if index != first {
-                        output
-                            .try_extend_from_slice(&self.strings.bytes[slot_index(separator.0)])?;
+                let separator = &self.strings.bytes[slot_index(separator.0)];
+                let storage = &self.tables[slot_index(table.0)];
+                if let Some((id, count)) = storage.repeated_string_range(first, last) {
+                    self.fill_repeated_concat(&mut output, separator, id, count)?;
+                } else if let Some(array) = storage.array_slice(first, last) {
+                    if !self.concat_repeated_string(&mut output, separator, array)? {
+                        self.concat_values(&mut output, separator, first, array.iter().copied())?;
                     }
-                    let v = self.raw_index(table, index);
-                    match v {
-                        Value::String(id) => {
-                            output.try_extend_from_slice(&self.strings.bytes[slot_index(id.0)])?
-                        }
-                        Value::Number(n) => {
-                            let start = output.len();
-                            output.try_extend_from_slice(native::number_text(n).as_bytes())?;
-                            crate::locale::try_localize_owned_from(&mut output, start)?;
-                        }
-                        _ => {
-                            return Err(fallible::diagnostic(
-                                ErrorKind::Runtime,
-                                0,
-                                format_args!(
-                                    "invalid value ({}) at index {index} in table for 'concat'",
-                                    v.type_name()
-                                ),
-                            ));
-                        }
-                    }
+                } else {
+                    let values = (first..=last).map(|index| storage.get(key(index)));
+                    self.concat_values(&mut output, separator, first, values)?;
                 }
                 self.try_finish_buffer(output)?
             }
@@ -188,6 +181,103 @@ impl Vm {
         };
         self.registers[base] = value;
         Ok(1)
+    }
+    #[cold]
+    #[inline(never)]
+    fn concat_repeated_string(
+        &self,
+        output: &mut Buffer<u8>,
+        separator: &[u8],
+        values: &[Value],
+    ) -> Result<bool, Error> {
+        if values.len() < 32 || !output.memory().uses_global_allocator() {
+            return Ok(false);
+        }
+        let Value::String(id) = values[0] else {
+            return Ok(false);
+        };
+        if !values[1..].iter().all(|&value| value == Value::String(id)) {
+            return Ok(false);
+        }
+        self.fill_repeated_concat(output, separator, id, values.len())?;
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_repeated_concat(
+        &self,
+        output: &mut Buffer<u8>,
+        separator: &[u8],
+        id: StringId,
+        count: usize,
+    ) -> Result<(), Error> {
+        if count == 0 {
+            return Ok(());
+        }
+        let bytes = &self.strings.bytes[slot_index(id.0)];
+        if count == 1 {
+            return output.try_extend_from_slice(bytes);
+        }
+        let unit = bytes
+            .len()
+            .checked_add(separator.len())
+            .ok_or_else(Error::memory)?;
+        let length = unit
+            .checked_mul(count - 1)
+            .and_then(|prefix| prefix.checked_add(bytes.len()))
+            .ok_or_else(Error::memory)?;
+        if length == 0 {
+            return Ok(());
+        }
+        output.try_reserve_exact(length)?;
+        output.extend_from_slice(bytes);
+        output.extend_from_slice(separator);
+        output.resize(length, 0);
+        // The first complete unit is the seed. Double the initialized prefix
+        // until the final (separator-free) string is copied.
+        let mut copied = unit;
+        while copied < length {
+            let count = copied.min(length - copied);
+            output.copy_within(..count, copied);
+            copied += count;
+        }
+        Ok(())
+    }
+
+    fn concat_values(
+        &self,
+        output: &mut Buffer<u8>,
+        separator: &[u8],
+        first: i64,
+        values: impl Iterator<Item = Value>,
+    ) -> Result<(), Error> {
+        for (index, value) in (first..).zip(values) {
+            if index != first && !separator.is_empty() {
+                output.try_extend_from_slice(separator)?;
+            }
+            match value {
+                Value::String(id) => {
+                    output.try_extend_from_slice(&self.strings.bytes[slot_index(id.0)])?;
+                }
+                Value::Number(n) => {
+                    let start = output.len();
+                    output.try_extend_from_slice(native::number_text(n).as_bytes())?;
+                    crate::locale::try_localize_owned_from(output, start)?;
+                }
+                _ => {
+                    return Err(fallible::diagnostic(
+                        ErrorKind::Runtime,
+                        0,
+                        format_args!(
+                            "invalid value ({}) at index {index} in table for 'concat'",
+                            value.type_name()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
     pub(super) fn foreach_step(&mut self, id: u64, frame: Frame) -> Result<Option<usize>, Error> {
         let base = frame.base;
@@ -354,7 +444,7 @@ impl Vm {
             let result = self.sort_step_once(frame, error_line)?;
             if result.is_some()
                 || self.frames.len() != owner + 1
-                || !matches!(self.frames[owner].function, FrameKind::Native(TAB_SORT))
+                || !matches!(self.frames[owner].function(), FrameKind::Native(TAB_SORT))
                 || self.transition.is_some()
                 || !self.sort_fast_context()
                 || !self.sort_gc_ready()
@@ -391,7 +481,7 @@ impl Vm {
             // C-stack validation and every observer/GC-work boundary.
             if comparator == Value::Nil
                 && self.sort_fast_context()
-                && self.numeric_sort_gc_ready()
+                && self.gc_checkpoint_idle()
                 && self.tables[slot_index(table.0)].sort_finite_numbers(len as usize)
             {
                 return self.return_frame(frame, base, 0);

@@ -1,3 +1,8 @@
+mod animation;
+
+use animation::PreparedNoteAnimations;
+pub use animation::{NotePartAnimation, NotePartPhase};
+
 pub const NUM_QUANTIZATIONS: usize = 9;
 pub const ITG_DANCE_COL_SPACING: i32 = 64;
 pub const ITG_PUMP_COL_SPACING: i32 = 48;
@@ -56,20 +61,21 @@ pub fn itg_column_xs(num_cols: usize) -> Vec<i32> {
         .collect()
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, bincode::Encode, bincode::Decode,
-)]
-#[repr(usize)]
-pub enum Quantization {
-    Q4th = 0,
-    Q8th,
-    Q12th,
-    Q16th,
-    Q24th,
-    Q32nd,
-    Q48th,
-    Q64th,
-    Q192nd,
+bincode::wire_unit_enum! {
+    list;
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[repr(usize)]
+    pub enum Quantization {
+        Q4th = 0,
+        Q8th = 1,
+        Q12th = 2,
+        Q16th = 3,
+        Q24th = 4,
+        Q32nd = 5,
+        Q48th = 6,
+        Q64th = 7,
+        Q192nd = 8,
+    }
 }
 
 impl Quantization {
@@ -162,28 +168,93 @@ pub struct NoteDisplayMetrics {
     pub flip_hold_body_when_reverse: bool,
     pub top_hold_anchor_when_reverse: bool,
     pub hold_active_is_add_layer: bool,
-    pub part_animation: [NotePartAnimation; NOTE_ANIM_PART_COUNT],
-    pub part_texture_translate: [NotePartTextureTranslate; NOTE_ANIM_PART_COUNT],
+    part_animations: PreparedNoteAnimations,
+    part_texture_translate: [PreparedTextureTranslate; NOTE_ANIM_PART_COUNT],
+}
+
+impl NoteDisplayMetrics {
+    #[must_use]
+    pub fn part_animation(&self, part: NoteAnimPart) -> NotePartAnimation {
+        self.part_animations.part(part)
+    }
+
+    pub fn set_part_animation(&mut self, part: NoteAnimPart, animation: NotePartAnimation) {
+        self.update_part_animations(|current, settings| {
+            if current == part { animation } else { settings }
+        });
+    }
+
+    pub(crate) fn update_part_animations(
+        &mut self,
+        mut update: impl FnMut(NoteAnimPart, NotePartAnimation) -> NotePartAnimation,
+    ) {
+        self.part_animations = PreparedNoteAnimations::new(
+            NoteAnimPart::ALL.map(|part| update(part, self.part_animation(part))),
+        );
+    }
+
+    #[must_use]
+    pub fn sample_animation_phases(
+        &self,
+        seconds: f32,
+        beat: f32,
+    ) -> [NotePartPhase; NOTE_ANIM_PART_COUNT] {
+        self.part_animations.sample(seconds, beat)
+    }
+
+    #[must_use]
+    pub fn sample_part_animation_phase(
+        &self,
+        part: NoteAnimPart,
+        seconds: f32,
+        beat: f32,
+    ) -> NotePartPhase {
+        self.part_animations.sample_part(part, seconds, beat)
+    }
+
+    #[must_use]
+    pub const fn part_texture_translate(&self, part: NoteAnimPart) -> NotePartTextureTranslate {
+        self.part_texture_translate[part as usize].metrics
+    }
+
+    pub fn set_part_texture_translate(&mut self, part: NoteAnimPart, metrics: NotePartTextureTranslate) {
+        self.part_texture_translate[part as usize] = PreparedTextureTranslate::new(metrics);
+    }
+
+    pub(crate) fn copy_part_texture_translate(&mut self, part: NoteAnimPart, source: &Self) {
+        self.part_texture_translate[part as usize] = source.part_texture_translate[part as usize];
+    }
+
+    pub(crate) fn share_hold_texture_translate_with_rolls(&mut self) {
+        self.part_texture_translate.copy_within(
+            NoteAnimPart::HoldHead as usize..NoteAnimPart::RollHead as usize,
+            NoteAnimPart::RollHead as usize,
+        );
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn part_uv_translation_for_quantization(
+        &self,
+        part: NoteAnimPart,
+        note_beat: f32,
+        quantization_idx: u8,
+        is_addition: bool,
+    ) -> [f32; 2] {
+        let prepared = &self.part_texture_translate[part as usize];
+        if !is_addition
+            && prepared.metrics.note_color_type == NoteColorType::Denominator
+            && let Some(&offset) = prepared.quantization_offsets.get(usize::from(quantization_idx))
+        {
+            return offset;
+        }
+        prepared.metrics.uv_translation(note_beat, quantization_idx, is_addition)
+    }
 }
 
 #[must_use]
 pub const fn clamped_hold_let_go_gray_percent(metrics: &NoteDisplayMetrics) -> f32 {
     metrics.hold_let_go_gray_percent.clamp(0.0, 1.0)
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct NotePartAnimation {
-    pub length: f32,
-    pub vivid: bool,
-}
-
-impl Default for NotePartAnimation {
-    fn default() -> Self {
-        Self {
-            length: 1.0,
-            vivid: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +288,79 @@ pub struct NotePartTextureTranslate {
     pub note_color_type: NoteColorType,
 }
 
+impl NotePartTextureTranslate {
+    #[inline]
+    fn uv_translation(self, note_beat: f32, quantization_idx: u8, is_addition: bool) -> [f32; 2] {
+        let count = self.note_color_count.max(1);
+        let countf = count as f32;
+        let color = match self.note_color_type {
+            NoteColorType::Denominator => i32::from(quantization_idx).min(count - 1) as f32,
+            NoteColorType::Progress => integral_color_remainder((note_beat * countf).ceil(), count),
+            NoteColorType::ProgressAlternate => {
+                let mut scaled = note_beat * countf;
+                let in_fast_integer_range =
+                    scaled.is_finite() && scaled.abs() < 9_223_372_036_854_775_808.0;
+                let is_integer = if in_fast_integer_range {
+                    scaled == scaled.trunc()
+                } else {
+                    scaled - (scaled as i64 as f32) == 0.0
+                };
+                if is_integer {
+                    scaled += countf - 1.0;
+                }
+                integral_color_remainder(scaled.ceil(), count)
+            }
+        };
+        let add = if is_addition {
+            self.addition_offset
+        } else {
+            [0.0; 2]
+        };
+        [
+            self.note_color_spacing[0].mul_add(color, add[0]),
+            self.note_color_spacing[1].mul_add(color, add[1]),
+        ]
+    }
+}
+
+#[inline(always)]
+fn integral_color_remainder(value: f32, count: i32) -> f32 {
+    if value == 0.0 {
+        return value;
+    }
+    // Above 2^24, the floating-point divisor may intentionally round.
+    if count <= 16_777_216 && value >= i32::MIN as f32 && value < 2_147_483_648.0 {
+        let remainder = (value as i32) % count;
+        if remainder == 0 && value.is_sign_negative() {
+            -0.0
+        } else {
+            remainder as f32
+        }
+    } else {
+        value % count as f32
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PreparedTextureTranslate {
+    metrics: NotePartTextureTranslate,
+    quantization_offsets: [[f32; 2]; NUM_QUANTIZATIONS],
+}
+
+impl PreparedTextureTranslate {
+    fn new(metrics: NotePartTextureTranslate) -> Self {
+        let quantization_offsets = if metrics.note_color_type == NoteColorType::Denominator {
+            std::array::from_fn(|quant| metrics.uv_translation(0.0, quant as u8, false))
+        } else {
+            [[0.0; 2]; NUM_QUANTIZATIONS]
+        };
+        Self {
+            metrics,
+            quantization_offsets,
+        }
+    }
+}
+
 impl Default for NotePartTextureTranslate {
     fn default() -> Self {
         Self {
@@ -243,8 +387,11 @@ impl Default for NoteDisplayMetrics {
             flip_hold_body_when_reverse: false,
             top_hold_anchor_when_reverse: false,
             hold_active_is_add_layer: false,
-            part_animation: [NotePartAnimation::default(); NOTE_ANIM_PART_COUNT],
-            part_texture_translate: [NotePartTextureTranslate::default(); NOTE_ANIM_PART_COUNT],
+            part_animations: PreparedNoteAnimations::default(),
+            part_texture_translate: [
+                PreparedTextureTranslate::new(NotePartTextureTranslate::default());
+                NOTE_ANIM_PART_COUNT
+            ],
         }
     }
 }
@@ -252,6 +399,56 @@ impl Default for NoteDisplayMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_texture_offsets_preserve_all_color_modes() {
+        let part = NoteAnimPart::Tap;
+        let mut display = NoteDisplayMetrics::default();
+        let mut metrics = NotePartTextureTranslate {
+            addition_offset: [0.125, -0.25],
+            note_color_spacing: [0.25, 0.5],
+            note_color_count: 4,
+            note_color_type: NoteColorType::Denominator,
+        };
+        display.set_part_texture_translate(part, metrics);
+        for quant in 0..NUM_QUANTIZATIONS as u8 {
+            let color = quant.min(3) as f32;
+            assert_eq!(
+                display.part_uv_translation_for_quantization(part, 0.0, quant, false),
+                [0.25 * color, 0.5 * color],
+            );
+        }
+        assert_eq!(
+            display.part_uv_translation_for_quantization(part, 0.0, 2, true),
+            [0.625, 0.75],
+        );
+        assert_eq!(
+            display.part_uv_translation_for_quantization(part, 0.0, u8::MAX, false),
+            [0.75, 1.5],
+        );
+
+        metrics.note_color_type = NoteColorType::Progress;
+        display.set_part_texture_translate(part, metrics);
+        assert_eq!(
+            display.part_uv_translation_for_quantization(part, 0.3, 0, false),
+            [0.5, 1.0],
+        );
+        assert_eq!(
+            display.part_uv_translation_for_quantization(part, -0.25, 0, false),
+            [-0.25, -0.5],
+        );
+
+        metrics.note_color_type = NoteColorType::ProgressAlternate;
+        display.set_part_texture_translate(part, metrics);
+        assert_eq!(
+            display.part_uv_translation_for_quantization(part, 0.5, 0, false),
+            [0.25, 0.5],
+        );
+        assert_eq!(
+            display.part_uv_translation_for_quantization(part, 0.25, 0, false),
+            [0.0, 0.0],
+        );
+    }
 
     #[test]
     fn itg_column_xs_center_columns_on_64px_spacing() {

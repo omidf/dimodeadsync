@@ -3,10 +3,9 @@ use deadlib_assets::{
     canonical_texture_key_with_asset_roots, parse_texture_hints, strip_sprite_hints,
     texture_filename_has_multiframe_hint, texture_key_sampler,
 };
-use deadlib_render::Backend;
-use deadlib_render_core::{SamplerDesc, SamplerWrap};
+use deadlib_render_core::{SamplerDesc, SamplerWrap, TextureBackend};
 use deadsync_config::dirs::AssetPaths;
-use log::warn;
+use deadlib_log::warn;
 use std::{
     collections::HashSet,
     fs,
@@ -127,9 +126,9 @@ pub fn texture_decode_job(key: &str, model: bool) -> TextureDecodeJob {
 ///
 /// # Errors
 /// Returns an error if a GPU texture cannot be created.
-pub fn preload_texture_keys(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn preload_texture_keys<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     textures: impl IntoIterator<Item = (std::sync::Arc<str>, bool)>,
 ) -> Result<(), deadlib_assets::AssetError> {
     let mut jobs = Vec::new();
@@ -154,12 +153,14 @@ pub fn initial_texture_jobs(
 ) -> Vec<TextureDecodeJob> {
     // Installed noteskins stay on disk. Options loads bounded preview textures;
     // gameplay prewarms the selected skins before starting a song.
+    // Only explicit manifest entries use the theme's sampler policy.
     let textures = texture_assets
         .into_iter()
         .map(|asset| {
             (
                 asset.key.to_string(),
                 initial_texture_source_path(asset.path, |path| dirs.resolve_asset_path(path)),
+                needs_repeat(asset.key),
             )
         })
         .chain(INITIAL_GRAPHIC_TEXTURES.iter().flat_map(|spec| {
@@ -170,11 +171,11 @@ pub fn initial_texture_jobs(
                 spec.require_multiframe_hint,
             )
             .into_iter()
-            .map(|texture| (texture.key, texture.source_path))
+            .map(|texture| (texture.key, texture.source_path, false))
         }));
     textures
-        .map(|(key, path)| TextureDecodeJob {
-            sampler: initial_texture_sampler(&key, needs_repeat(&key)),
+        .map(|(key, path, repeat)| TextureDecodeJob {
+            sampler: initial_texture_sampler(&key, repeat),
             hints: decode_texture_hints(&key),
             key,
             path,
@@ -182,28 +183,37 @@ pub fn initial_texture_jobs(
         .collect()
 }
 
-pub fn ensure_texture_for_key(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn ensure_texture_for_key<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     texture_key: &str,
     needs_repeat: fn(&str) -> bool,
 ) {
     load_texture_key(assets, backend, texture_key, None, needs_repeat);
 }
 
+/// Load a game-owned sprite using its native filename sampling hints.
+pub fn ensure_native_texture_for_key<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
+    texture_key: &str,
+) {
+    ensure_texture_for_key(assets, backend, texture_key, |_| false);
+}
+
 /// An explicit sampler forces replacement, even if this key is already loaded.
-pub fn ensure_texture_for_key_with_sampler(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+pub fn ensure_texture_for_key_with_sampler<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     texture_key: &str,
     sampler: SamplerDesc,
 ) {
     load_texture_key(assets, backend, texture_key, Some(sampler), |_| false);
 }
 
-fn load_texture_key(
-    assets: &mut AssetManager,
-    backend: &mut Backend,
+fn load_texture_key<B: TextureBackend<RgbaImage = deadlib_image::RgbaImage>>(
+    assets: &mut AssetManager<B::Texture>,
+    backend: &mut B,
     texture_key: &str,
     sampler_override: Option<SamplerDesc>,
     needs_repeat: fn(&str) -> bool,
@@ -432,13 +442,6 @@ fn discover_graphic_textures_in_roots(
     discovered
 }
 
-#[inline]
-fn ascii_case_insensitive_cmp(left: &str, right: &str) -> std::cmp::Ordering {
-    left.bytes()
-        .map(|byte| byte.to_ascii_lowercase())
-        .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase()))
-}
-
 fn sort_discovered_textures(discovered: &mut [DiscoveredTexture], love_first: bool) {
     discovered.sort_by(|a, b| {
         let a_love = love_first && a.label.eq_ignore_ascii_case("Love");
@@ -446,7 +449,7 @@ fn sort_discovered_textures(discovered: &mut [DiscoveredTexture], love_first: bo
         match (a_love, b_love) {
             (true, false) => std::cmp::Ordering::Less,
             (false, true) => std::cmp::Ordering::Greater,
-            _ => ascii_case_insensitive_cmp(&a.label, &b.label),
+            _ => deadlib_text::cmp_ignore_ascii_case(&a.label, &b.label),
         }
     });
 }
@@ -899,13 +902,16 @@ mod tests {
             fs::write(base.join("assets/noteskins/ignored.txt"), [0u8])
                 .expect("write non-image fixture");
         }
+        let judgment = dirs.data_dir.join("assets/graphics/judgements/Boundary 2x7.png");
+        fs::create_dir_all(judgment.parent().unwrap()).expect("create judgment fixture");
+        fs::write(&judgment, [0u8]).expect("write judgment fixture");
         let jobs = initial_texture_jobs(
             [
                 deadlib_assets::texture_asset("boundary (nearest).png"),
                 deadlib_assets::texture_asset(key),
             ],
             &dirs.asset_paths(None),
-            |key| key == "boundary (nearest).png",
+            |key| !key.starts_with("noteskins/"),
         );
         let skin_jobs = jobs.iter().filter(|job| job.key == key).collect::<Vec<_>>();
         assert_eq!(skin_jobs.len(), 1);
@@ -915,6 +921,8 @@ mod tests {
         assert_eq!(skin_jobs[0].hints.min_size, Some(8));
         assert_eq!(skin_jobs[0].hints.max_size, Some(2048));
         assert!(!jobs.iter().any(|job| job.key.ends_with("ignored.txt")));
+        let judgment_job = jobs.iter().find(|job| job.path == judgment).unwrap();
+        assert_eq!(judgment_job.sampler.wrap, SamplerWrap::Clamp);
         let manifest_job = &jobs[0];
         assert_eq!(manifest_job.key, "boundary (nearest).png");
         assert_eq!(manifest_job.sampler.wrap, SamplerWrap::Repeat);

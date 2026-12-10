@@ -1,4 +1,5 @@
-use deadlib_assets::AssetManager;
+use crate::dynamic_media::banner_cache_options;
+use crate::graphics::RenderAssets;
 use deadlib_render::Backend;
 use deadlib_render_core::SamplerDesc;
 use deadsync_assets::media_cache;
@@ -7,21 +8,20 @@ use deadsync_assets::song_lua::{SongLuaOverlayActor, SongLuaOverlayKind};
 use deadsync_chart::{SongBackgroundChange, SongData};
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_gameplay::SongLuaRuntimeVisuals;
-use hashbrown::HashSet as FastHashSet;
-use log::warn;
+use deadlib_log::warn;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+type FastHashSet<K> = deadlib_collection::HashSet<K, deadlib_hash::RandomFxBuildHasher>;
+
 #[inline]
 pub(super) fn insert_texture_key(seen: &mut FastHashSet<String>, key: &str) -> bool {
-    let previous_len = seen.len();
-    seen.get_or_insert_with(key, str::to_owned);
-    seen.len() != previous_len
+    seen.insert_ref(key, str::to_owned)
 }
 
 fn prewarm_model_texture_key(
-    assets: &mut AssetManager,
+    assets: &mut RenderAssets,
     backend: &mut Backend,
     seen: &mut FastHashSet<String>,
     seen_model_textures: &mut FastHashSet<String>,
@@ -41,7 +41,7 @@ fn prewarm_model_texture_key(
 }
 
 fn prewarm_noteskin_textures(
-    assets: &mut AssetManager,
+    assets: &mut RenderAssets,
     backend: &mut Backend,
     seen: &mut FastHashSet<String>,
     seen_model_textures: &mut FastHashSet<String>,
@@ -57,19 +57,131 @@ fn prewarm_noteskin_textures(
                     prewarm_model_texture_key(assets, backend, seen, seen_model_textures, key);
                 }
             } else if insert_texture_key(seen, key) {
-                deadsync_assets::textures::ensure_texture_for_key(
+                deadsync_assets::textures::ensure_native_texture_for_key(
                     assets,
                     backend,
                     key,
-                    deadsync_theme_simply_love::asset_manifest().texture_needs_repeat_sampler,
                 );
             }
         }
     });
 }
 
+struct LiveImageBinding {
+    key: Arc<str>,
+    sampler: SamplerDesc,
+    failed: bool,
+}
+
+/// Published live image bindings, owned by one Gameplay/Practice attempt.
+/// Stable slots only compare retained keys/samplers. New bindings load before
+/// composition; failed bindings wait for a source change or an explicit reset.
+#[derive(Default)]
+pub struct GameplayLiveTextures {
+    bindings: Vec<Option<LiveImageBinding>>,
+    texture_revision: u64,
+}
+
+impl GameplayLiveTextures {
+    pub fn reset(&mut self) {
+        self.bindings.clear();
+        self.texture_revision = 0;
+    }
+
+    pub fn sync<'a>(
+        &mut self,
+        assets: &mut RenderAssets,
+        backend: &mut Backend,
+        overlays: impl IntoIterator<Item = &'a SongLuaOverlayActor>,
+    ) {
+        let revision = assets.texture_context().revision();
+        self.visit_changed(overlays, revision, |path, key, sampler, reload| {
+            if !reload && assets.has_uploaded_texture_key(key) {
+                return true;
+            }
+            let rgba = match media_cache::load_banner_source_rgba(path, banner_cache_options()) {
+                Ok(rgba) => rgba,
+                Err(error) => {
+                    warn!("Failed to load live song Lua image {path:?}: {error}. Skipping.");
+                    return false;
+                }
+            };
+            match assets.update_texture_for_key_with_sampler(backend, key, &rgba, sampler) {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!("Failed to upload live song Lua image {path:?}: {error}. Skipping.");
+                    false
+                }
+            }
+        });
+        // A successful upload invalidates retained Sprite bindings, including a
+        // previous miss. Remember the final revision after this resource batch.
+        self.texture_revision = assets.texture_context().revision();
+    }
+
+    fn visit_changed<'a>(
+        &mut self,
+        overlays: impl IntoIterator<Item = &'a SongLuaOverlayActor>,
+        revision: u64,
+        mut load: impl FnMut(&Path, &str, SamplerDesc, bool) -> bool,
+    ) {
+        let registry_changed = revision != self.texture_revision;
+        let mut count = 0;
+        for overlay in overlays {
+            if count == self.bindings.len() {
+                self.bindings.push(None);
+            }
+            let previous = &mut self.bindings[count];
+            count += 1;
+            let resource = match &overlay.kind {
+                SongLuaOverlayKind::Sprite {
+                    texture_path,
+                    texture_key,
+                    ..
+                }
+                | SongLuaOverlayKind::ActorMultiVertex {
+                    texture_path: Some(texture_path),
+                    texture_key: Some(texture_key),
+                    ..
+                } if !deadlib_assets::dynamic::is_dynamic_video_path(texture_path) => {
+                    Some((texture_path, texture_key))
+                }
+                _ => None,
+            };
+            let Some((path, key)) = resource else {
+                *previous = None;
+                continue;
+            };
+            let sampler = deadsync_assets::song_lua::overlay_sampler(overlay);
+            let same_key = previous
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(&old.key, key) || old.key.as_ref() == key.as_ref());
+            let same_binding =
+                same_key && previous.as_ref().is_some_and(|old| old.sampler == sampler);
+            if same_binding
+                && (!registry_changed || previous.as_ref().is_some_and(|old| old.failed))
+            {
+                continue;
+            }
+            let reload = same_key && !same_binding;
+            let failed = !load(path, key, sampler, reload);
+            if same_binding {
+                previous.as_mut().unwrap().failed = failed;
+            } else {
+                *previous = Some(LiveImageBinding {
+                    key: Arc::clone(key),
+                    sampler,
+                    failed,
+                });
+            }
+        }
+        self.bindings.truncate(count);
+        self.texture_revision = revision;
+    }
+}
+
 pub fn prewarm_gameplay_assets<StateDelta>(
-    assets: &mut AssetManager,
+    assets: &mut RenderAssets,
     backend: &mut Backend,
     noteskin_sets: [&[Option<Arc<Noteskin>>; MAX_PLAYERS]; 4],
     song: &SongData,
@@ -99,7 +211,7 @@ pub fn prewarm_gameplay_assets<StateDelta>(
     for path in deadsync_assets::dynamic_media::gameplay_media_paths(song, background_changes) {
         let key = path.to_string_lossy();
         if insert_texture_key(&mut seen, key.as_ref()) {
-            media_cache::ensure_banner_texture(assets, backend, path);
+            media_cache::ensure_banner_texture(assets, backend, path, banner_cache_options);
         }
     }
 
@@ -145,7 +257,7 @@ pub fn prewarm_gameplay_assets<StateDelta>(
                         let first_seen = insert_texture_key(&mut seen, key);
                         let sampler = deadsync_assets::song_lua::overlay_sampler(overlay);
                         if sampler != SamplerDesc::default() {
-                            match media_cache::load_banner_source_rgba(texture_path) {
+                            match media_cache::load_banner_source_rgba(texture_path, banner_cache_options()) {
                                 Ok(rgba) => {
                                     if let Err(error) = assets.update_texture_for_key_with_sampler(
                                         backend, key, &rgba, sampler,
@@ -162,7 +274,7 @@ pub fn prewarm_gameplay_assets<StateDelta>(
                                 }
                             }
                         } else if first_seen {
-                            media_cache::ensure_banner_texture(assets, backend, texture_path);
+                            media_cache::ensure_banner_texture(assets, backend, texture_path, banner_cache_options);
                         }
                     }
                 }
@@ -207,12 +319,10 @@ pub fn prewarm_gameplay_assets<StateDelta>(
                                 }
                             }
                         } else if insert_texture_key(&mut seen, slot.texture_key()) {
-                            deadsync_assets::textures::ensure_texture_for_key(
+                            deadsync_assets::textures::ensure_native_texture_for_key(
                                 assets,
                                 backend,
                                 slot.texture_key(),
-                                deadsync_theme_simply_love::asset_manifest()
-                                    .texture_needs_repeat_sampler,
                             );
                         }
                     }
@@ -231,7 +341,7 @@ pub fn prewarm_gameplay_assets<StateDelta>(
     for player in &song_lua_visuals.player_actors {
         for texture in &player.judgment.textures {
             if insert_texture_key(&mut seen, &texture.key) {
-                media_cache::ensure_banner_texture(assets, backend, &texture.path);
+                media_cache::ensure_banner_texture(assets, backend, &texture.path, banner_cache_options);
             }
         }
     }
@@ -240,6 +350,93 @@ pub fn prewarm_gameplay_assets<StateDelta>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image_actor(path: &str) -> SongLuaOverlayActor {
+        SongLuaOverlayActor {
+            kind: SongLuaOverlayKind::Sprite {
+                texture_path: PathBuf::from(path),
+                texture_key: Arc::from(path),
+                states: Arc::from([]),
+                textures: Arc::from([]),
+            },
+            name: None,
+            parent_index: None,
+            initial_state: Default::default(),
+            message_commands: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn live_song_images_detect_delayed_load_replacement_and_sampler_changes() {
+        let mut cache = GameplayLiveTextures::default();
+        let mut actor = image_actor("first.png");
+        actor.kind = SongLuaOverlayKind::Actor;
+        cache.visit_changed([&actor], 1, |_, _, _, _| {
+            panic!("unloaded Sprite has no image")
+        });
+        actor = image_actor("first.png");
+        let mut loaded = Vec::new();
+        cache.visit_changed([&actor], 1, |_, key, _, reload| {
+            loaded.push((key.to_owned(), reload));
+            true
+        });
+        // Publication may retain or reconstruct the Arc; unchanged keys do no work.
+        for _ in 0..3 {
+            actor = image_actor("first.png");
+            cache.visit_changed([&actor], 1, |_, _, _, _| panic!("unchanged image reloaded"));
+        }
+        actor = image_actor("second.png");
+        cache.visit_changed([&actor], 1, |_, key, _, reload| {
+            loaded.push((key.to_owned(), reload));
+            true
+        });
+        actor.initial_state.texture_wrapping = true;
+        cache.visit_changed([&actor], 1, |_, key, _, reload| {
+            loaded.push((key.to_owned(), reload));
+            true
+        });
+        cache.visit_changed([&actor], 1, |_, _, _, _| {
+            panic!("unchanged sampler reloaded")
+        });
+        assert_eq!(
+            loaded,
+            [
+                ("first.png".into(), false),
+                ("second.png".into(), false),
+                ("second.png".into(), true)
+            ]
+        );
+        cache.visit_changed([&actor], 2, |_, key, _, reload| {
+            assert_eq!(key, "second.png");
+            assert!(!reload);
+            true
+        });
+        cache.visit_changed([&actor], 2, |_, _, _, _| panic!("stable registry reloaded"));
+    }
+
+    #[test]
+    fn live_song_images_do_not_retry_failed_paths_until_binding_or_state_changes() {
+        let mut cache = GameplayLiveTextures::default();
+        let mut actor = image_actor("missing.png");
+        cache.visit_changed([&actor], 1, |_, _, _, _| false);
+        for revision in [1, 2, 3] {
+            cache.visit_changed([&actor], revision, |_, _, _, _| {
+                panic!("failed image retried")
+            });
+        }
+        cache.reset();
+        let mut retries = 0;
+        cache.visit_changed([&actor], 3, |_, _, _, _| {
+            retries += 1;
+            false
+        });
+        actor = image_actor("replacement.png");
+        cache.visit_changed([&actor], 3, |_, _, _, _| {
+            retries += 1;
+            true
+        });
+        assert_eq!(retries, 2);
+    }
 
     #[test]
     fn texture_key_insert_reports_only_first_owner() {
@@ -265,6 +462,8 @@ const BOOM_SFX_PATH: &str = "assets/sounds/boom.ogg";
 pub struct GameplaySfx {
     boom: Option<deadsync_audio_stream::SfxId>,
     assist_tick: Option<deadsync_audio_stream::SfxId>,
+    beat_tick: Option<deadsync_audio_stream::SfxId>,
+    measure_tick: Option<deadsync_audio_stream::SfxId>,
     song_lua: HashMap<String, deadsync_audio_stream::SfxId>,
 }
 
@@ -273,6 +472,8 @@ impl GameplaySfx {
         match path {
             BOOM_SFX_PATH => self.boom.as_ref(),
             deadsync_gameplay::ASSIST_TICK_SFX_PATH => self.assist_tick.as_ref(),
+            deadsync_gameplay::BEAT_TICK_SFX_PATH => self.beat_tick.as_ref(),
+            deadsync_gameplay::MEASURE_TICK_SFX_PATH => self.measure_tick.as_ref(),
             _ => self.song_lua.get(path),
         }
     }
@@ -290,6 +491,12 @@ pub fn prewarm_gameplay_sfx<CapturedActor, StateDelta>(
     let boom = audio.prepare_sfx(&deadsync_assets::resolve_asset_path(BOOM_SFX_PATH));
     let assist_tick = audio.prepare_sfx(&deadsync_assets::resolve_asset_path(
         deadsync_gameplay::ASSIST_TICK_SFX_PATH,
+    ));
+    let beat_tick = audio.prepare_sfx(&deadsync_assets::resolve_asset_path(
+        deadsync_gameplay::BEAT_TICK_SFX_PATH,
+    ));
+    let measure_tick = audio.prepare_sfx(&deadsync_assets::resolve_asset_path(
+        deadsync_gameplay::MEASURE_TICK_SFX_PATH,
     ));
 
     let mut sound_paths = Vec::<PathBuf>::with_capacity(song_lua_sound_paths.len());
@@ -327,6 +534,8 @@ pub fn prewarm_gameplay_sfx<CapturedActor, StateDelta>(
     GameplaySfx {
         boom,
         assist_tick,
+        beat_tick,
+        measure_tick,
         song_lua,
     }
 }

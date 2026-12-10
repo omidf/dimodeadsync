@@ -96,6 +96,11 @@ pub fn seed_rust_transition(runtime: &super::SongRuntime, name: &str) {
     runtime.screen.state.lock().unwrap().transition = Some(name.into());
 }
 
+/// Drive the production gameplay out clock with recorded native frame deltas.
+pub fn song_lua_out_completion_frame(deltas: &[f32]) -> Option<usize> {
+    super::gameplay_session::out_clock_completion_frame(deltas)
+}
+
 pub use super::input::testing::{
     input_compiled_count, input_dispatch_state, input_functions, install_input_controls,
     seed_pending_input_removal,
@@ -526,7 +531,7 @@ pub fn compile_perframes_for_tables(
 pub struct RustUpdateOptionsProbe(super::actors::update_options::Options);
 impl RustUpdateOptionsProbe {
     pub fn new(runtime: &mut super::SongRuntime) -> Result<Self, deadlib_lua::Error> {
-        runtime.actors.update_options(&mut runtime.vm).map(Self)
+        runtime.actors.update_options(&mut runtime.vm, runtime.catalog).map(Self)
     }
     pub fn sample(
         &mut self,
@@ -645,18 +650,16 @@ pub fn live_query_value(
     runtime: &mut super::SongRuntime,
     value: deadlib_lua::Value,
     depth: usize,
-) -> Result<serde_json::Value, deadlib_lua::Error> {
+) -> Result<deadlib_serialize::json::OrderedValue<'static>, deadlib_lua::Error> {
     runtime
         .actors
         .fixture_query_value(&mut runtime.vm, value, depth)
 }
 pub fn seed_live_query_objects(
     runtime: &mut super::SongRuntime,
-    objects: &[(deadlib_lua::Value, serde_json::Value)],
+    objects: Vec<(deadlib_lua::Value, deadlib_serialize::json::OrderedValue<'static>)>,
 ) {
-    runtime
-        .actors
-        .fixture_query_objects(&mut runtime.vm, objects)
+    runtime.actors.fixture_query_objects(&mut runtime.vm, objects)
 }
 pub fn hook_live_query(
     runtime: &mut super::SongRuntime,

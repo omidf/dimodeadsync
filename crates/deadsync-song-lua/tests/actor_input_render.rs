@@ -9,8 +9,11 @@ pub use deadsync_song_lua::*;
 mod actor_quaternion;
 #[path = "../src/runtime_fallback.rs"]
 mod runtime_fallback;
-#[path = "support/paths.rs"]
-mod tests;
+// The playback test target owns the shared renderer's fixture declarations.
+macro_rules! playback_fixture_tests {
+    ($($fixture:item)*) => {};
+}
+
 #[allow(dead_code)]
 #[expect(
     unused_imports,
@@ -18,6 +21,7 @@ mod tests;
 )]
 mod renderer {
     include!("../src/playback.rs");
+    use deadlib_assets::AssetManager;
 
     struct WhiteTextureContext;
     impl deadlib_present::texture::TextureContext for WhiteTextureContext {
@@ -70,7 +74,7 @@ mod renderer {
             &mut composed,
             [0.0; 2],
         );
-        let assets = AssetManager::new();
+        let assets = AssetManager::<()>::new();
         let mut actors = Vec::new();
         for (index, overlay) in overlays.iter().enumerate() {
             if !matches!(overlay.kind, SongLuaOverlayKind::Quad) {
@@ -115,15 +119,11 @@ mod renderer {
             SongLuaCompileContext, SongLuaInputEvent, SongLuaInputType, SongLuaNoteskinResolver,
             compile_song_lua_layers,
         };
-        use winit::{
-            dpi::PhysicalSize, event_loop::EventLoop,
-            platform::windows::EventLoopBuilderExtWindows, window::Window,
-        };
+        use deadlib_window::{dpi::PhysicalSize, event_loop::EventLoop, window::Window};
         let metrics = deadlib_present::space::Metrics::centered(64.0, 48.0);
         deadlib_present::space::set_current_metrics(metrics);
         deadlib_present::space::set_current_window_px(64, 48);
         let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
-        #[expect(deprecated, reason = "hidden pixel fixture needs no event dispatch")]
         let window = Arc::new(
             event_loop
                 .create_window(
@@ -157,7 +157,7 @@ mod renderer {
             backend: &mut Backend,
             frame: &deadlib_render_core::RenderFrame,
             textures: &TextureHandleMap<Texture>,
-        ) -> image::RgbaImage {
+        ) -> deadlib_image::RgbaImage {
             backend.request_screenshot();
             backend.draw(frame, textures, false).unwrap();
             backend.capture_frame().unwrap()

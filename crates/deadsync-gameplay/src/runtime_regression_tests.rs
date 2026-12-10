@@ -1,5 +1,10 @@
 mod runtime_regression_tests {
     use super::*;
+    include!("pad_stick_tests.rs");
+    include!("replay_pad_stick_tests.rs");
+    include!("stage_policy_tests.rs");
+    include!("practice_session_tests.rs");
+    include!("practice_editor_tests.rs");
     use deadsync_chart::notes::ParsedNote;
     use deadsync_chart::{
         ArrowStats, GameplayChartData, SongData, StaminaCounts, SyncPref, TechCounts,
@@ -27,7 +32,8 @@ mod runtime_regression_tests {
         pub(super) global_offset_shift_ms: i32,
         mini_indicator_options: GameplayMiniIndicatorOptions,
         target_score: GameplayTargetScoreSetting,
-        density_graph: bool,
+        target_score_kind: GameplayTargetScoreKind,
+        target_score_miss_policy: GameplayTargetScoreMissPolicy,
         golf_enabled: bool,
         combo_milestones_enabled: bool,
     }
@@ -52,7 +58,8 @@ mod runtime_regression_tests {
                 global_offset_shift_ms: 0,
                 mini_indicator_options: GameplayMiniIndicatorOptions::default(),
                 target_score: GameplayTargetScoreSetting::default(),
-                density_graph: false,
+                target_score_kind: GameplayTargetScoreKind::Itg,
+                target_score_miss_policy: GameplayTargetScoreMissPolicy::Nothing,
                 golf_enabled: false,
                 combo_milestones_enabled: true,
             }
@@ -129,6 +136,14 @@ mod runtime_regression_tests {
             self.target_score
         }
 
+        fn target_score_kind(&self) -> GameplayTargetScoreKind {
+            self.target_score_kind
+        }
+
+        fn target_score_miss_policy(&self) -> GameplayTargetScoreMissPolicy {
+            self.target_score_miss_policy
+        }
+
         fn timing_disabled_windows(&self) -> [bool; 5] {
             [false; 5]
         }
@@ -158,10 +173,6 @@ mod runtime_regression_tests {
 
         fn measure_counter_threshold(&self) -> Option<usize> {
             None
-        }
-
-        fn step_statistics_density_graph(&self) -> bool {
-            self.density_graph
         }
 
         fn note_field_offset_x(&self) -> f32 {
@@ -205,10 +216,6 @@ mod runtime_regression_tests {
         }
 
         fn crossover_cue_brackets(&self) -> bool {
-            false
-        }
-
-        fn nps_graph_at_top(&self) -> bool {
             false
         }
 
@@ -752,6 +759,7 @@ mod runtime_regression_tests {
 
     fn regression_chart() -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".to_string(),
             difficulty: "Challenge".to_string(),
             description: String::new(),
@@ -808,6 +816,7 @@ mod runtime_regression_tests {
         let min_bpm = bpms.iter().copied().reduce(f32::min).unwrap_or(120.0);
         let max_bpm = bpms.iter().copied().reduce(f32::max).unwrap_or(min_bpm);
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".to_string(),
             difficulty: "Challenge".to_string(),
             description: String::new(),
@@ -879,6 +888,7 @@ mod runtime_regression_tests {
             first_second: 0.0,
             total_length_seconds: 60,
             precise_last_second_seconds: 60.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: Some(60.0),
             last_second_hint: 0.0,
             charts: vec![regression_chart()],
@@ -1133,26 +1143,35 @@ mod runtime_regression_tests {
         timing_segments: TimingSegments,
         tail_row: usize,
     ) -> State {
+        hold_regression_state_with_notes(play_style, timing_segments, tail_row.max(96), vec![ParsedNote {
+            player: 0,
+            row_index: 48,
+            column: 0,
+            note_type: NoteType::Hold,
+            tail_row_index: Some(tail_row),
+        }])
+    }
+
+    fn hold_regression_state_with_notes(
+        play_style: GameplayInputPlayStyle,
+        timing_segments: TimingSegments,
+        last_row: usize,
+        notes: Vec<ParsedNote>,
+    ) -> State {
         let mut song = regression_song();
         song.charts[0].chart_type = if play_style.is_pump() {
             "pump-single".to_string()
         } else {
             "dance-single".to_string()
         };
-        song.charts[0].stats.total_arrows = 1;
-        song.charts[0].stats.total_steps = 1;
+        song.charts[0].stats.total_arrows = notes.len() as u32;
+        song.charts[0].stats.total_steps = notes.len() as u32;
         song.charts[0].holds_total = 1;
         song.charts[0].possible_grade_points = 10;
         let chart = Arc::new(song.charts[0].clone());
         let mut gameplay_chart =
-            regression_payload_with_segments(timing_segments, tail_row.max(96));
-        gameplay_chart.parsed_notes = vec![ParsedNote {
-            player: 0,
-            row_index: 48,
-            column: 0,
-            note_type: NoteType::Hold,
-            tail_row_index: Some(tail_row),
-        }];
+            regression_payload_with_segments(timing_segments, last_row);
+        gameplay_chart.parsed_notes = notes;
         init_gameplay_runtime(
             Arc::new(song),
             [chart.clone(), chart],
@@ -1183,6 +1202,20 @@ mod runtime_regression_tests {
             false,
             [0; MAX_PLAYERS],
         )
+    }
+
+    fn update_hold_regression_frame(state: &mut State, music_nanos: SongTimeNs, delta: f32) {
+        let snapshot = GameplayAudioSnapshot {
+            stream_clock: GameplayStreamClockSnapshot {
+                music_nanos,
+                music_seconds_per_second: 0.0,
+                has_music_mapping: true,
+                valid_at_host_nanos: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.update_gameplay_frame(delta, snapshot, "unused", || 1);
     }
 
     fn set_regression_mine(
@@ -1444,7 +1477,7 @@ mod runtime_regression_tests {
     #[test]
     fn attack_flags_use_gameplay_wall_delta() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0].push(
+        state.attacks_mut().mask_windows[0].push(
             build_song_lua_constant_attack_mask_window(
                 0.0,
                 1000.0,
@@ -1460,7 +1493,7 @@ mod runtime_regression_tests {
             (0.25, 0.625, -0.25),
             (0.25, 0.75, -0.375),
         ] {
-            state.run_pre_notes_phase(0, 0, 0, delta, 1.0, 0, "unused");
+            state.run_pre_notes_phase(0, 0, 0, 0, delta, 1.0, 0, "unused");
             let flags = state.mods.attacks.attack_flags[0];
             assert!((flags.no_attack.expect("Current NoAttack") - no_attack).abs() < 0.0001);
             assert!((flags.rand_attack.expect("Current RandAttack") - rand_attack).abs() < 0.0001);
@@ -1470,19 +1503,19 @@ mod runtime_regression_tests {
     #[test]
     fn attack_flags_approach_from_profile_base() {
         let mut state = regression_state();
-        state.profiles_runtime.profiles[0].attack_mode = GameplayAttackMode::Off;
-        state.mods.attacks.mask_windows[0].push(
+        state.update_profile(0, |profile| profile.attack_mode = GameplayAttackMode::Off);
+        state.attacks_mut().mask_windows[0].push(
             build_song_lua_constant_attack_mask_window(0.0, 1000.0, "*0.5 no NoAttacks")
                 .expect("clear profile NoAttack gradually"),
         );
-        state.run_pre_notes_phase(0, 0, 0, 0.25, 1.0, 0, "unused");
+        state.run_pre_notes_phase(0, 0, 0, 0, 0.25, 1.0, 0, "unused");
         assert_eq!(state.mods.attacks.attack_flags[0].no_attack, Some(0.875));
     }
 
     #[test]
     fn expand_phase_uses_gameplay_wall_delta() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0].push(
+        state.attacks_mut().mask_windows[0].push(
             build_song_lua_constant_attack_mask_window(0.0, 1000.0, "*9999 50% ExpandPeriod")
                 .expect("native period modifier"),
         );
@@ -1502,12 +1535,58 @@ mod runtime_regression_tests {
             (0.25_f32, 1.95317173_f32),
             (0_f32, 1.95317173_f32),
         ] {
-            state.run_pre_notes_phase(0, 0, 0, delta, 1.0, 0, "unused");
+            state.run_pre_notes_phase(0, 0, 0, 0, delta, 1.0, 0, "unused");
             assert!(
                 (state.mods.expand_seconds[0] - expected).abs() < 0.00001,
                 "delta={delta}, actual={}",
                 state.mods.expand_seconds[0]
             );
+        }
+    }
+
+    #[test]
+    fn expand_phase_retains_idle_history_when_an_attack_enables_it() {
+        let mut state = regression_state();
+        assert!(state.mods.settled_notefield_options[0].is_some());
+        state.run_pre_notes_phase(0, 0, 0, 0, 0.25, 1.0, 0, "unused");
+        assert_eq!(state.mods.expand_seconds[0], 0.25);
+
+        state.attacks_mut().mask_windows[0].push(
+            build_song_lua_constant_attack_mask_window(
+                0.0,
+                10.0,
+                "*9999 50% Expand,*9999 50% ExpandPeriod",
+            )
+            .expect("Expand attack"),
+        );
+        state.run_pre_notes_phase(0, 0, 0, 0, 0.125, 1.0, 0, "unused");
+        assert!(state.mods.settled_notefield_options[0].is_none());
+        assert_eq!(state.notefield_player_options(0).accel.expand, 0.5);
+        assert_eq!(state.notefield_player_options(0).accel.expand_period, 0.5);
+        assert_eq!(state.mods.expand_seconds[0], 0.375);
+    }
+
+    #[test]
+    fn expand_phase_fast_path_matches_native_remainder() {
+        for period in [-2.0, -1.0, -0.0, 0.0, 0.5, 1.0, f32::NAN] {
+            let wrap = std::f32::consts::TAU / (period + 1.0);
+            for seconds in [-0.0, 0.0, 0.125, wrap, f32::MAX, f32::INFINITY] {
+                for delta in [-1.0, -0.0, 0.0, 0.016, 12.0] {
+                    for (freeze, delay) in [(false, false), (true, false), (false, true), (true, true)] {
+                        let expected = if !freeze || !delay {
+                            (seconds + delta) % wrap
+                        } else {
+                            seconds
+                        };
+                        let actual = advance_expand_phase(seconds, delta, period, freeze, delay);
+                        assert!(
+                            expected.to_bits() == actual.to_bits()
+                                || (expected.is_nan() && actual.is_nan()),
+                            "seconds={seconds}, delta={delta}, period={period}: {expected:?} != {actual:?}",
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -1524,12 +1603,12 @@ mod runtime_regression_tests {
     #[test]
     fn live_notefield_refresh_updates_direction_and_motion_together() {
         let mut state = regression_state();
-        state.mods.attacks.scroll[0] = ScrollOverrides {
+        state.attacks_mut().scroll[0] = ScrollOverrides {
             reverse: Some(1.0),
             alternate: Some(1.0),
             ..ScrollOverrides::default()
         };
-        state.mods.attacks.mini_percent[0] = Some(50.0);
+        state.attacks_mut().mini_percent[0] = Some(50.0);
 
         state.refresh_live_notefield_options(180.0);
 
@@ -1542,6 +1621,24 @@ mod runtime_regression_tests {
         );
         assert!((state.field_zoom_for_player(0) - 0.75).abs() <= f32::EPSILON);
         assert!(state.display.notefield_motion.scroll_pixels_per_second(0) > 0.0);
+    }
+
+    #[test]
+    fn live_notefield_mini_preserves_zero_and_small_signed_scale() {
+        let mut state = regression_state();
+        // Player::Update/PlayerNoteFieldPositioner use 1 - Mini / 2;
+        // the +0.01 guard belongs only to ArrowEffects' reverse divisor.
+        for (mini_percent, expected) in [(199.0, 0.005), (200.0, 0.0), (201.0, -0.005)] {
+            state.attacks_mut().mini_percent[0] = Some(mini_percent);
+            state.refresh_live_notefield_options(180.0);
+            let actual = state.field_zoom_for_player(0);
+            assert!(
+                (actual - expected).abs() < 0.0000001,
+                "Mini {mini_percent}: field scale {actual}, expected {expected}"
+            );
+            assert!(state.display.notefield_motion.scroll_pixels_per_second(0) > 0.0);
+            assert!(state.display.notefield_motion.scroll_travel_time(0).is_finite());
+        }
     }
 
     #[test]
@@ -1560,6 +1657,35 @@ mod runtime_regression_tests {
         assert!(state.live_notefield_refresh_needed(bpm));
         state.refresh_live_notefield_options(bpm);
         assert!(state.live_notefield_refresh_needed(bpm + 1.0));
+    }
+
+    #[test]
+    fn settled_notefield_options_follow_profile_practice_and_lua_updates() {
+        let mut state = regression_state();
+        assert!(state.mods.settled_notefield_options[0].is_some());
+        assert_eq!(state.notefield_player_options(0).mini_percent, 0.0);
+
+        state.update_profile(0, |profile| profile.mini_percent = 50.0);
+        assert!(state.mods.settled_notefield_options[0].is_none());
+        assert_eq!(state.notefield_player_options(0).mini_percent, 50.0);
+        state.refresh_player_attacks(0, 0.0, 0.125);
+        assert!(state.mods.settled_notefield_options[0].is_some());
+
+        state.reset_practice_playback(0.0);
+        assert!(state.mods.settled_notefield_options[0].is_none());
+        state.refresh_seek_dependent_state();
+        assert!(state.mods.settled_notefield_options[0].is_some());
+        assert_eq!(state.notefield_player_options(0).mini_percent, 50.0);
+
+        let options = SongLuaPlayerOptions {
+            mini_percent: Some(25.0),
+            ..SongLuaPlayerOptions::default()
+        };
+        assert!(state.publish_song_lua_player_options(0, &options));
+        assert!(!state.publish_song_lua_player_options(0, &options));
+        state.refresh_player_attacks(0, 0.0, 0.125);
+        assert!(state.mods.settled_notefield_options[0].is_none());
+        assert_eq!(state.notefield_player_options(0).mini_percent, 25.0);
     }
 
     #[test]
@@ -1631,8 +1757,15 @@ mod runtime_regression_tests {
             long_average_enabled: true,
             ..GameplayErrorBarOptions::default()
         };
-        profiles[0].density_graph = true;
-        let state = regression_state_with_profiles(profiles);
+        let mut state = regression_state_with_profiles(profiles);
+        assert_eq!(state.display.density_graph.life_points[0].capacity(), 0);
+        state.configure_density_graph(DensityGraphLayout {
+            width: 400.0,
+            height: 100.0,
+            visible_seconds: 240.0,
+            cursor_fraction: 0.25,
+            ..DensityGraphLayout::default()
+        });
         let note_range = state.chart_runtime.note_ranges.range(0);
         let row_range = state.chart_runtime.row_indices.row_entry_ranges[0];
         let note_count = note_range.1 - note_range.0;
@@ -1810,25 +1943,7 @@ mod runtime_regression_tests {
         assert!(inputs[5..].iter().all(|pressed| !pressed));
 
         let previous_time = song_time_ns_from_seconds(1.0);
-        let pressed_time = song_time_ns_from_seconds(1.25);
         let current_time = song_time_ns_from_seconds(1.5);
-        state.control.input_state.prev_inputs[0] = true;
-        state.control.input_state.lane_pressed_since_ns[3] = Some(pressed_time);
-        state.control.input_state.prev_inputs[4] = true;
-        state.control.input_state.lane_pressed_since_ns[4] = Some(previous_time);
-
-        assert_eq!(
-            state.held_mine_crossing_start_time(&inputs, 0, previous_time, current_time),
-            Some(previous_time)
-        );
-        assert_eq!(
-            state.held_mine_crossing_start_time(&inputs, 3, previous_time, current_time),
-            Some(pressed_time)
-        );
-        assert_eq!(
-            state.held_mine_crossing_start_time(&inputs, 4, previous_time, current_time),
-            None
-        );
 
         let scanned = state.scan_held_lane_activity(previous_time, current_time);
         assert_eq!(scanned, inputs);
@@ -1859,6 +1974,96 @@ mod runtime_regression_tests {
             state.chart_runtime.mine_scan.pending_mine_hit_indices,
             pending_mines_before
         );
+    }
+
+    #[test]
+    fn held_miss_cursor_matches_rescans_across_input_changes_and_practice_reset() {
+        let notes = [(48, 0), (49, 0), (50, 1), (51, 1), (52, 0)]
+            .into_iter()
+            .map(|(row_index, column)| ParsedNote {
+                player: 0,
+                row_index,
+                column,
+                note_type: NoteType::Tap,
+                tail_row_index: None,
+            })
+            .collect();
+        let mut state = hold_regression_state_with_notes(
+            GameplayInputPlayStyle::Versus,
+            TimingSegments {
+                bpms: vec![(0.0, 60.0)],
+                ..TimingSegments::default()
+            },
+            96,
+            notes,
+        );
+        let times: [SongTimeNs; 5] = state.chart_runtime.note_time_cache_ns[..5].try_into().unwrap();
+        let mut expected = vec![false; state.chart_runtime.notes.len()];
+        let check_frame = |state: &mut State, expected: &mut [bool], lanes, time| {
+            let inputs = lane_inputs_from_mask(lanes, state.setup.num_cols);
+            state.control.input_state.physical_pressed_lane_mask = Some(lanes);
+            track_held_misses_at_note_time_for_players(
+                &state.chart_runtime.notes,
+                &state.chart_runtime.note_time_cache_ns,
+                expected,
+                state.chart_runtime.note_ranges.ranges(),
+                &state.chart_runtime.mine_scan.next_tap_miss_cursor,
+                state.setup.num_players,
+                state.setup.cols_per_player,
+                &inputs,
+                &state.control.input_state.lane_pressed_since_ns,
+                time,
+            );
+            state.scan_held_lane_activity(time, time);
+            assert_eq!(state.hold_runtime.tap_miss_held_at_note, expected);
+        };
+        let left = input_lane_bit(0);
+        let down = input_lane_bit(1);
+        let p2_left = input_lane_bit(4);
+
+        state.press_input_lane(0, times[1] + 1);
+        state.press_input_lane(1, times[2]);
+        state.press_input_lane(4, times[0]);
+        check_frame(&mut state, &mut expected, left, times[3]);
+        assert!(expected.iter().all(|&held| !held));
+
+        state.press_input_lane(0, times[1]);
+        check_frame(&mut state, &mut expected, left, times[3]);
+        assert_eq!(&expected[..5], &[false, true, false, false, false]);
+
+        check_frame(&mut state, &mut expected, left | down | p2_left, times[3]);
+        assert_eq!(&expected[..5], &[false, true, true, true, false]);
+        assert!(expected[state.note_range_for_player(1).0]);
+
+        state.release_input_lane(0);
+        check_frame(&mut state, &mut expected, down | p2_left, times[3]);
+        state.press_input_lane(0, times[0]);
+        check_frame(&mut state, &mut expected, left | down, times[0]);
+        check_frame(&mut state, &mut expected, left | down, times[4]);
+        assert!(expected[..5].iter().all(|&held| held));
+
+        state.reset_practice_playback(song_time_ns_to_seconds(times[2]));
+        expected.fill(false);
+        state.press_input_lane(0, times[0]);
+        check_frame(&mut state, &mut expected, left, times[4]);
+        assert_eq!(&expected[..5], &[false, false, false, false, true]);
+    }
+
+    #[test]
+    fn held_miss_cursor_rechecks_pending_notes_after_offset_changes() {
+        let mut state = regression_state();
+        let first_time = state.chart_runtime.note_time_cache_ns[0];
+        let press = first_time + 10_000_000;
+        state.press_input_lane(0, press);
+        state.control.input_state.physical_pressed_lane_mask = Some(input_lane_bit(0));
+        state.scan_held_lane_activity(first_time, press);
+        assert!(!state.hold_runtime.tap_miss_held_at_note[0]);
+
+        assert!(state.apply_song_offset_delta(-0.02));
+        let shifted_time = state.chart_runtime.note_time_cache_ns[0];
+        assert!(shifted_time > press);
+        state.scan_held_lane_activity(press, shifted_time);
+        assert!(state.hold_runtime.tap_miss_held_at_note[0]);
     }
 
     #[test]
@@ -2045,6 +2250,417 @@ mod runtime_regression_tests {
         }
     }
 
+    fn input_settlement_state(debounce_seconds: f32) -> State {
+        let mut state = hold_regression_state_with_notes(
+            GameplayInputPlayStyle::Single,
+            TimingSegments { bpms: vec![(0.0, 120.0)], ..TimingSegments::default() },
+            96,
+            vec![
+                ParsedNote { player: 0, row_index: 48, column: 0, note_type: NoteType::Tap, tail_row_index: None },
+                ParsedNote { player: 0, row_index: 48, column: 1, note_type: NoteType::Mine, tail_row_index: None },
+            ],
+        );
+        state.apply_global_offset_delta(-state.global_offset_seconds());
+        state.setup.config.input_debounce_seconds = debounce_seconds;
+        state.set_current_music_time_ns(state.chart_runtime.note_time_cache_ns[0]);
+        state
+    }
+
+    fn input_settlement_snapshot(state: &State, music_nanos: SongTimeNs, host: u64) -> GameplayAudioSnapshot {
+        GameplayAudioSnapshot {
+            stream_clock: GameplayStreamClockSnapshot {
+                music_nanos,
+                music_seconds_per_second: state.music_rate(),
+                has_music_mapping: true,
+                valid_at_host_nanos: host,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn update_input_settlement_frame(state: &mut State, music_nanos: SongTimeNs, host: u64, drained: Option<u64>) {
+        state.set_input_drained_host_nanos(drained);
+        let snapshot = input_settlement_snapshot(state, music_nanos, host);
+        state.update_gameplay_frame(1.0 / 120.0, snapshot, "unused", || host.max(1));
+    }
+
+    const INPUT_SETTLEMENT_HOST: u64 = 9_000_000_000_000_000;
+
+    #[test]
+    fn input_settlement_respects_default_margin_and_long_debounce() {
+        for debounce in [0.02, 0.2] {
+            let mut state = input_settlement_state(debounce);
+            let deadline = state.chart_runtime.note_time_cache_ns[0]
+                + state.timing_runtime.step_resolution_distance_ns;
+            let now = deadline + 20_000_000;
+            update_input_settlement_frame(&mut state, now, INPUT_SETTLEMENT_HOST, Some(INPUT_SETTLEMENT_HOST));
+            assert_eq!(state.current_music_time_ns(), now, "the gameplay clock remains live");
+            assert_eq!(state.chart_runtime.notes[0].result.is_some(), debounce == 0.02);
+            assert_eq!(state.chart_runtime.notes[1].mine_result.is_some(), debounce == 0.02);
+
+            update_input_settlement_frame(&mut state, deadline + 80_000_000,
+                INPUT_SETTLEMENT_HOST + 60_000_000, Some(INPUT_SETTLEMENT_HOST + 60_000_000));
+            assert_eq!(state.chart_runtime.notes[0].result.map(|judgment| judgment.grade), Some(JudgeGrade::Miss));
+            assert_eq!(state.chart_runtime.notes[1].mine_result, Some(MineResult::Avoided));
+        }
+    }
+
+    #[test]
+    fn input_settlement_backlog_keeps_late_tap_and_mine_edges_judgeable() {
+        let mut state = input_settlement_state(0.2);
+        let note_time = state.chart_runtime.note_time_cache_ns[0];
+        let now = note_time + state.timing_runtime.step_resolution_distance_ns + 20_000_000;
+        let host = INPUT_SETTLEMENT_HOST + 200_000_000;
+        update_input_settlement_frame(&mut state, now, host, Some(INPUT_SETTLEMENT_HOST));
+        assert!(state.chart_runtime.notes[0].result.is_none());
+        assert!(state.chart_runtime.notes[1].mine_result.is_none());
+
+        let timing = &state.timing_runtime.player_judgment_timing[0];
+        let edges = [
+            (Lane::Left, note_time + timing.largest_tap_window_music_ns - 1_000_000),
+            (Lane::Down, note_time + timing.profile_music_ns.mine_window_ns - 1_000_000),
+        ];
+        for (lane, time) in edges {
+            let mut edge = test_input_edge_at(lane, true, time);
+            edge.input_slot = lane.index() as u32;
+            assert!(state.queue_pending_input_edge(lane.index(), edge));
+        }
+        update_input_settlement_frame(&mut state, now + 5_000_000,
+            host + 5_000_000, Some(INPUT_SETTLEMENT_HOST));
+        assert_ne!(state.chart_runtime.notes[0].result.expect("late tap judged").grade, JudgeGrade::Miss);
+        assert_eq!(state.chart_runtime.notes[1].mine_result, Some(MineResult::Hit));
+    }
+
+    #[test]
+    fn input_settlement_uses_audio_snapshot_rate_while_requested_rate_changes() {
+        for deliver_press in [false, true] {
+            let mut state = input_settlement_state(0.2);
+            assert!(state.set_music_rate(2.0));
+            assert!(state.set_music_rate(1.0));
+            let note_time = state.chart_runtime.note_time_cache_ns[0];
+            let now = note_time + state.timing_runtime.step_resolution_distance_ns + 80_000_000;
+            let update = |state: &mut State, music, host| {
+                state.set_input_drained_host_nanos(Some(host));
+                let mut snapshot = input_settlement_snapshot(state, music, host);
+                // Audio still plays buffered PCM at the old rate; input capture
+                // must use this same mapping while its debounce time elapses.
+                snapshot.stream_clock.music_seconds_per_second = 2.0;
+                state.update_gameplay_frame(1.0 / 120.0, snapshot, "unused", || host);
+            };
+            update(&mut state, now, INPUT_SETTLEMENT_HOST);
+            assert!(state.chart_runtime.notes[0].result.is_none(), "200 ms spans 400 ms of the buffered song clock");
+            assert!(state.chart_runtime.notes[1].mine_result.is_none());
+
+            let event_time = note_time
+                + state.timing_runtime.player_judgment_timing[0].largest_tap_window_music_ns - 1_000_000;
+            let captured_host = INPUT_SETTLEMENT_HOST - ((now - event_time) / 2) as u64;
+            let emitted_host = captured_host + 200_000_000;
+            let emitted_music = event_time + 400_000_000;
+            if deliver_press {
+                let mut edge = test_input_edge_at(Lane::Left, true, INVALID_SONG_TIME_NS);
+                edge.captured_host_nanos = captured_host;
+                assert!(state.queue_pending_input_edge(0, edge));
+            }
+            update(&mut state, emitted_music, emitted_host);
+            if deliver_press {
+                assert_ne!(state.chart_runtime.notes[0].result.expect("delayed mapped tap judged").grade, JudgeGrade::Miss);
+                assert_eq!(state.control.input_state.lane_pressed_since_ns[0], Some(event_time));
+            } else {
+                assert!(state.chart_runtime.notes[0].result.is_none());
+            }
+            update(&mut state, emitted_music + 40_000_000, emitted_host + 20_000_000);
+            let judgment = state.chart_runtime.notes[0].result.expect("tap resolved after settlement");
+            assert_eq!(judgment.grade == JudgeGrade::Miss, !deliver_press);
+            assert_eq!(state.chart_runtime.notes[1].mine_result, Some(MineResult::Avoided));
+        }
+    }
+
+    #[test]
+    fn input_settlement_reuses_only_matching_timing_and_debounce() {
+        let mut state = input_settlement_state(0.02);
+        let now = 1_000_000_000;
+        let host = INPUT_SETTLEMENT_HOST;
+        let check_settled = |state: &State, lag_music_ns: SongTimeNs, audio_rate| {
+            let press_reach_ns = state.timing_runtime.player_judgment_timing[..state.num_players()]
+                .iter()
+                .map(|timing| {
+                    timing
+                        .largest_tap_window_music_ns
+                        .max(timing.profile_music_ns.mine_window_ns)
+                })
+                .max()
+                .unwrap_or(0);
+            let margin_ns = state
+                .timing_runtime
+                .step_resolution_distance_ns
+                .saturating_sub(press_reach_ns);
+            let debounce = Duration::try_from_secs_f32(clamp_input_debounce_seconds(
+                state.setup.config.input_debounce_seconds,
+            ))
+            .unwrap_or_default();
+            let debounce_music_ns = clamp_song_time_ns(scaled_song_delta_ns(
+                debounce.as_nanos() as i128,
+                audio_rate,
+            ));
+            let delay = lag_music_ns
+                .saturating_add(debounce_music_ns)
+                .saturating_sub(margin_ns)
+                .max(0);
+            let expected = Some(clamp_song_time_ns(i128::from(now) - i128::from(delay)));
+            assert_eq!(state.settled_music_time_ns(now), expected);
+            assert_eq!(state.settled_music_time_ns(now), expected);
+        };
+        let advance = |state: &mut State, lag, rate| {
+            state.set_input_drained_host_nanos(Some(host - lag));
+            let mut snapshot = input_settlement_snapshot(state, now, host);
+            snapshot.stream_clock.music_seconds_per_second = rate;
+            state.advance_frame_clock(snapshot, 0.0, || host);
+        };
+
+        advance(&mut state, 90_000_000, 1.0);
+        check_settled(&state, 90_000_000, 1.0);
+        state.setup.config.input_debounce_seconds = 0.065;
+        check_settled(&state, 90_000_000, 1.0);
+        state.set_num_players(2);
+        state.timing_runtime.player_judgment_timing[1]
+            .profile_music_ns
+            .mine_window_ns = 175_000_000;
+        check_settled(&state, 90_000_000, 1.0);
+        assert!(state.set_music_rate(1.25));
+        check_settled(&state, 90_000_000, 1.0);
+        advance(&mut state, 90_000_000, 1.5);
+        check_settled(&state, 135_000_000, 1.5);
+        advance(&mut state, 20_000_000, 1.5);
+        check_settled(&state, 30_000_000, 1.5);
+    }
+
+    #[test]
+    fn input_settlement_backlog_waits_until_transport_catches_up() {
+        let mut state = input_settlement_state(0.02);
+        let deadline = state.chart_runtime.note_time_cache_ns[0]
+            + state.timing_runtime.step_resolution_distance_ns;
+        for elapsed in [0, 250_000_000] {
+            update_input_settlement_frame(&mut state, deadline + 20_000_000 + elapsed,
+                INPUT_SETTLEMENT_HOST + 250_000_000 + elapsed as u64, Some(INPUT_SETTLEMENT_HOST));
+            assert!(state.chart_runtime.notes[0].result.is_none());
+            assert!(state.chart_runtime.notes[1].mine_result.is_none());
+        }
+        let host = INPUT_SETTLEMENT_HOST + 500_000_000;
+        update_input_settlement_frame(&mut state, deadline + 270_000_000, host, Some(host));
+        assert_eq!(state.chart_runtime.notes[0].result.map(|judgment| judgment.grade), Some(JudgeGrade::Miss));
+        assert_eq!(state.chart_runtime.notes[1].mine_result, Some(MineResult::Avoided));
+    }
+
+    #[test]
+    fn input_settlement_missing_clocks_wait_and_recover_without_epoch_math() {
+        for (drained, clock_host) in [
+            (None, INPUT_SETTLEMENT_HOST),
+            (Some(0), INPUT_SETTLEMENT_HOST),
+            (Some(INPUT_SETTLEMENT_HOST), 0),
+        ] {
+            let mut state = input_settlement_state(0.2);
+            let now = state.chart_runtime.note_time_cache_ns[0]
+                + state.timing_runtime.step_resolution_distance_ns + 80_000_000;
+            update_input_settlement_frame(&mut state, now, clock_host, drained);
+            assert_eq!(state.settled_music_time_ns(now), None);
+            assert!(state.chart_runtime.notes[0].result.is_none());
+            assert!(state.chart_runtime.notes[1].mine_result.is_none());
+            update_input_settlement_frame(&mut state, now, INPUT_SETTLEMENT_HOST, Some(INPUT_SETTLEMENT_HOST));
+            assert_eq!(state.chart_runtime.notes[0].result.map(|judgment| judgment.grade), Some(JudgeGrade::Miss));
+            assert_eq!(state.chart_runtime.notes[1].mine_result, Some(MineResult::Avoided));
+        }
+
+        let mut state = input_settlement_state(0.2);
+        state.set_input_drained_host_nanos(Some(INPUT_SETTLEMENT_HOST));
+        let snapshot = input_settlement_snapshot(&state, INVALID_SONG_TIME_NS, INPUT_SETTLEMENT_HOST);
+        state.advance_frame_clock(snapshot, 0.0, || INPUT_SETTLEMENT_HOST);
+        assert_eq!(state.settled_music_time_ns(1_000_000_000), None);
+        assert_eq!(state.settled_music_time_ns(INVALID_SONG_TIME_NS), None);
+    }
+
+    #[test]
+    fn input_settlement_resets_tracked_input_but_keeps_direct_clients_direct() {
+        let now = 800_000_000;
+        let mut direct = input_settlement_state(0.2);
+        direct.reset_practice_playback(0.0);
+        assert_eq!(direct.settled_music_time_ns(now), Some(now));
+
+        let mut tracked = input_settlement_state(0.2);
+        tracked.set_input_drained_host_nanos(Some(INPUT_SETTLEMENT_HOST));
+        let snapshot = input_settlement_snapshot(&tracked, now, INPUT_SETTLEMENT_HOST);
+        tracked.advance_frame_clock(snapshot, 0.0, || INPUT_SETTLEMENT_HOST);
+        assert!(tracked.settled_music_time_ns(now).is_some());
+        tracked.reset_practice_playback(0.0);
+        assert_eq!(tracked.settled_music_time_ns(now), None);
+        let snapshot = input_settlement_snapshot(&tracked, now, INPUT_SETTLEMENT_HOST);
+        tracked.advance_frame_clock(snapshot, 0.0, || INPUT_SETTLEMENT_HOST);
+        assert_eq!(tracked.settled_music_time_ns(now), None, "reset requires a new boundary");
+        tracked.set_input_drained_host_nanos(Some(INPUT_SETTLEMENT_HOST));
+        tracked.advance_frame_clock(snapshot, 0.0, || INPUT_SETTLEMENT_HOST);
+        assert!(tracked.settled_music_time_ns(now).is_some());
+    }
+
+    #[test]
+    fn input_settlement_does_not_delay_replay_or_autoplay() {
+        for replay in [false, true] {
+            let mut state = input_settlement_state(0.2);
+            if replay {
+                state.progress.replay.mode = true;
+            } else {
+                state.set_live_autoplay_enabled(true);
+            }
+            let now = state.chart_runtime.note_time_cache_ns[0]
+                + state.timing_runtime.step_resolution_distance_ns + 80_000_000;
+            update_input_settlement_frame(&mut state, now, 0, None);
+            assert_eq!(state.settled_music_time_ns(now), Some(now));
+            assert!(state.chart_runtime.notes[0].result.is_some());
+            assert_eq!(state.chart_runtime.notes[1].mine_result, Some(MineResult::Avoided));
+            state.clock.song_position.current_music_time_ns = state.music_end_time_ns();
+            assert!(matches!(state.finish_gameplay_if_ready(false),
+                Some(GameplayAction::Navigate(GameplayExit::Complete))));
+        }
+    }
+
+    #[test]
+    fn input_settlement_delays_natural_completion_and_start_classification() {
+        let end = 1_000_000_000;
+        let mut state = input_settlement_state(0.2);
+        state.clock.end_timing.set_note_and_music_end_times(end, end);
+        for (now, drained) in [(end + 20_000_000, Some(INPUT_SETTLEMENT_HOST)), (end + 80_000_000, None)] {
+            state.set_input_drained_host_nanos(drained);
+            let snapshot = input_settlement_snapshot(&state, now, INPUT_SETTLEMENT_HOST);
+            state.advance_frame_clock(snapshot, 0.0, || INPUT_SETTLEMENT_HOST);
+            assert!(state.finish_gameplay_if_ready(false).is_none());
+            assert!(!state.progress.stage.song_completed_naturally);
+        }
+        state.set_input_drained_host_nanos(Some(INPUT_SETTLEMENT_HOST));
+        let snapshot = input_settlement_snapshot(&state, end + 80_000_000, INPUT_SETTLEMENT_HOST);
+        state.advance_frame_clock(snapshot, 0.0, || INPUT_SETTLEMENT_HOST);
+        assert!(matches!(state.finish_gameplay_if_ready(false),
+            Some(GameplayAction::Navigate(GameplayExit::Complete))));
+        assert!(state.progress.stage.song_completed_naturally);
+
+        for (now, drained, natural) in [
+            (end + 20_000_000, Some(INPUT_SETTLEMENT_HOST), false),
+            (end + 80_000_000, None, false),
+            (end + 80_000_000, Some(INPUT_SETTLEMENT_HOST), true),
+        ] {
+            let mut state = input_settlement_state(0.2);
+            state.clock.end_timing.set_note_and_music_end_times(end, end);
+            state.set_input_drained_host_nanos(drained);
+            let snapshot = input_settlement_snapshot(&state, now, INPUT_SETTLEMENT_HOST);
+            state.advance_frame_clock(snapshot, 0.0, || INPUT_SETTLEMENT_HOST);
+            state.control.exit_input.hold_to_exit_key = Some(HoldToExitKey::Start);
+            state.control.exit_input.hold_to_exit_start = Some(Instant::now() - Duration::from_secs(1));
+            assert!(state.complete_hold_to_exit_if_ready(now));
+            assert_eq!(state.progress.stage.song_completed_naturally, natural);
+        }
+    }
+
+    fn assert_scheduled_aging_matches_rescan(tracked_input: bool) {
+        use deadsync_rules::timing::{StopSegment, WarpSegment};
+
+        let segments = TimingSegments {
+            bpms: vec![(0.0, 120.0), (0.5, 60.0), (1.5, 180.0)],
+            delays: vec![DelaySegment {
+                beat: 1.0,
+                duration: 0.25,
+            }],
+            stops: vec![StopSegment {
+                beat: 2.0,
+                duration: 0.125,
+            }],
+            warps: vec![WarpSegment {
+                beat: 1.75,
+                length: 0.25,
+            }],
+            ..TimingSegments::default()
+        };
+        let create = || {
+            let mut state = regression_state_with_segments(segments.clone(), 4 * 48);
+            let mine_time = state.timing_runtime.timing_players[0].get_time_for_beat_ns(2.0);
+            set_regression_mine(&mut state, 1, 1, 96, mine_time);
+            state.setup.config.input_debounce_seconds = 0.2;
+            state
+        };
+        let mut scheduled = create();
+        let mut reference = create();
+        let mut previous = -200_000_000;
+        let mut previous_settled = None;
+        let mut settled_rewound = false;
+        for frame in 0_i64..650 {
+            let now = frame * 4_166_667 - 200_000_000;
+            // Force a native cutoff query on each frame of the control run.
+            reference.timing_runtime.time_to_beat_caches.note_aging_deadline = None;
+            for state in [&mut scheduled, &mut reference] {
+                if frame == 32 {
+                    assert!(state.set_music_rate(1.25));
+                }
+                if frame == 64 {
+                    assert!(state.apply_global_offset_delta(0.019));
+                }
+                if tracked_input {
+                    let host = INPUT_SETTLEMENT_HOST + frame as u64 * 4_166_667;
+                    let drained_frame = if (100..200).contains(&frame) { 99 } else { frame };
+                    let drained = INPUT_SETTLEMENT_HOST + drained_frame as u64 * 4_166_667;
+                    state.set_input_drained_host_nanos(Some(drained));
+                    let snapshot = input_settlement_snapshot(state, now, host);
+                    state.advance_frame_clock(snapshot, 1.0 / 240.0, || host);
+                }
+                state.update_song_position_from_time(now, now, now);
+                state.run_post_input_gameplay_phases(
+                    previous,
+                    false,
+                    now,
+                    song_time_ns_to_seconds(now),
+                    1.0 / 240.0,
+                    false,
+                    &mut GameplayUpdatePhaseTimings::default(),
+                );
+            }
+            let settled = scheduled.settled_music_time_ns(now).expect("settled clock");
+            settled_rewound |= previous_settled.is_some_and(|previous| settled < previous);
+            previous_settled = Some(settled);
+            let tap = |state: &State| {
+                state.chart_runtime.notes[0].result.as_ref().map(|judgment| {
+                    (judgment.grade, judgment.time_error_music_ns)
+                })
+            };
+            assert_eq!(tap(&scheduled), tap(&reference), "time={now}");
+            assert_eq!(
+                scheduled.chart_runtime.notes[1].mine_result,
+                reference.chart_runtime.notes[1].mine_result,
+                "time={now}",
+            );
+            let scheduled_scan = &scheduled.chart_runtime.mine_scan;
+            let reference_scan = &reference.chart_runtime.mine_scan;
+            assert_eq!(scheduled_scan.next_tap_miss_cursor, reference_scan.next_tap_miss_cursor);
+            assert_eq!(scheduled_scan.next_mine_ix_cursor, reference_scan.next_mine_ix_cursor);
+            assert_eq!(
+                scheduled_scan.pending_avoided_mine_judgments,
+                reference_scan.pending_avoided_mine_judgments,
+            );
+            previous = now;
+        }
+        assert_eq!(
+            scheduled.chart_runtime.notes[0].result.map(|judgment| judgment.grade),
+            Some(JudgeGrade::Miss),
+        );
+        assert_eq!(scheduled.chart_runtime.notes[1].mine_result, Some(MineResult::Avoided));
+        assert_eq!(settled_rewound, tracked_input, "rate changes and backlog exercise cutoff rewind");
+    }
+
+    #[test]
+    fn scheduled_aging_preserves_tap_and_mine_judgment_frames() {
+        assert_scheduled_aging_matches_rescan(false);
+    }
+
+    #[test]
+    fn input_settlement_scheduled_aging_matches_rescan_across_rate_and_backlog() {
+        assert_scheduled_aging_matches_rescan(true);
+    }
+
     #[test]
     fn delayed_rows_do_not_time_miss_or_avoid_until_delay_finishes() {
         let timing_segments = TimingSegments {
@@ -2146,6 +2762,123 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn completed_rows_wait_for_the_phase_and_finalize_in_chart_order() {
+        let notes = [(24, 0), (48, 0), (72, 0), (72, 1), (96, 0)]
+            .into_iter()
+            .map(|(row_index, column)| ParsedNote {
+                player: 0,
+                row_index,
+                column,
+                note_type: NoteType::Tap,
+                tail_row_index: None,
+            })
+            .collect();
+        let mut state = hold_regression_state_with_notes(
+            GameplayInputPlayStyle::Single,
+            TimingSegments {
+                bpms: vec![(0.0, 60.0)],
+                ..TimingSegments::default()
+            },
+            96,
+            notes,
+        );
+        let hit = Judgment {
+            time_error_ms: 0.0,
+            time_error_music_ns: 0,
+            grade: JudgeGrade::Fantastic,
+            window: Some(TimingWindow::W1),
+            miss_because_held: false,
+        };
+        let miss = Judgment {
+            grade: JudgeGrade::Miss,
+            window: None,
+            ..hit
+        };
+        let resolution_ns = state.timing_runtime.step_resolution_distance_ns;
+        let chord_due = state.chart_runtime.row_entries[2].time_ns - resolution_ns;
+        let last_due = state.chart_runtime.row_entries[3].time_ns - resolution_ns;
+
+        state.set_final_note_result(4, hit);
+        state.set_final_note_result(2, miss);
+        state.clock.song_position.current_music_time_ns = chord_due - 1;
+        state.update_judged_rows();
+        assert!(state
+            .chart_runtime
+            .row_entries
+            .iter()
+            .all(|row| row.final_outcome.is_none()));
+
+        state.set_final_note_result(3, miss);
+        state.set_final_note_result(0, hit);
+        assert!(state.chart_runtime.row_entries[0].final_outcome.is_none());
+        state.clock.song_position.current_music_time_ns = chord_due;
+        state.update_judged_rows();
+        let outcomes = |state: &State| -> [Option<JudgeGrade>; 4] {
+            std::array::from_fn(|index| {
+                state.chart_runtime.row_entries[index]
+                    .final_outcome
+                    .map(|outcome| outcome.final_grade)
+            })
+        };
+        assert_eq!(
+            outcomes(&state),
+            [Some(JudgeGrade::Fantastic), None, Some(JudgeGrade::Miss), None]
+        );
+        assert_eq!(
+            state.players_runtime.players[0].combo, 0,
+            "miss finalizes after the earlier hit"
+        );
+
+        state.set_final_note_result(1, hit);
+        state.update_judged_rows();
+        assert_eq!(outcomes(&state)[1], Some(JudgeGrade::Fantastic));
+        assert_eq!(state.chart_runtime.row_indices.judged_row_cursor[0], 3);
+
+        state.reset_practice_playback(song_time_ns_to_seconds(
+            state.chart_runtime.row_entries[1].time_ns,
+        ));
+        state.clock.song_position.current_music_time_ns = last_due;
+        state.set_final_note_result(0, hit);
+        state.update_judged_rows();
+        assert_eq!(outcomes(&state), [None; 4]);
+        state.set_final_note_result(4, hit);
+        state.update_judged_rows();
+        assert_eq!(
+            outcomes(&state),
+            [None, None, None, Some(JudgeGrade::Fantastic)]
+        );
+    }
+
+    #[test]
+    fn completed_row_respects_an_earlier_row_with_a_later_timestamp() {
+        let mut state = regression_state();
+        let later_time_ns = state.chart_runtime.row_entries[1].time_ns;
+        state.chart_runtime.row_entries[0].time_ns = later_time_ns + 500_000_000;
+        state
+            .chart_runtime
+            .row_indices
+            .refresh_judged_row_time_order(&state.chart_runtime.row_entries);
+        let resolution_ns = state.timing_runtime.step_resolution_distance_ns;
+        state.set_final_note_result(
+            1,
+            Judgment {
+                time_error_ms: 0.0,
+                time_error_music_ns: 0,
+                grade: JudgeGrade::Fantastic,
+                window: Some(TimingWindow::W1),
+                miss_because_held: false,
+            },
+        );
+
+        state.clock.song_position.current_music_time_ns = later_time_ns - resolution_ns;
+        state.update_judged_rows();
+        assert!(state.chart_runtime.row_entries[1].final_outcome.is_none());
+        state.clock.song_position.current_music_time_ns += 500_000_000;
+        state.update_judged_rows();
+        assert!(state.chart_runtime.row_entries[1].final_outcome.is_some());
+    }
+
+    #[test]
     fn completed_song_finalizes_last_tap_miss_before_eval() {
         let mut state = regression_state();
         let (note_start, note_end) = state.note_range_for_player(0);
@@ -2221,7 +2954,7 @@ mod runtime_regression_tests {
     fn fail_off_keeps_score() {
         let mut state = regression_state();
         state.setup.config.default_fail_type = GameplayFailType::Immediate;
-        state.mods.attacks.mask_windows[0] = vec![
+        state.attacks_mut().mask_windows[0] = vec![
             build_course_modifier_mask_window("failoff").expect("fail mode window")
         ];
         state.refresh_player_attacks(0, 0.0, 0.0);
@@ -2253,6 +2986,41 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn no_lua_immediate_continue_does_not_heal_after_failed_row() {
+        let mut state = regression_state();
+        assert!(state.life_changed_callback.is_none());
+        state.players_runtime.players[0].fail_type = GameplayFailType::ImmediateContinue;
+        let rows = [0, 48];
+        state.chart_runtime.notes = vec![
+            note_with_judgment(0, rows[0], NoteType::Tap, JudgeGrade::Miss, 0.0),
+            note_with_judgment(0, rows[1], NoteType::Tap, JudgeGrade::Fantastic, 0.0),
+        ];
+        state.chart_runtime.note_time_cache_ns = vec![
+            song_time_ns_from_seconds(1.0), song_time_ns_from_seconds(1.5),
+        ];
+        state.chart_runtime.row_entries = rows.iter().enumerate().map(|(index, &row)| {
+            test_row_entry_with_times(&state.chart_runtime.notes,
+                &state.chart_runtime.note_time_cache_ns, row, vec![index])
+        }).collect();
+        state.players_runtime.players[0].life = 0.01;
+        state.clock.song_position.current_music_time_ns = song_time_ns_from_seconds(1.0);
+        state.finalize_row_judgment(0, rows[0], 0, false);
+        let failed_at = state.players_runtime.players[0].fail_time;
+        assert_eq!(failed_at, Some(1.0));
+        assert!(state.players_runtime.players[0].is_failing);
+        assert!(state.finish_gameplay_if_ready(false).is_none());
+        state.players_runtime.players[0].combo_after_miss = 1;
+        state.clock.song_position.current_music_time_ns = song_time_ns_from_seconds(1.5);
+        state.finalize_row_judgment(0, rows[1], 1, false);
+        let player = &state.players_runtime.players[0];
+        assert_eq!(player.life, 0.0);
+        assert!(player.is_failing);
+        assert_eq!(player.fail_time, failed_at);
+        assert!(state.player_score_is_blocked(0));
+        assert!(state.finish_gameplay_if_ready(false).is_none());
+    }
+
+    #[test]
     fn easy_failure_keeps_playing() {
         let mut state = regression_state();
         Arc::make_mut(&mut state.source.charts[0]).difficulty = "Easy".into();
@@ -2263,7 +3031,7 @@ mod runtime_regression_tests {
         state.refresh_player_attacks(0, 0.1, 0.1);
         assert!(state.players_runtime.players[0].is_failing);
         assert!(state.finish_gameplay_if_ready(false).is_none());
-        state.mods.attacks.mask_windows[0] = vec![
+        state.attacks_mut().mask_windows[0] = vec![
             build_course_modifier_mask_window("failimmediate").expect("fail mode window")
         ];
         state.refresh_player_attacks(0, 0.2, 0.1);
@@ -2280,7 +3048,7 @@ mod runtime_regression_tests {
     fn fail_modes_finish_song() {
         for (modifiers, should_fail) in [("failoff", false), ("failatend", true)] {
             let mut state = regression_state();
-            state.mods.attacks.mask_windows[0] = vec![
+            state.attacks_mut().mask_windows[0] = vec![
                 build_course_modifier_mask_window(modifiers).expect("fail mode window")
             ];
             state.refresh_player_attacks(0, 0.0, 0.0);
@@ -2364,53 +3132,6 @@ mod runtime_regression_tests {
                 .iter()
                 .sum::<u32>(),
             3
-        );
-    }
-
-    #[test]
-    fn crossed_held_mine_hits_even_when_frame_offset_exceeds_mine_window() {
-        let mut state = regression_state();
-        set_regression_mine(&mut state, 0, 0, 48, song_time_ns_from_seconds(1.0));
-
-        assert!(state.try_hit_crossed_mines_while_held(
-            0,
-            song_time_ns_from_seconds(0.9),
-            song_time_ns_from_seconds(1.2),
-        ));
-        assert_eq!(
-            state.chart_runtime.notes[0].mine_result,
-            Some(MineResult::Hit)
-        );
-        assert_eq!(
-            state.chart_runtime.mine_scan.pending_mine_hit_indices,
-            vec![0]
-        );
-        assert_eq!(state.players_runtime.players[0].mines_hit, 0);
-        assert_eq!(state.players_runtime.players[0].mines_hit_for_score, 0);
-
-        let pending_capacity = state
-            .chart_runtime
-            .mine_scan
-            .pending_mine_hit_indices
-            .capacity();
-        state.apply_pending_mine_hits();
-
-        assert_eq!(state.players_runtime.players[0].mines_hit, 1);
-        assert_eq!(state.players_runtime.players[0].mines_hit_for_score, 1);
-        assert!(
-            state
-                .chart_runtime
-                .mine_scan
-                .pending_mine_hit_indices
-                .is_empty()
-        );
-        assert_eq!(
-            state
-                .chart_runtime
-                .mine_scan
-                .pending_mine_hit_indices
-                .capacity(),
-            pending_capacity
         );
     }
 
@@ -2576,27 +3297,6 @@ mod runtime_regression_tests {
     }
 
     #[test]
-    fn crossed_held_mine_new_press_excludes_rows_before_press() {
-        let mut state = regression_state();
-        set_regression_mine(&mut state, 0, 0, 48, song_time_ns_from_seconds(1.0));
-        let crossed_from_ns = crossed_mine_held_start_time(
-            true,
-            false,
-            Some(song_time_ns_from_seconds(1.1)),
-            song_time_ns_from_seconds(0.9),
-            song_time_ns_from_seconds(1.2),
-        )
-        .expect("new press should produce a crossed-row start");
-
-        assert!(!state.try_hit_crossed_mines_while_held(
-            0,
-            crossed_from_ns,
-            song_time_ns_from_seconds(1.2),
-        ));
-        assert_eq!(state.chart_runtime.notes[0].mine_result, None);
-    }
-
-    #[test]
     fn catalog_note_end_keeps_the_cabinet_offset_at_initial_load() {
         let mut song = regression_song();
         song.last_second_hint = 0.0;
@@ -2700,6 +3400,34 @@ mod runtime_regression_tests {
             state.finish_gameplay_if_ready(false),
             Some(GameplayAction::Navigate(GameplayExit::Complete))
         ));
+    }
+
+    #[test]
+    fn song_outro_uses_catalog_bound_when_selected_edit_runs_later() {
+        let mut state = regression_state_with_session_and_config(GameplaySession::default(),
+            GameplayConfig { global_offset_seconds: 0.0, ..Default::default() });
+        let song = Arc::make_mut(&mut state.source.song);
+        song.precise_note_last_second_seconds = Some(0.4);
+        song.precise_last_second_seconds = 0.4;
+        song.music_length_seconds = 8.0;
+        state.clock.end_timing = state.clock.end_timing.with_song_last_second_ns(400_000_000);
+        state.set_music_end_fade_timing(0.25, 5.0);
+        for rate in [1.0, 1.5, 0.75] {
+            state.set_music_rate(rate);
+            let window = song_time_ns_to_seconds(max_step_distance_ns(
+                &TimingProfile::default_itg_with_fa_plus(), rate));
+            // The native float fade-alignment arithmetic can round a few ulps
+            // above last+window even when it does not extend the transition.
+            assert!((state.music_end_time_ns() - song_time_ns_from_seconds(0.4 + window)).abs() <= 1_000);
+            assert!(state.notes_end_time_ns() > state.music_end_time_ns(),
+                "the selected Edit still retains its own late-judgment boundary");
+        }
+        state.disable_score_for_practice();
+        for rate in [1.0, 1.5, 0.75] {
+            state.set_music_rate(rate);
+            assert!(state.music_end_time_ns() >= state.notes_end_time_ns(),
+                "practice must keep the selected Edit playable after rate changes");
+        }
     }
 
     #[test]
@@ -2849,6 +3577,55 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn autoplay_short_hold_feedback_waits_for_next_player_update() {
+        // Player::UpdateHoldNotes precedes CrossedRows. If one update crosses
+        // both head and tail, only the tap head is judged in that update.
+        for play_style in [GameplayInputPlayStyle::Single, GameplayInputPlayStyle::Versus] {
+            let mut state = hold_regression_state_with_notes(
+                play_style,
+                TimingSegments { bpms: vec![(0.0, 120.0)], ..Default::default() },
+                96,
+                vec![
+                    ParsedNote { player: 0, row_index: 48, column: 0,
+                        note_type: NoteType::Hold, tail_row_index: Some(60) },
+                    ParsedNote { player: 0, row_index: 72, column: 1,
+                        note_type: NoteType::Tap, tail_row_index: None },
+                ],
+            );
+            state.progress.stage.autoplay_enabled = true;
+            state.apply_global_offset_delta(-state.global_offset_seconds());
+            state.boundary.total_elapsed_in_screen = 1.0;
+            update_hold_regression_frame(&mut state, 490_000_000, 0.01);
+            update_hold_regression_frame(&mut state, 800_000_000, 0.31);
+            for player in 0..state.setup.num_players {
+                let note_index = state.note_range_for_player(player).0;
+                let note = &state.chart_runtime.notes[note_index];
+                assert!(note.result.is_some(), "{play_style:?} P{player}: tap head judged now");
+                assert_eq!(note.hold.as_ref().unwrap().result, None,
+                    "{play_style:?} P{player}: new head was not judged during the hold pass");
+                assert!(state.display.hold_feedback.hold_judgments[note.column].is_none());
+                assert_eq!(state.players_runtime.players[player].holds_resolved_for_score, 0);
+                assert!(state.chart_runtime.notes[note_index + 1].result.is_some(),
+                    "later crossed taps cannot settle the new hold in this update");
+            }
+            let tap_feedback = state.players_runtime.players[0].last_judgment.unwrap();
+            update_hold_regression_frame(&mut state, 860_000_000, 0.06);
+            for player in 0..state.setup.num_players {
+                let note = &state.chart_runtime.notes[state.note_range_for_player(player).0];
+                assert_eq!(note.hold.as_ref().unwrap().result, Some(HoldResult::Held));
+                let feedback = state.display.hold_feedback.hold_judgments[note.column].unwrap();
+                assert_eq!(feedback.result, HoldResult::Held);
+                assert_eq!(feedback.started_at_screen_s, state.boundary.total_elapsed_in_screen);
+                assert_eq!(state.players_runtime.players[player].holds_resolved_for_score, 0,
+                    "autoplay suppresses hold points while publishing native feedback");
+            }
+            assert_eq!(state.players_runtime.players[0].last_judgment.unwrap().started_at_screen_s,
+                tap_feedback.started_at_screen_s,
+                "resolving the tail cannot judge the head again");
+        }
+    }
+
+    #[test]
     fn autoplay_roll_life_matches_native_frame_order() {
         // Player::Update: test the previous frame's life (< 0.5), Step to
         // refill, then UpdateHoldNotes subtracts this frame's real delta.
@@ -2890,21 +3667,22 @@ mod runtime_regression_tests {
                     GameplayReceptorStepBehavior::default(),
                 );
                 let start = state.chart_runtime.note_time_cache_ns[0];
-                state.set_song_position_for_test(1.0, start, 0.0, rate);
-                state.run_autoplay_or_replay_frame(start);
+                state.boundary.total_elapsed_in_screen = 1.0;
+                update_hold_regression_frame(&mut state, start, 0.0);
                 let head_result = state.chart_runtime.notes[0]
                     .result
                     .expect("autoplay must hit the actual roll head");
+                let mut previous_real_ns = 0;
                 for (real_ns, life, pulse) in samples {
                     let time = start + (real_ns as f64 * f64::from(rate)) as i64;
                     state
                         .display
                         .receptor_feedback
                         .set_bop_timer_for_test(0, 0.0);
-                    state.set_song_position_for_test(1.0, time, 0.0, rate);
-                    state.run_autoplay_or_replay_frame(time);
+                    let delta = (real_ns - previous_real_ns) as f32 / 1_000_000_000.0;
+                    update_hold_regression_frame(&mut state, time, delta);
+                    previous_real_ns = real_ns;
                     assert_eq!(state.display.receptor_feedback.bop_zoom(0) < 1.0, pulse);
-                    state.update_active_holds(&[false; MAX_COLS], time);
                     let active = state.hold_runtime.active_holds[0]
                         .as_ref()
                         .unwrap_or_else(|| {
@@ -2929,6 +3707,65 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn beat_tick_survives_delay_enable_pause_and_practice_restart() {
+        let mut state = regression_state_with_segments(TimingSegments {
+            bpms: vec![(0.0, 120.0)],
+            delays: vec![DelaySegment { beat: 4.0, duration: 2.0 }],
+            ..Default::default()
+        }, 480);
+        state.drain_audio_commands().for_each(drop);
+        state.apply_timing_tick_mode_command(GameplayTimingTickMode::Beat, 3.0);
+        state.run_pre_notes_phase(3_000_000_000, 3_000_000_000, 3_000_000_000, 3_000_000_000, 0.0, 1.0, 1, "assist");
+        assert_eq!(state.drain_audio_commands().count(), 0);
+        let expected = vec![GameplayAudioCommand::PlayAssistTickAtMusicTime {
+            path: MEASURE_TICK_SFX_PATH, music_seconds: 4.0,
+        }];
+        state.run_pre_notes_phase(3_960_000_000, 3_960_000_000, 3_960_000_000, 3_960_000_000, 0.0, 1.0, 1, "assist");
+        assert_eq!(state.drain_audio_commands().collect::<Vec<_>>(), expected);
+        state.set_gameplay_paused(true);
+        state.drain_audio_commands().for_each(drop);
+        state.run_pre_notes_phase(3_960_000_000, 3_960_000_000, 3_960_000_000, 3_960_000_000, 0.0, 0.0, 2, "assist");
+        assert_eq!(state.drain_audio_commands().count(), 0);
+        state.set_gameplay_paused(false);
+        state.drain_audio_commands().for_each(drop);
+        state.run_pre_notes_phase(3_960_000_000, 3_960_000_000, 3_960_000_000, 3_960_000_000, 0.0, 1.0, 2, "assist");
+        assert_eq!(state.drain_audio_commands().collect::<Vec<_>>(), expected);
+        state.run_pre_notes_phase(3_970_000_000, 3_970_000_000, 3_970_000_000, 3_970_000_000, 0.0, 1.0, 2, "assist");
+        assert_eq!(state.drain_audio_commands().count(), 0, "no duplicate tick on following frame");
+
+        state.start_practice_music_at(3.0, 3.0);
+        state.drain_audio_commands().for_each(drop);
+        state.run_pre_notes_phase(3_960_000_000, 3_960_000_000, 3_960_000_000, 3_960_000_000, 0.0, 1.0, 3, "assist");
+        assert_eq!(state.drain_audio_commands().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn beat_tick_uses_measure_and_beat_sounds_on_fractional_grid() {
+        let mut state = regression_state_with_segments(TimingSegments {
+            bpms: vec![(0.0, 120.0)],
+            time_signatures: vec![deadsync_rules::timing::TimeSignatureSegment {
+                beat: 0.0, numerator: 3, denominator: 8,
+            }],
+            ..Default::default()
+        }, 480);
+        state.drain_audio_commands().for_each(drop);
+        state.apply_timing_tick_mode_command(GameplayTimingTickMode::Beat, 0.70);
+        for (now, seconds, path) in [
+            (710_000_000, 0.75, MEASURE_TICK_SFX_PATH),
+            (1_210_000_000, 1.25, BEAT_TICK_SFX_PATH),
+            (1_460_000_000, 1.5, MEASURE_TICK_SFX_PATH),
+        ] {
+            state.run_pre_notes_phase(now, now, now, now, 0.0, 1.0, 1, "assist");
+            assert_eq!(state.drain_audio_commands().collect::<Vec<_>>(), vec![
+                GameplayAudioCommand::PlayAssistTickAtMusicTime { path, music_seconds: seconds },
+            ]);
+        }
+        state.apply_timing_tick_mode_command(GameplayTimingTickMode::Off, 1.6);
+        state.run_pre_notes_phase(1_960_000_000, 1_960_000_000, 1_960_000_000, 1_960_000_000, 0.0, 1.0, 1, "assist");
+        assert_eq!(state.drain_audio_commands().count(), 0);
+    }
+
+    #[test]
     fn gameplay_pause_skips_judgments_and_roll_decay_but_keeps_screen_time() {
         let mut state = hold_regression_state(GameplayInputPlayStyle::Single);
         state.chart_runtime.notes[0].note_type = NoteType::Roll;
@@ -2942,7 +3779,7 @@ mod runtime_regression_tests {
                 music_nanos: start,
                 music_seconds_per_second: 0.0,
                 has_music_mapping: true,
-                valid_at: Instant::now(), valid_at_host_nanos: 1,
+                valid_at_host_nanos: 1,
                 ..Default::default()
             },
             ..Default::default()
@@ -2970,9 +3807,292 @@ mod runtime_regression_tests {
         state.clock.song_position.current_music_time_ns = state.music_end_time_ns() + 1_000_000_000;
         assert!(state.finish_gameplay_if_ready(false).is_none(), "pause blocks screen completion");
         state.set_gameplay_paused(false);
-        state.mods.attacks.cleared_for_outro = true;
+        state.attacks_mut().cleared_for_outro = true;
         state.set_gameplay_paused(true);
         assert!(!state.control.paused, "native ignores pause requests during outro");
+    }
+
+    #[test]
+    fn gameplay_attacks_use_previous_raw_music_time_despite_visual_delay() {
+        let mut state = regression_state_with_segments(TimingSegments::default(), 960);
+        state.boundary.total_elapsed_in_screen = 1.0;
+        state.clock.visible_timing.global_visual_delay_seconds = 0.2;
+        state.clock.visible_timing.player_visual_delay_seconds[0] = 0.1;
+        state.set_current_music_time_ns(900_000_000);
+        let mut masks = build_attack_mask_windows(&[ChartAttackWindow {
+            start_second: 1.0,
+            len_seconds: 1.0,
+            mods: "*1000 100 movex1".to_string(),
+        }]);
+        masks.push(build_song_lua_constant_attack_mask_window(
+            0.75, 3.0, "*1000 50 movey1",
+        ).unwrap());
+        *state.attacks_mut() = GameplayAttackRuntimeState::new(
+            [masks, Vec::new()], [Vec::new(), Vec::new()],
+        );
+
+        for (music_nanos, expected_x) in [
+            (1_100_000_000, None),
+            (1_200_000_000, Some(1.0)),
+            (2_100_000_000, Some(1.0)),
+            (2_200_000_000, Some(0.9)),
+        ] {
+            let snapshot = GameplayAudioSnapshot {
+                stream_clock: GameplayStreamClockSnapshot {
+                    music_nanos,
+                    music_seconds_per_second: 0.0,
+                    has_music_mapping: true,
+                    valid_at_host_nanos: music_nanos as u64,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            state.update_gameplay_frame(0.1, snapshot, "unused", || 1);
+            assert_eq!(state.current_music_time_ns(), music_nanos);
+            assert_eq!(state.mods.attacks.visual[0].move_x_cols[0], expected_x);
+            assert_eq!(state.mods.attacks.visual[0].move_y_cols[0], Some(0.5));
+        }
+    }
+
+    #[test]
+    fn native_player_option_clocks_do_not_replace_gameplay_clocks() {
+        let make_state = || {
+            regression_state_with_session(GameplaySession {
+                play_style: GameplayInputPlayStyle::Versus,
+                joined_sides: [true, true],
+                ..GameplaySession::default()
+            })
+        };
+        let mut state = make_state();
+        let mut control = make_state();
+        assert_eq!(state.setup.num_players, 2);
+        let music = state.chart_runtime.note_time_cache_ns[0] + 10_000_000;
+        for runtime in [&mut state, &mut control] {
+            for appearance in &mut runtime.attacks_mut().current_appearance {
+                appearance.sudden_offset = -1.0;
+            }
+            runtime.progress.stage.autoplay_enabled = true;
+            // Start before the head so this exercises a normal audio advance,
+            // without the first-frame guard rejecting a jump from preroll.
+            runtime.set_current_music_time_ns(music - 20_000_000);
+        }
+        let assert_gameplay_clocks_match = |state: &State, control: &State| {
+            assert_eq!(
+                state.current_music_time_ns(),
+                control.current_music_time_ns()
+            );
+            assert_eq!(
+                state.clock.song_position.current_music_time_display,
+                control.clock.song_position.current_music_time_display,
+            );
+            assert_eq!(
+                state.boundary.total_elapsed_in_screen,
+                control.boundary.total_elapsed_in_screen,
+            );
+            assert_eq!(state.mods.expand_seconds, control.mods.expand_seconds);
+            for (actual, expected) in state
+                .chart_runtime
+                .notes
+                .iter()
+                .zip(&control.chart_runtime.notes)
+            {
+                let judgment = |note: &Note| {
+                    note.result
+                        .as_ref()
+                        .map(|result| (result.grade, result.time_error_music_ns))
+                };
+                assert_eq!(
+                    judgment(actual),
+                    judgment(expected),
+                    "judgment retains the song clock"
+                );
+            }
+        };
+        let snapshot = GameplayAudioSnapshot {
+            stream_clock: GameplayStreamClockSnapshot {
+                music_nanos: music,
+                music_seconds_per_second: 0.0,
+                has_music_mapping: true,
+                valid_at_host_nanos: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let screen_start = state.boundary.total_elapsed_in_screen;
+        state.set_player_option_clock_deltas([0.25, 0.5]);
+        state.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        control.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        assert_gameplay_clocks_match(&state, &control);
+        assert_eq!(state.mods.attacks.appearance[0].sudden_offset, -0.75);
+        assert_eq!(state.mods.attacks.appearance[1].sudden_offset, -0.5);
+        assert_eq!(control.mods.attacks.appearance[0].sudden_offset, -0.875);
+        assert_eq!(control.mods.attacks.appearance[1].sudden_offset, -0.875);
+        assert_eq!(state.current_music_time_ns(), music);
+        assert_eq!(state.boundary.total_elapsed_in_screen - screen_start, 0.125);
+        assert_eq!(state.mods.expand_seconds, [0.125; MAX_PLAYERS]);
+        let head = state.chart_runtime.notes[0].result.as_ref().unwrap();
+        assert_eq!(head.grade, JudgeGrade::Fantastic);
+
+        // A captured timer is one-shot. The following ordinary update uses its
+        // screen delta independently for both players, even if audio is still.
+        state.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        control.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        assert_gameplay_clocks_match(&state, &control);
+        assert_eq!(state.mods.attacks.appearance[0].sudden_offset, -0.625);
+        assert_eq!(state.mods.attacks.appearance[1].sudden_offset, -0.375);
+        assert_eq!(state.boundary.total_elapsed_in_screen - screen_start, 0.25);
+        assert_eq!(state.mods.expand_seconds, [0.25; MAX_PLAYERS]);
+
+        state.set_player_option_clock_deltas([0.0, 0.0]);
+        state.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        control.update_gameplay_frame(0.125, snapshot, "unused", || 1);
+        assert_gameplay_clocks_match(&state, &control);
+        assert_eq!(state.mods.attacks.appearance[0].sudden_offset, -0.625);
+        assert_eq!(state.mods.attacks.appearance[1].sudden_offset, -0.375);
+        assert_eq!(state.current_music_time_ns(), music);
+        assert_eq!(state.boundary.total_elapsed_in_screen - screen_start, 0.375);
+        assert_eq!(state.mods.expand_seconds, [0.375; MAX_PLAYERS]);
+    }
+
+    #[test]
+    fn native_player_option_clocks_reset_and_reject_invalid_input() {
+        let mut state = regression_state();
+        state.set_player_option_clock_deltas([0.5, 0.25]);
+        state.reset_practice_playback(0.0);
+        state.attacks_mut().current_appearance[0].sudden_offset = -1.0;
+        refresh_active_attack_masks(&mut state, 0.125);
+        assert_eq!(
+            state.mods.attacks.appearance[0].sudden_offset, -0.875,
+            "a seek clears an unconsumed native timer"
+        );
+
+        for player in 0..MAX_PLAYERS {
+            for invalid in [-0.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                state.attacks_mut().current_appearance[0].sudden_offset = -1.0;
+                state.set_player_option_clock_deltas([0.25, 0.5]);
+                let mut deltas = [0.25, 0.5];
+                deltas[player] = invalid;
+                let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    state.set_player_option_clock_deltas(deltas);
+                }));
+                assert!(rejected.is_err(), "invalid player {player} delta {invalid}");
+                refresh_active_attack_masks(&mut state, 0.125);
+                assert_eq!(
+                    state.mods.attacks.appearance[0].sudden_offset, -0.75,
+                    "a rejected override must not replace the last valid input"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hold_render_activation_follows_native_update_order() {
+        for autoplay in [false, true] {
+            for note_type in [NoteType::Hold, NoteType::Roll] {
+                let mut state = hold_regression_state(GameplayInputPlayStyle::Single);
+                state.chart_runtime.notes[0].note_type = note_type;
+                state.progress.stage.autoplay_enabled = autoplay;
+                state.apply_global_offset_delta(-state.global_offset_seconds());
+                let start = state.chart_runtime.note_time_cache_ns[0];
+                state.set_current_music_time_ns(start - 10_000_000);
+                if !autoplay {
+                    assert!(
+                        state.queue_pending_input_edge(
+                            0,
+                            test_input_edge_at(Lane::Left, true, start),
+                        )
+                    );
+                }
+                let snapshot = GameplayAudioSnapshot {
+                    stream_clock: GameplayStreamClockSnapshot {
+                        music_nanos: start + 10_000_000,
+                        music_seconds_per_second: 0.0,
+                        has_music_mapping: true,
+                        valid_at_host_nanos: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                state.update_gameplay_frame(0.02, snapshot, "unused", || 1);
+                assert_eq!(
+                    state.chart_runtime.notes[0].result.as_ref().unwrap().grade,
+                    JudgeGrade::Fantastic,
+                    "input is scored immediately: autoplay={autoplay}, type={note_type:?}",
+                );
+                let life = state.active_hold(0).unwrap().life;
+                assert!(life > 0.0, "hold simulation is already live");
+                let judgment_count = state.players_runtime.players[0]
+                    .judgment_counts
+                    .iter()
+                    .sum::<u32>();
+                assert!(state.active_hold_for_render(0).is_none());
+                assert_eq!(
+                    hold_head_render_flags(state.active_hold_for_render(0), 1.02, 1.0),
+                    (false, false),
+                    "a new head keeps scrolling until the next native hold update",
+                );
+
+                state.set_gameplay_paused(true);
+                state.update_gameplay_frame(0.25, snapshot, "unused", || 1);
+                assert_eq!(state.active_hold(0).unwrap().life, life);
+                assert!(state.active_hold_for_render(0).is_none());
+
+                state.set_gameplay_paused(false);
+                state.update_gameplay_frame(0.01, snapshot, "unused", || 1);
+                assert_eq!(state.active_hold_for_render(0).unwrap().note_index, 0);
+                assert_eq!(
+                    hold_head_render_flags(state.active_hold_for_render(0), 1.02, 1.0),
+                    (true, true),
+                );
+                assert_eq!(
+                    state.players_runtime.players[0]
+                        .judgment_counts
+                        .iter()
+                        .sum::<u32>(),
+                    judgment_count,
+                    "visual activation cannot score the head again",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hold_render_activation_restores_and_resets_with_practice() {
+        let mut state = hold_regression_state(GameplayInputPlayStyle::Single);
+        let start = state.chart_runtime.note_time_cache_ns[0];
+        let end = state.chart_runtime.hold_end_time_cache_ns[0];
+        state.start_active_hold(0, 0, start, end, start);
+        assert!(state.active_hold_for_render(0).is_none());
+        let restored = state.active_hold(0).unwrap().clone();
+        state.set_active_hold(0, Some(restored.clone()));
+        assert_eq!(state.active_hold_for_render(0).unwrap().note_index, 0);
+        assert!(state.active_hold_for_render(MAX_COLS).is_none());
+
+        state.clear_active_holds();
+        assert!(state.active_hold_for_render(0).is_none());
+        state.start_active_hold(0, 0, start, end, start);
+        assert!(
+            state.active_hold_for_render(0).is_none(),
+            "clearing drops the old identity"
+        );
+        state.set_active_hold(0, Some(restored));
+        state.reset_practice_playback(song_time_ns_to_seconds(start));
+        assert!(state.active_hold(0).is_none());
+        state.start_active_hold(0, 0, start, end, start);
+        assert!(
+            state.active_hold_for_render(0).is_none(),
+            "a seek cannot inherit activation"
+        );
+
+        let mut pump = hold_regression_state(GameplayInputPlayStyle::PumpSingle);
+        let start = pump.chart_runtime.note_time_cache_ns[0];
+        let end = pump.chart_runtime.hold_end_time_cache_ns[0];
+        pump.start_active_hold(0, 0, start, end, start);
+        assert_eq!(
+            pump.active_hold_for_render(0).unwrap().note_index,
+            0,
+            "native Pump does not require a judged head before activation"
+        );
     }
 
     #[test]
@@ -2993,11 +4113,13 @@ mod runtime_regression_tests {
         // Only 10 ms of audio progress, but a long native frame drains 60%.
         let at = start + 10_000_000;
         let before = state.autoplay_roll_frame_notes();
+        state.run_autoplay_rolls(at);
         state.run_autoplay_or_replay_frame(at);
         state.advance_autoplay_roll_frame(&before, at, 0.6 * deadsync_rules::note::TIMING_WINDOW_SECONDS_ROLL);
         state.update_active_holds(&[false; MAX_COLS], at);
         assert!((state.hold_runtime.active_holds[0].as_ref().unwrap().life - 0.4).abs() < 0.00001);
         // Autoplay refills below half life before the next frame's drain.
+        state.run_autoplay_rolls(at);
         state.run_autoplay_or_replay_frame(at);
         assert_eq!(state.hold_runtime.active_holds[0].as_ref().unwrap().life, 1.0);
         state.advance_autoplay_roll_frame(&before, at, 0.4);
@@ -3027,6 +4149,7 @@ mod runtime_regression_tests {
         ] {
             let before = state.autoplay_roll_frame_notes();
             let at = start + offset;
+            state.run_autoplay_rolls(at);
             state.run_autoplay_or_replay_frame(at);
             state.advance_autoplay_roll_frame(&before, at, delta);
             state.update_active_holds(&[false; MAX_COLS], at);
@@ -3036,9 +4159,11 @@ mod runtime_regression_tests {
         }
         state.hold_runtime.active_holds[0].as_mut().unwrap().life = 0.4;
         state.chart_runtime.notes[0].hold.as_mut().unwrap().life = 0.4;
+        state.run_autoplay_rolls(start - 50_000_000);
         state.run_autoplay_or_replay_frame(start - 50_000_000);
         assert_eq!(state.active_hold(0).unwrap().life, 0.4,
             "the previous head judgment does not refill before its current row");
+        state.run_autoplay_rolls(start - 1_000_000);
         state.run_autoplay_or_replay_frame(start - 1_000_000);
         assert_eq!(state.active_hold(0).unwrap().life, 1.0,
             "a rounded head row can refill just before its exact timestamp");
@@ -3068,9 +4193,13 @@ mod runtime_regression_tests {
                 .life = life;
             state.progress.stage.autoplay_enabled = autoplay;
             for player in 0..state.setup.num_players {
-                state.set_autoplay_cursor(player, state.note_range_for_player(player).1);
+                // The head has already crossed; this fixture isolates Roll
+                // refill thresholds from the shared crossed-row head reset.
+                state.chart_runtime.mine_scan.crossed_note_cursor[player] =
+                    state.note_range_for_player(player).1;
             }
             state.set_song_position_for_test(1.0, start, 0.0, 1.0);
+            state.run_autoplay_rolls(start);
             state.run_autoplay_or_replay_frame(start);
             let active = state.hold_runtime.active_holds[0]
                 .as_ref()
@@ -3119,12 +4248,10 @@ mod runtime_regression_tests {
             .edges
             .push(test_input_edge_at(Lane::Left, true, event_time_ns));
 
-        let now = std::time::Instant::now();
         let clock = SongClockSnapshot {
             song_time_ns: event_time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: now,
             valid_at_host_nanos: 0,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
@@ -3149,16 +4276,15 @@ mod runtime_regression_tests {
     fn live_input_resolves_invalid_edge_time_from_song_clock() {
         let mut state = regression_state();
         let event_time_ns = song_time_ns_from_seconds(12.345);
-        let edge = test_input_edge_at(Lane::Left, true, INVALID_SONG_TIME_NS);
-        let captured_at = edge.captured_at;
+        let mut edge = test_input_edge_at(Lane::Left, true, INVALID_SONG_TIME_NS);
+        edge.captured_host_nanos = 7_000_000_000;
         state.pending_input.edges.push(edge);
 
         let clock = SongClockSnapshot {
             song_time_ns: event_time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: captured_at,
-            valid_at_host_nanos: 0,
+            valid_at_host_nanos: 7_000_000_000,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
         };
@@ -3172,22 +4298,19 @@ mod runtime_regression_tests {
     }
 
     #[test]
-    fn live_input_uses_windows_host_clock_for_note_judgment() {
+    fn live_input_uses_host_clock_for_note_judgment() {
         let mut state = regression_state();
         let event_time_ns = state.chart_runtime.note_time_cache_ns[0];
         let event_host_nanos = 90_000_000_000;
         let clock_delay_ns = 4_000_000;
         let mut edge = test_input_edge_at(Lane::Left, true, INVALID_SONG_TIME_NS);
         edge.captured_host_nanos = event_host_nanos;
-        let captured_at = edge.captured_at;
         state.pending_input.edges.push(edge);
 
         let clock = SongClockSnapshot {
             song_time_ns: event_time_ns.saturating_add(clock_delay_ns),
             seconds_per_second: 1.0,
             mapped_audio: true,
-            // Model the unrelated epochs exposed by Windows `Instant` and QPC clocks.
-            valid_at: captured_at + std::time::Duration::from_secs(10),
             valid_at_host_nanos: event_host_nanos + clock_delay_ns as u64,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
@@ -3222,7 +4345,6 @@ mod runtime_regression_tests {
             song_time_ns: release_time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: std::time::Instant::now(),
             valid_at_host_nanos: 0,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
@@ -3251,12 +4373,10 @@ mod runtime_regression_tests {
             .edges
             .push(test_input_edge_at(Lane::Left, true, event_time_ns));
 
-        let now = std::time::Instant::now();
         let clock = SongClockSnapshot {
             song_time_ns: event_time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: now,
             valid_at_host_nanos: 0,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,
@@ -3280,16 +4400,25 @@ mod runtime_regression_tests {
             .time_ns;
         let inputs = std::array::from_fn(|column| column == 0);
 
-        state.process_pump_hold_events(head_time_ns.saturating_sub(1), tail_time_ns, &inputs);
+        pad_stick_input_snapshot(&mut state, true, 1.0);
+        pad_stick_post_frame(
+            &mut state,
+            head_time_ns.saturating_sub(1_000_000),
+            head_time_ns,
+        );
+        assert_eq!(state.players_runtime.players[0].scoring_counts[0], 1);
+        assert_eq!(state.players_runtime.players[0].earned_grade_points, 5);
+        state.process_pump_hold_events(head_time_ns, tail_time_ns, &inputs);
 
         let head = state.chart_runtime.notes[0]
             .result
             .as_ref()
             .expect("pre-held Pump head is judged");
         assert_eq!(head.grade, JudgeGrade::Fantastic);
-        assert_eq!(head.time_error_music_ns, 0);
+        // CrossedRows uses native float seconds while the note cache uses ns.
+        assert!(head.time_error_music_ns.abs() <= 1_000);
         assert_eq!(state.players_runtime.players[0].checkpoints_hit, 4);
-        assert_eq!(state.players_runtime.players[0].combo, 4);
+        assert_eq!(state.players_runtime.players[0].combo, 5);
         assert_eq!(
             state.chart_runtime.notes[0]
                 .hold
@@ -3298,8 +4427,9 @@ mod runtime_regression_tests {
             Some(HoldResult::Held)
         );
         assert_eq!(state.players_runtime.players[0].holds_held_for_score, 1);
-        assert_eq!(state.players_runtime.players[0].scoring_counts[0], 0);
-        assert_eq!(state.players_runtime.players[0].earned_grade_points, 5);
+        assert_eq!(state.players_runtime.players[0].scoring_counts[0], 1);
+        // The finalized W1 head and Held tail contribute five points each.
+        assert_eq!(state.players_runtime.players[0].earned_grade_points, 10);
         assert!(state.display.hold_feedback.hold_judgments[0].is_none());
     }
 
@@ -3468,8 +4598,17 @@ mod runtime_regression_tests {
         let held_inputs = std::array::from_fn(|column| column == 0);
         let released_inputs = [false; MAX_COLS];
 
+        let head_time_ns = state.hold_runtime.pump_events[0].time_ns;
+        pad_stick_input_snapshot(&mut state, true, 1.0);
+        pad_stick_post_frame(
+            &mut state,
+            head_time_ns.saturating_sub(1_000_000),
+            head_time_ns,
+        );
+        assert_eq!(state.players_runtime.players[0].scoring_counts[0], 1);
+        assert_eq!(state.players_runtime.players[0].earned_grade_points, 5);
         state.process_pump_hold_events(
-            state.hold_runtime.pump_events[0].time_ns.saturating_sub(1),
+            head_time_ns,
             checkpoints[1],
             &held_inputs,
         );
@@ -3480,7 +4619,8 @@ mod runtime_regression_tests {
         assert_eq!(state.players_runtime.players[0].combo, 0);
         assert_eq!(state.players_runtime.players[0].miss_combo, 1);
         assert_eq!(state.players_runtime.players[0].holds_let_go_for_score, 1);
-        assert_eq!(state.players_runtime.players[0].earned_grade_points, -8);
+        // The finalized W1 head contributes +5; the missed checkpoint costs 8.
+        assert_eq!(state.players_runtime.players[0].earned_grade_points, -3);
         assert_eq!(
             state.chart_runtime.notes[0]
                 .hold
@@ -3491,7 +4631,7 @@ mod runtime_regression_tests {
     }
 
     #[test]
-    fn pump_hold_head_edges_use_max_precision() {
+    fn pump_hold_head_edges_use_max_precision_and_keep_measured_offset() {
         let mut state = hold_regression_state(GameplayInputPlayStyle::PumpSingle);
         let head_time_ns = state.hold_runtime.pump_events[0].time_ns;
         let late_time_ns = head_time_ns.saturating_add(song_time_ns_from_seconds(0.02));
@@ -3503,7 +4643,7 @@ mod runtime_regression_tests {
             .as_ref()
             .expect("Pump hold head judgment");
         assert_eq!(judgment.grade, JudgeGrade::Fantastic);
-        assert_eq!(judgment.time_error_music_ns, 0);
+        assert_eq!(judgment.time_error_music_ns, late_time_ns - head_time_ns);
     }
 
     #[test]
@@ -3645,6 +4785,7 @@ mod runtime_regression_tests {
         state.chart_runtime.row_indices.judged_row_cursor = [0; MAX_PLAYERS];
         state.clock.song_position.current_music_time_ns = song_time_ns_from_seconds(1.096);
         state.boundary.total_elapsed_in_screen = 12.0;
+        state.players_runtime.players[0].stage_life_record.steps_seconds = 0.625;
 
         state.set_final_note_result(
             0,
@@ -3697,6 +4838,10 @@ mod runtime_regression_tests {
             .expect("row-final judgment should update the judgment sprite");
         assert_eq!(last.judgment.grade, JudgeGrade::Decent);
         assert_eq!(last.judgment.time_error_ms, 96.0);
+        assert_eq!(
+            state.players_runtime.players[0].life_judgment_times.thresholds(),
+            [0.625; 3],
+        );
         assert_eq!(last.started_at_screen_s, 12.0);
     }
 
@@ -4116,14 +5261,12 @@ mod runtime_regression_tests {
 
     fn autosync_judgment_at_source_time(state: &mut State, source_time_ns: SongTimeNs) -> Judgment {
         let rate = state.music_rate();
-        let now = Instant::now();
         let clock = current_song_clock_snapshot(
             GameplayAudioSnapshot {
                 stream_clock: GameplayStreamClockSnapshot {
                     music_nanos: source_time_ns,
                     music_seconds_per_second: rate,
                     has_music_mapping: true,
-                    valid_at: now,
                     valid_at_host_nanos: 1,
                     ..GameplayStreamClockSnapshot::default()
                 },
@@ -4132,7 +5275,7 @@ mod runtime_regression_tests {
             rate,
             0.0,
         );
-        let event_time_ns = song_clock_music_time_ns(clock, now, 1);
+        let event_time_ns = song_clock_music_time_ns(clock, 1);
         let hit = state
             .note_hit_eval(0, state.chart_runtime.note_time_cache_ns[0], event_time_ns)
             .expect("autosync probe stays within the judgment window");
@@ -4243,6 +5386,7 @@ mod runtime_regression_tests {
             Some(HoldJudgmentRenderInfo {
                 result: HoldResult::Held,
                 started_at_screen_s: 4.201,
+                alternate: false,
             }),
         );
         state.tick_visual_effects(0.0);
@@ -4253,6 +5397,7 @@ mod runtime_regression_tests {
             Some(HoldJudgmentRenderInfo {
                 result: HoldResult::Held,
                 started_at_screen_s: 4.2,
+                alternate: false,
             }),
         );
         state.tick_visual_effects(0.0);
@@ -4275,6 +5420,7 @@ mod runtime_regression_tests {
             vec![0, 1],
         )];
         state.chart_runtime.row_indices.note_row_entry_indices = vec![0, 0];
+        state.chart_runtime.row_indices.row_entry_ranges[0] = (0, 1);
         state.hold_runtime.tap_miss_held_at_note.fill(true);
 
         state.set_final_note_result(
@@ -4297,6 +5443,19 @@ mod runtime_regression_tests {
                 .map(|judgment| judgment.grade),
             Some(JudgeGrade::Fantastic)
         );
+        assert_eq!(state.stage_jumps_for_player(0), [0, 1]);
+        state.set_final_note_result(1, state.chart_runtime.notes[0].result.unwrap());
+        state.set_current_music_time_ns(song_time_ns_from_seconds(1.0));
+        state.finalize_row_judgment(0, row_index, 0, true);
+        assert_eq!(state.stage_jumps_for_player(0), [1, 1]);
+        assert_eq!(state.players()[0].combo_runs.as_slice(), &[
+            deadsync_rules::combo::ComboRun {
+                start_second: 1.0,
+                end_second: 1.0,
+                count: 2,
+                carried: 0,
+            },
+        ]);
     }
 
     #[test]
@@ -5539,7 +6698,7 @@ mod runtime_regression_tests {
     #[test]
     fn chart_attack_sudden_offset_approaches_instead_of_snapping() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0] = build_attack_mask_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_attack_mask_windows_for_player(
             Some(
                 "TIME=0.000:LEN=3.000:MODS=*1000 sudden,*1000 -125% suddenoffset\
                  :TIME=0.083:LEN=3.000:MODS=*2.4 150% suddenoffset",
@@ -5572,7 +6731,7 @@ mod runtime_regression_tests {
     #[test]
     fn chart_attack_runtime_mods_stop_after_len() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0] = build_attack_mask_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_attack_mask_windows_for_player(
             Some("TIME=0.000:LEN=1.000:MODS=50% drunk"),
             GameplayAttackMode::On,
             0,
@@ -5590,7 +6749,7 @@ mod runtime_regression_tests {
     #[test]
     fn practice_restart_reactivates_chart_attacks_after_outro_clear() {
         let mut state = regression_state();
-        state.mods.attacks.mask_windows[0] = build_attack_mask_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_attack_mask_windows_for_player(
             Some("TIME=1.000:LEN=2.000:MODS=50% drunk"),
             GameplayAttackMode::On,
             0,
@@ -5633,7 +6792,7 @@ mod runtime_regression_tests {
         let (windows, unsupported) =
             build_song_lua_ease_windows_for_player(&eases, &timing, 0, 0.0, &[], |_| {});
         assert_eq!(unsupported, 0);
-        state.mods.attacks.song_lua_ease_windows[0] = windows;
+        state.attacks_mut().song_lua_ease_windows[0] = windows;
         state.clock.visible_timing.current_music_time[0] = 2.5;
 
         state.begin_outro_attack_clear();
@@ -5709,8 +6868,8 @@ mod runtime_regression_tests {
         assert!(song_lua_ease_window_value(stealth, 6.25).is_none());
         assert!(song_lua_ease_window_value(pulse_outer, 6.25).is_none());
 
-        state.mods.attacks.mask_windows[0] = constants;
-        state.mods.attacks.song_lua_ease_windows[0] = windows;
+        state.attacks_mut().mask_windows[0] = constants;
+        state.attacks_mut().song_lua_ease_windows[0] = windows;
         state.clock.visible_timing.current_music_time[0] = 5.99;
         refresh_active_attack_masks(&mut state, 0.0);
         let eased_stealth = state.effective_appearance_effects_for_player(0).stealth;
@@ -5746,7 +6905,7 @@ mod runtime_regression_tests {
     fn song_lua_constant_mods_persist_after_attack_window() {
         let mut state = regression_state();
         let timing = song_lua_test_timing();
-        state.mods.attacks.mask_windows[0] = build_song_lua_constant_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_song_lua_constant_windows_for_player(
             &[],
             &[song_lua_beat_mod(
                 0.0,
@@ -5770,7 +6929,7 @@ mod runtime_regression_tests {
     fn song_lua_constant_visual_scroll_and_mini_mods_approach() {
         let mut state = regression_state();
         let timing = song_lua_test_timing();
-        state.mods.attacks.mask_windows[0] = build_song_lua_constant_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_song_lua_constant_windows_for_player(
             &[],
             &[song_lua_beat_mod(
                 0.0,
@@ -5809,7 +6968,7 @@ mod runtime_regression_tests {
             ..TestProfile::default()
         }));
         let timing = song_lua_test_timing();
-        state.mods.attacks.mask_windows[0] = build_song_lua_constant_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_song_lua_constant_windows_for_player(
             &[],
             &[song_lua_beat_mod(
                 0.0,
@@ -5851,7 +7010,7 @@ mod runtime_regression_tests {
         let (windows, unsupported) =
             build_song_lua_ease_windows_for_player(&eases, &timing, 0, 0.0, &[], |_| {});
         assert_eq!(unsupported, 0);
-        state.mods.attacks.song_lua_ease_windows[0] = windows;
+        state.attacks_mut().song_lua_ease_windows[0] = windows;
 
         state.clock.visible_timing.current_music_time[0] = 2.0;
         refresh_active_attack_masks(&mut state, 0.0);
@@ -5866,7 +7025,7 @@ mod runtime_regression_tests {
             mini_percent: if player == 0 { 50.0 } else { 0.0 },
             ..TestProfile::default()
         }));
-        state.mods.attacks.mask_windows[0] = build_attack_mask_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_attack_mask_windows_for_player(
             Some("TIME=0.000:LEN=3.000:MODS=*1000 25% mini"),
             GameplayAttackMode::On,
             0,
@@ -5885,7 +7044,7 @@ mod runtime_regression_tests {
     fn song_lua_active_reset_overrides_ended_constant_mods() {
         let mut state = regression_state();
         let timing = song_lua_test_timing();
-        state.mods.attacks.mask_windows[0] = build_song_lua_constant_windows_for_player(
+        state.attacks_mut().mask_windows[0] = build_song_lua_constant_windows_for_player(
             &[],
             &[
                 song_lua_beat_mod(
@@ -5918,9 +7077,9 @@ mod runtime_regression_tests {
     #[test]
     fn outro_attack_clear_phases_out_song_lua_visual_mods() {
         let mut state = regression_state();
-        state.mods.attacks.visual[0].confusion_offset = Some(-12.56);
-        state.mods.attacks.visual[0].tipsy = Some(0.75);
-        state.mods.attacks.visibility[0].dark = Some(1.0);
+        state.attacks_mut().visual[0].confusion_offset = Some(-12.56);
+        state.attacks_mut().visual[0].tipsy = Some(0.75);
+        state.attacks_mut().visibility[0].dark = Some(1.0);
 
         state.begin_outro_attack_clear();
         refresh_active_attack_masks(&mut state, 0.5);
@@ -6024,7 +7183,6 @@ mod runtime_regression_tests {
             song_time_ns: time_ns,
             seconds_per_second: 1.0,
             mapped_audio: true,
-            valid_at: std::time::Instant::now(),
             valid_at_host_nanos: 0,
             timing_diag_enabled: false,
             timing_diag_callback_gap_ns: 0,

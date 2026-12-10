@@ -78,6 +78,121 @@ pub(super) mod tests {
         state.active
     }
 
+    #[test]
+    fn stage_options_from_profiles_match_the_unedited_screen() {
+        use crate::views::PlayerOptionsPlayerView;
+        use deadsync_profile::{NoteSkin, Profile};
+        use deadsync_profile_gameplay::stage_options::StageOptions;
+
+        ensure_i18n();
+        let profiles = [
+            Profile {
+                noteskin: NoteSkin::new("workshop?arrows=1&mine_size=80"),
+                judgment_palette_id: Some("palette-p1".to_owned()),
+                scroll_speed: ScrollSpeedSetting::CMod(630.0),
+                no_cmod_alternative: NoCmodAlternative::MMod,
+                ..Profile::default()
+            },
+            Profile {
+                heart_rate_device_id: Some("monitor-p2".to_owned()),
+                scroll_speed: ScrollSpeedSetting::XMod(2.375),
+                mini_percent: 20,
+                ..Profile::default()
+            },
+        ];
+        let steps = [2, 3];
+        let rate = 1.25;
+        let mut view = test_init_view_for(PlayStyle::Versus, PlayerSide::P2, [true, true]);
+        view.music_rate = rate;
+        view.players = profiles.each_ref().map(|profile| PlayerOptionsPlayerView {
+            options: profile.current_player_options(),
+            judgment_palette_id: profile.judgment_palette_id.clone(),
+            heart_rate_device_id: profile.heart_rate_device_id.clone(),
+            max_heart_rate: profile.max_heart_rate,
+        });
+        let screen = super::init(
+            test_song(),
+            steps,
+            steps,
+            0,
+            Screen::SelectMusic,
+            None,
+            test_noteskin_catalog(),
+            deadsync_theme::views::SmxGifCatalogView::default(),
+            super::HeartRateDevicesView::default(),
+            view,
+        );
+
+        assert_eq!(
+            StageOptions::from_profiles(PlayStyle::Versus, steps, rate, &profiles),
+            super::stage_options(&screen)
+        );
+    }
+
+    #[test]
+    fn stepchart_edits_keep_versus_music_and_both_cursors_in_sync() {
+        use super::super::{
+            NavWrap, apply_choice_delta, focused_inline_choice_index, sync_inline_intent_from_row,
+        };
+
+        ensure_i18n();
+        let mut song = test_song();
+        let charts = &mut Arc::make_mut(&mut song).charts;
+        charts[0].music_path = Some(PathBuf::from("main.ogg"));
+        charts.push(ChartData {
+            radar_numerators: [0.0; 5],
+            difficulty: "Challenge".into(),
+            ..charts[0].clone()
+        });
+        charts.push(ChartData {
+            radar_numerators: [0.0; 5],
+            difficulty: "Edit".into(),
+            music_path: Some(PathBuf::from("edit.ogg")),
+            ..charts[0].clone()
+        });
+        let mut state = super::init(
+            song,
+            [3, 3],
+            [3, 3],
+            0,
+            Screen::SelectMusic,
+            None,
+            test_noteskin_catalog(),
+            deadsync_theme::views::SmxGifCatalogView::default(),
+            super::HeartRateDevicesView::default(),
+            test_init_view_for(PlayStyle::Versus, PlayerSide::P1, [true, true]),
+        );
+        let mut asset_manager = AssetManager::<()>::new();
+        register_test_fonts(&mut asset_manager);
+        super::super::prepare_presentation(&mut state, &asset_manager);
+        let row = state
+            .pane()
+            .row_map
+            .display_order()
+            .iter()
+            .position(|&id| id == RowId::Stepchart)
+            .unwrap();
+        state.pane_mut().selected_row = [row; 2];
+        sync_inline_intent_from_row(&mut state, P1, row);
+        sync_inline_intent_from_row(&mut state, P2, row);
+
+        apply_choice_delta(&mut state, P1, 1, NavWrap::Clamp);
+        assert_eq!(state.chart_steps_index, [4, 3]);
+        assert_eq!(state.chart_difficulty_index, [4, 3]);
+
+        apply_choice_delta(&mut state, P2, 2, NavWrap::Clamp);
+        assert_eq!(state.chart_steps_index, [5, 5]);
+        assert_eq!(state.chart_difficulty_index, [4, 3]);
+        assert_eq!(focused_inline_choice_index(&state, P1, row), Some(2));
+        assert_eq!(focused_inline_choice_index(&state, P2, row), Some(2));
+        assert!(state.music_rate_text_dirty);
+
+        apply_choice_delta(&mut state, P1, -1, NavWrap::Clamp);
+        assert_eq!(state.chart_steps_index, [4, 4]);
+        assert_eq!(state.chart_difficulty_index, [4, 4]);
+        assert_eq!(focused_inline_choice_index(&state, P2, row), Some(1));
+    }
+
     fn music_rate_lines(state: &super::State) -> (String, Option<String>) {
         let presentation = super::super::music_rate_text(state);
         (
@@ -282,6 +397,7 @@ pub(super) mod tests {
             first_second: 0.0,
             total_length_seconds: 120,
             precise_last_second_seconds: 120.0,
+            precise_note_first_second_seconds: None,
             precise_note_last_second_seconds: Some(120.0),
             last_second_hint: 0.0,
             charts: vec![test_chart()],
@@ -290,6 +406,7 @@ pub(super) mod tests {
 
     fn test_chart() -> ChartData {
         ChartData {
+            radar_numerators: [0.0; 5],
             chart_type: "dance-single".to_string(),
             difficulty: "Hard".to_string(),
             description: String::new(),
@@ -379,7 +496,12 @@ pub(super) mod tests {
         assert!(!is_row_visible(row_map, 1, visibility));
 
         let visible_rows = count_visible_row_slots(row_map, visibility);
-        let window = compute_row_window(visible_rows, [0, 0], active);
+        let window = compute_row_window(
+            visible_rows,
+            [0, 0],
+            active,
+            usize::from(super::DEFAULT_VIEWPORT.slots),
+        );
         let mut visible_idx = 0;
         let (parent_f_pos, parent_hidden) =
             row_f_pos_for_index(row_map, 0, visibility, &mut visible_idx, window, 0.0, 0.0);
@@ -1786,7 +1908,7 @@ pub(super) mod tests {
         ensure_i18n();
         let song = test_song();
 
-        let mut asset_manager = AssetManager::new();
+        let mut asset_manager = AssetManager::<()>::new();
         register_test_fonts(&mut asset_manager);
 
         let mut state = super::init(
@@ -1827,7 +1949,7 @@ pub(super) mod tests {
         ensure_i18n();
         let song = test_song();
 
-        let mut asset_manager = AssetManager::new();
+        let mut asset_manager = AssetManager::<()>::new();
         register_test_fonts(&mut asset_manager);
 
         let mut state = super::init(
@@ -1903,7 +2025,7 @@ pub(super) mod tests {
         init_view: crate::views::PlayerOptionsInitView,
     ) -> (super::State, AssetManager) {
         let song = test_song();
-        let mut asset_manager = AssetManager::new();
+        let mut asset_manager = AssetManager::<()>::new();
         register_test_fonts(&mut asset_manager);
         let state = super::init(
             song,
@@ -1922,7 +2044,7 @@ pub(super) mod tests {
 
     fn setup_versus_state() -> (super::State, AssetManager) {
         let song = test_song();
-        let mut asset_manager = AssetManager::new();
+        let mut asset_manager = AssetManager::<()>::new();
         register_test_fonts(&mut asset_manager);
         let state = super::init(
             song,
@@ -2212,7 +2334,6 @@ pub(super) mod tests {
             hold: Default::default(),
             roll: Default::default(),
             custom_parts: Default::default(),
-            part_animation_is_beat_based: [false; deadsync_noteskin::NOTE_ANIM_PART_COUNT],
             note_display_metrics: Default::default(),
         }
     }
@@ -2262,8 +2383,8 @@ pub(super) mod tests {
                 let Actor::Sprite { rot_z_deg, .. } = actor else {
                     panic!("receptor sprite");
                 };
-                let tip = glam::Mat2::from_angle(rot_z_deg.to_radians()) * glam::Vec2::NEG_Y;
-                assert!((tip - glam::Vec2::from(expected)).length() < 1e-6);
+                let tip = deadlib_math::Mat2::from_angle(rot_z_deg.to_radians()) * deadlib_math::Vec2::NEG_Y;
+                assert!((tip - deadlib_math::Vec2::from(expected)).length() < 1e-6);
             }
         }
     }
@@ -2353,7 +2474,7 @@ pub(super) mod tests {
                     for vertex in vertices.iter() {
                         let p = projection
                             * *local_transform
-                            * glam::Vec3::from(vertex.pos).extend(1.0);
+                            * deadlib_math::Vec3::from(vertex.pos).extend(1.0);
                         assert!(
                             p.z.abs() <= p.w,
                             "size={size}, angle={angle}: clipped depth {p:?}"
@@ -2361,7 +2482,7 @@ pub(super) mod tests {
                     }
                     depths.push(
                         (projection * *local_transform)
-                            .project_point3(glam::Vec3::from(vertices[0].pos))
+                            .project_point3(deadlib_math::Vec3::from(vertices[0].pos))
                             .z,
                     );
                 }
@@ -2388,7 +2509,6 @@ pub(super) mod tests {
             texture::{TextureContext, TextureMeta},
         };
         use deadlib_render::{BackendType, PresentModePolicy, SamplerDesc, TextureHandleMap};
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         struct WhiteTexture;
         impl TextureContext for WhiteTexture {
             fn texture_registry_generation(&self) -> u64 {
@@ -2410,23 +2530,22 @@ pub(super) mod tests {
             .noteskin
             .cache
             .insert("depth-fixture".into(), Arc::new(mine_depth_skin()));
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .unwrap();
         let metrics = Metrics::centered(200.0, 200.0);
         for kind in [
-            BackendType::VulkanWgpu,
+            BackendType::preferred_vulkan(),
             BackendType::OpenGL,
             BackendType::Vulkan,
         ] {
-            #[expect(deprecated, reason = "hidden GPU fixture needs no event dispatch")]
             let window = Arc::new(
                 event_loop
                     .create_window(
-                        winit::window::Window::default_attributes()
+                        deadlib_window::window::Window::default_attributes()
                             .with_visible(false)
-                            .with_inner_size(winit::dpi::PhysicalSize::new(400, 400)),
+                            .with_inner_size(deadlib_window::dpi::PhysicalSize::new(400, 400)),
                     )
                     .unwrap(),
             );
@@ -2445,7 +2564,7 @@ pub(super) mod tests {
                 1,
                 backend
                     .create_texture(
-                        &image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4])),
+                        &deadlib_image::RgbaImage::from_pixel(1, 1, deadlib_image::Rgba([255; 4])),
                         SamplerDesc::default(),
                     )
                     .unwrap(),
@@ -2492,7 +2611,7 @@ pub(super) mod tests {
                         else {
                             panic!("mine mesh");
                         };
-                        let pos = local_transform.project_point3(glam::Vec3::from(point));
+                        let pos = local_transform.project_point3(deadlib_math::Vec3::from(point));
                         let x = ((pos.x + offset[0]) * image.width() as f32 / 200.0) as u32;
                         let y = ((pos.y + offset[1]) * image.height() as f32 / 200.0) as u32;
                         assert_eq!(
@@ -2559,7 +2678,7 @@ pub(super) mod tests {
                     }
                     assert_eq!(vertices.len(), 3);
                     for vertex in vertices.iter() {
-                        let point = local_transform.transform_point3(glam::Vec3::from(vertex.pos));
+                        let point = local_transform.transform_point3(deadlib_math::Vec3::from(vertex.pos));
                         let expected = [
                             100.0 + vertex.pos[0] * size / 64.0,
                             100.0 - vertex.pos[1] * size / 64.0,
@@ -2612,8 +2731,8 @@ pub(super) mod tests {
                     assert_eq!(*clear_depth, index == 0);
                     assert_eq!(*clear_depth_after, index + 1 == actors.len());
                     assert_eq!(
-                        local_transform.project_point3(glam::Vec3::ZERO),
-                        glam::Vec3::ZERO
+                        local_transform.project_point3(deadlib_math::Vec3::ZERO),
+                        deadlib_math::Vec3::ZERO
                     );
                 }
                 assert_preview_bounds(&actors, "rotating-mine", size);
@@ -2782,8 +2901,10 @@ pub(super) mod tests {
         let skin = Arc::make_mut(state.noteskin.cache.get_mut("model-fixture").unwrap());
         skin.column_xs = vec![0; 4];
         skin.note_layers = vec![Arc::from([slot]); 4 * deadsync_noteskin::NUM_QUANTIZATIONS];
-        skin.note_display_metrics.part_animation[0].length = 1.0;
-        skin.note_display_metrics.part_texture_translate[0].note_color_spacing = [0.12, 0.0];
+        let part = deadsync_noteskin::NoteAnimPart::Tap;
+        let mut translate = skin.note_display_metrics.part_texture_translate(part);
+        translate.note_color_spacing = [0.12, 0.0];
+        skin.note_display_metrics.set_part_texture_translate(part, translate);
         for frame in 0..6 {
             state.preview_time = (frame as f32 + 0.25) / 6.0;
             let actors = super::get_actors(&state, &asset_manager);
@@ -2983,7 +3104,7 @@ pub(super) mod tests {
                     ..
                 } => {
                     for v in vertices.iter() {
-                        let p = local_transform.project_point3(glam::Vec3::from(v.pos));
+                        let p = local_transform.project_point3(deadlib_math::Vec3::from(v.pos));
                         inside(p.x + offset[0], p.y + offset[1]);
                     }
                 }
@@ -2994,10 +3115,10 @@ pub(super) mod tests {
                     rot_z_deg,
                     ..
                 } => {
-                    let rotation = glam::Mat2::from_angle(rot_z_deg.to_radians());
+                    let rotation = deadlib_math::Mat2::from_angle(rot_z_deg.to_radians());
                     for x in [-0.5, 0.5] {
                         for y in [-0.5, 0.5] {
-                            let p = rotation * glam::Vec2::new(x * w * scale[0], y * h * scale[1]);
+                            let p = rotation * deadlib_math::Vec2::new(x * w * scale[0], y * h * scale[1]);
                             inside(p.x + offset[0], p.y + offset[1]);
                         }
                     }
@@ -3027,21 +3148,19 @@ pub(super) mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    #[allow(deprecated)] // One hidden window exercises transition texture uploads.
     fn workshop_components_animate_in_rows_and_picker() {
         use super::super::{pack_options, render};
         use deadlib_present::actors::Actor;
         use deadsync_profile::NoteSkin;
-        use winit::platform::windows::EventLoopBuilderExtWindows;
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .unwrap();
         let window = event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(64, 64)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(64, 64)),
             )
             .unwrap();
         let mut backend = deadlib_render::create_backend(
@@ -3581,39 +3700,79 @@ pub(super) mod tests {
         let visibility =
             super::super::row_visibility(rows, state.active, state.option_masks, state.policy);
         let (_, step) = row_layout_params();
-        for p1 in 0..rows.len() {
-            for p2 in 0..rows.len() {
-                if !is_row_visible(rows, p1, visibility) || !is_row_visible(rows, p2, visibility) {
-                    continue;
-                }
-                let tweens = init_row_tweens(
-                    rows,
-                    [p1, p2],
-                    state.active,
-                    state.option_masks,
-                    state.policy,
+        let alternate = deadsync_theme::player_options::PlayerOptionsViewport {
+            slots: 8,
+            separate_exit: true,
+            row_tween_seconds: 0.15,
+        };
+        for (viewport, p1, p2) in [state.viewport, alternate]
+            .into_iter()
+            .flat_map(|viewport| {
+                (0..rows.len())
+                    .flat_map(move |p1| (0..rows.len()).map(move |p2| (viewport, p1, p2)))
+            })
+        {
+            if !is_row_visible(rows, p1, visibility) || !is_row_visible(rows, p2, visibility) {
+                continue;
+            }
+            let tweens = init_row_tweens(
+                rows,
+                [p1, p2],
+                state.active,
+                state.option_masks,
+                state.policy,
+                viewport,
+            );
+            for player_row in [p1, p2] {
+                assert_eq!(
+                    tweens[player_row].to_a, 1.0,
+                    "selected row must be fully visible: {p1}, {p2}"
                 );
-                for player_row in [p1, p2] {
-                    assert_eq!(
-                        tweens[player_row].to_a, 1.0,
-                        "selected row must be fully visible: {p1}, {p2}"
-                    );
-                }
-                let mut bottom = 0.0_f32;
-                for (i, tween) in tweens.iter().enumerate().filter(|(_, t)| t.to_a > 0.0) {
-                    let height = ROW_HEIGHT + (row_layout_slots(rows.id_at(i)) - 1) as f32 * step;
-                    assert!(
-                        tween.to_y - height * 0.5 >= bottom - 0.01,
-                        "rows overlap at {p1}, {p2}: {i}"
-                    );
-                    bottom = tween.to_y + height * 0.5;
-                    assert!(bottom < 404.0, "row must remain above help box");
-                }
-                if p1 == extras || p2 == extras {
-                    assert_eq!(tweens[extras].to_a, 1.0);
-                }
+            }
+            let mut bottom = 0.0_f32;
+            for (i, tween) in tweens.iter().enumerate().filter(|(_, t)| t.to_a > 0.0) {
+                let height = ROW_HEIGHT + (row_layout_slots(rows.id_at(i)) - 1) as f32 * step;
+                assert!(
+                    tween.to_y - height * 0.5 >= bottom - 0.01,
+                    "rows overlap at {p1}, {p2}: {i}"
+                );
+                bottom = tween.to_y + height * 0.5;
+                assert!(bottom < 404.0, "row must remain above help box");
+            }
+            if p1 == extras || p2 == extras {
+                assert_eq!(tweens[extras].to_a, 1.0);
             }
         }
+    }
+
+    #[test]
+    fn separate_exit_and_scroll_positions_follow_the_selectable_order() {
+        use super::super::*;
+        use deadsync_theme::player_options::PlayerOptionsViewport;
+
+        let (mut state, assets) = setup_versus_state();
+        apply_pane(&mut state, OptionsPane::Advanced);
+        set_viewport(
+            &mut state,
+            PlayerOptionsViewport {
+                slots: 8,
+                separate_exit: true,
+                row_tween_seconds: 0.15,
+            },
+        );
+        let exit = state.pane().row_map.len() - 1;
+        assert_eq!(state.pane().row_map.id_at(exit), RowId::Exit);
+        assert_eq!(state.pane().row_tweens[exit].to_a, 0.0);
+
+        state.pane_mut().selected_row[P2] = exit;
+        update(&mut state, 0.15, &assets, &mut Vec::new());
+        assert_eq!(state.pane().scroll_position, [0.0, 1.0]);
+        assert_eq!(state.pane().row_tweens[exit].a(), 1.0);
+        let (first_y, pitch) = row_layout_params();
+        assert_eq!(
+            state.pane().row_tweens[exit].y(),
+            pitch.mul_add(8.0, first_y)
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -3629,24 +3788,23 @@ pub(super) mod tests {
         use deadlib_present::{actors::TextAlign, compose::build_screen_with_texture_context, space};
         use deadlib_render_core::{BackendType, PresentModePolicy};
         use deadsync_config::theme::MachineFont;
-        use winit::platform::windows::EventLoopBuilderExtWindows;
         ensure_i18n();
         let metrics = space::Metrics::centered(854.0, 480.0);
         space::set_current_metrics(metrics);
         space::set_current_window_px(1920, 1080);
-        let event_loop = winit::event_loop::EventLoop::builder()
+        let event_loop = deadlib_window::event_loop::EventLoop::builder()
             .with_any_thread(true)
             .build()
             .unwrap();
         let window = event_loop
             .create_window(
-                winit::window::Window::default_attributes()
+                deadlib_window::window::Window::default_attributes()
                     .with_visible(false)
-                    .with_inner_size(winit::dpi::PhysicalSize::new(1920, 1080)),
+                    .with_inner_size(deadlib_window::dpi::PhysicalSize::new(1920, 1080)),
             )
             .unwrap();
         let mut backend = deadlib_render::create_backend(
-            BackendType::VulkanWgpu,
+            BackendType::preferred_vulkan(),
             Arc::new(window),
             metrics.projection(),
             false,
@@ -3662,6 +3820,7 @@ pub(super) mod tests {
             deadsync_theme::ThemeAssetManifest {
                 fonts: &crate::resources::FONT_ASSETS,
                 textures: std::iter::empty(),
+                embedded_pngs: &[],
                 texture_needs_repeat_sampler: crate::resources::texture_needs_repeat_sampler,
             },
         )
@@ -3687,11 +3846,8 @@ pub(super) mod tests {
             );
             backend.request_screenshot();
             backend.draw(&frame, assets.textures(), false).unwrap();
-            backend
-                .capture_frame()
-                .unwrap()
-                .save(output.join(name))
-                .unwrap();
+            let image = backend.capture_frame().unwrap();
+            deadlib_image_io::save_png(&output.join(name), &image).unwrap();
         };
         let mut view = test_init_view_for(PlayStyle::Versus, PlayerSide::P1, [true, true]);
         view.policy.scorebox_available = true;
@@ -3725,6 +3881,7 @@ pub(super) mod tests {
                 state.active,
                 state.option_masks,
                 state.policy,
+                state.viewport,
             );
             for (player, choice) in [(P1, 2), (P2, 7)] {
                 state
@@ -4388,6 +4545,7 @@ pub(super) mod tests {
             state.active,
             state.option_masks,
             state.policy,
+            state.viewport,
         );
         for (actual, expected) in state.pane().row_tweens.iter().zip(expected) {
             assert!((actual.to_y - expected.to_y).abs() < 0.001);

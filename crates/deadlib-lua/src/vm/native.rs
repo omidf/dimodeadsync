@@ -2,6 +2,15 @@
 use super::*;
 use crate::memory::fallible::{self, VecExt};
 
+pub(super) fn select_start(n: i32, available: usize) -> Option<usize> {
+    let start = if n < 0 {
+        available as i64 + i64::from(n)
+    } else {
+        i64::from(n) - 1
+    };
+    (start >= 0).then_some((start as usize).min(available))
+}
+
 impl Vm {
     pub(super) fn finish_call(&mut self, call: usize, actual: usize, wanted: u32) {
         let wanted = if wanted == OPEN {
@@ -24,7 +33,7 @@ impl Vm {
         tail: bool,
     ) -> Result<Option<usize>, Error> {
         debug_assert!(matches!(
-            self.frames.last().map(|f| f.function),
+            self.frames.last().map(|f| f.function()),
             Some(FrameKind::Native(_))
         ));
         if let Some(frame) = self.frames.last()
@@ -45,18 +54,21 @@ impl Vm {
         wanted: u32,
         tail: bool,
     ) -> Result<Option<usize>, Error> {
-        if !matches!(self.registers[call], Value::Function(_) | Value::Native(_)) {
-            let target = self.registers[call];
-            let handler = self.metafield(target, Meta::Call);
-            if !matches!(handler, Value::Function(_) | Value::Native(_)) {
-                return Err(self.type_error(target, "call", Some(call)));
+        let callee = match self.registers[call] {
+            callable @ (Value::Function(_) | Value::Native(_)) => callable,
+            target => {
+                let handler = self.metafield(target, Meta::Call);
+                if !matches!(handler, Value::Function(_) | Value::Native(_)) {
+                    return Err(self.type_error(target, "call", Some(call)));
+                }
+                self.resize_registers(self.registers.len().max(call + count + 2));
+                self.registers.copy_within(call..call + count + 1, call + 1);
+                self.registers[call] = handler;
+                count += 1;
+                handler
             }
-            self.resize_registers(self.registers.len().max(call + count + 2));
-            self.registers.copy_within(call..call + count + 1, call + 1);
-            self.registers[call] = handler;
-            count += 1;
-        }
-        match self.registers[call] {
+        };
+        match callee {
             Value::Function(id) => {
                 if tail {
                     if self.hooks.mask & hooks::CALL != 0 && self.hooks.allowed() {
@@ -70,7 +82,45 @@ impl Vm {
                 }
                 Ok(None)
             }
-            Value::Native(id)
+            Value::Native(id) => {
+                self.check_calls()?;
+                // These fixed IDs have no scheduled bodies. Each fast path
+                // checks for observers before consuming its arguments.
+                let actual = match id {
+                    0
+                    | 2..=5
+                    | 55..=57
+                    | GET_META
+                    | DEBUG_GET_META
+                    | NEXT
+                    | PAIRS_NEXT
+                    | IPAIRS_STEP
+                    | tables::TAB_GETN
+                    | tables::TAB_MAXN => self.try_fast_native(id, call, count),
+                    6 if count >= 3 && matches!(self.registers[call + 2], Value::Number(_)) => {
+                        self.try_fast_native(id, call, count)
+                    }
+                    7 => self.try_fast_select(call, count),
+                    32..=41 | 43 | 44 | 46..=51 | 53 | 54 => self.try_fast_math(id, call, count),
+                    42 | 45 | 52 => self.try_fast_binary_math(id, call, count),
+                    strings::STR_LEN | strings::STR_BYTE => self.try_fast_string(id, call, count),
+                    strings::STR_FIND => self.try_fast_find_byte(call, count),
+                    io::WRITE | io::FWRITE => self.try_buffered_io_write(id, call, count),
+                    strings::STR_CHAR if count <= 1 => self.try_fast_char(call, count),
+                    strings::STR_REP if count >= 2 => match self.registers[call + 2] {
+                        Value::Number(repeat) if repeat < 2.0 => self.try_fast_repeat(call, repeat),
+                        _ => None,
+                    },
+                    strings::STR_SUB
+                        if count == 2 && matches!(self.registers[call + 2], Value::Number(1.0)) =>
+                    {
+                        self.try_fast_whole_substring(call)
+                    }
+                    _ => None,
+                };
+                if let Some(actual) = actual {
+                    return Ok(Some(actual));
+                }
                 if matches!(
                     id,
                     PCALL
@@ -93,41 +143,30 @@ impl Vm {
                         | threads::CO_YIELD
                 ) || package::contains(id)
                     || self.scheduled_native(id) != 0
-                    || (self.hooks.mask != 0 && self.hooks.allowed()) =>
-            {
-                self.check_calls()?;
-                let base = self.registers.len();
-                self.reserve_registers(base + count.max(2) + 4)?;
-                self.resize_registers(base + count.max(2) + 4);
-                self.push_record(Frame {
-                    function: FrameKind::Native(id),
-                    pc: 0,
-                    base,
-                    stack_start: base,
-                    result: call,
-                    wanted: if tail {
-                        FRAME_OPEN
-                    } else {
-                        frame_wanted(wanted)
-                    },
-                    barriers: self.frames.last().map_or(1, |f| f.barriers + 1),
-                    vararg_start: call + 1,
-                    vararg_count: count as u32,
-                    tail_calls: 0,
-                    c_level_bias: 0,
-                });
-                Ok(None)
-            }
-            Value::Native(id) => {
-                self.check_calls()?;
-                if matches!(
-                    id,
-                    0 | 3..=5 | NEXT | PAIRS_NEXT | 32..=41 | 43 | 44 | 46..=51 | 53 | 54
-                        | strings::STR_LEN
-                        | strings::STR_BYTE
-                ) && let Some(actual) = self.try_fast_native(id, call, count)
+                    || (self.hooks.mask != 0 && self.hooks.allowed())
                 {
-                    return Ok(Some(actual));
+                    let base = self.registers.len();
+                    let end = base + count.max(2) + 4;
+                    self.reserve_registers(end)?;
+                    self.resize_registers(end);
+                    self.push_record(frame! {
+                        function: FrameKind::Native(id),
+                        pc: 0,
+                        base,
+                        stack_start: base,
+                        result: call,
+                        wanted: if tail {
+                            FRAME_OPEN
+                        } else {
+                            frame_wanted(wanted)
+                        },
+                        barriers: self.frames.last().map_or(1, |f| f.barriers + 1),
+                        vararg_start: call + 1,
+                        vararg_count: count as u32,
+                        tail_calls: 0,
+                        c_level_bias: 0,
+                    });
+                    return Ok(None);
                 }
                 let index = self.frames.len();
                 let base = self.registers.len();
@@ -144,7 +183,7 @@ impl Vm {
                     self.registers
                         .copy_within(call + 1..call + count + 1, base + 1);
                 }
-                self.push_record(Frame {
+                self.push_record(frame! {
                     function: FrameKind::Native(id),
                     pc: 0,
                     base,
@@ -202,12 +241,12 @@ impl Vm {
         // A native API operation already crosses its host callback's C-call
         // boundary. Its result continuation must not count that boundary twice.
         let host_action = self.frames.last().is_some_and(|f| {
-            (matches!(f.function, FrameKind::Native(CONT_HOST_CALL))
+            (matches!(f.function(), FrameKind::Native(CONT_HOST_CALL))
                 && f.pc == 0
                 && f.wanted != FRAME_OPEN)
-                || (matches!(f.function, FrameKind::Native(CONT_CONCAT))
+                || (matches!(f.function(), FrameKind::Native(CONT_CONCAT))
                     && self.frames.iter().rev().nth(1).is_some_and(|parent| {
-                        matches!(parent.function, FrameKind::Native(CONT_HOST_CONCAT))
+                        matches!(parent.function(), FrameKind::Native(CONT_HOST_CONCAT))
                     }))
         });
         let base = self.registers.len();
@@ -215,7 +254,7 @@ impl Vm {
         self.reserve_frames(1)?;
         self.registers.push(function);
         self.registers.extend_from_slice(args);
-        self.push_record(Frame {
+        self.push_record(frame! {
             function: FrameKind::Native(if host_action {
                 CONT_HOST_META
             } else {
@@ -243,7 +282,7 @@ impl Vm {
     }
     pub(super) fn protected_failure(&mut self, index: usize, value: Value) {
         let frame = self.frames[index];
-        let kind = self.body_kind(index, frame.function);
+        let kind = self.body_kind(index, frame.function());
         self.set_thread_native_bias(self.thread, frame.c_level_bias);
         self.close_upvalues(frame.base);
         self.discard_finalizers(index + 1);
@@ -256,7 +295,7 @@ impl Vm {
         } else {
             frame.base
         };
-        if matches!(frame.function, FrameKind::Native(CONT_HOST_LOAD)) {
+        if matches!(frame.function(), FrameKind::Native(CONT_HOST_LOAD)) {
             self.resize_registers(frame.base);
         } else {
             self.truncate_registers(base);
@@ -271,7 +310,7 @@ impl Vm {
         if matches!(kind, FrameKind::Native(LOAD_READER)) {
             self.frames[index].vararg_count = 5;
         }
-        if matches!(frame.function, FrameKind::Native(CONT_HOST_PCALL)) {
+        if matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL)) {
             self.frames[index].vararg_count = 0;
         }
         self.trim_loads();
@@ -286,6 +325,30 @@ impl Vm {
     fn protection_active(&self, index: usize) -> bool {
         self.thread_protection_active(self.thread, index)
     }
+    fn inherited_load_protection(&self, loader: usize) -> Option<usize> {
+        // A host call outside the unwind floor can still supply the error
+        // function. Handler-free protection stops inheritance.
+        (0..loader).rfind(|&i| {
+            self.protection_active(i)
+                && (!loads::protected(self.body_kind(i, self.frames[i].function()))
+                    || self.frames[i].pc == 3)
+        })
+    }
+    fn has_error_handler(frame: Frame) -> bool {
+        matches!(frame.function(), FrameKind::Native(XPCALL))
+            || (matches!(frame.function(), FrameKind::Native(CONT_HOST_PCALL)) && frame.argc() != 0)
+            || (matches!(frame.function(), FrameKind::Native(CONT_STANDALONE)) && frame.pc != 7)
+    }
+    fn protected_error_handler(&self, index: usize) -> bool {
+        Self::has_error_handler(frame! {
+            function: self.body_kind(index, self.frames[index].function()),
+            ..self.frames[index]
+        })
+    }
+    pub(super) fn load_has_inherited_error_handler(&self, loader: usize) -> bool {
+        self.inherited_load_protection(loader)
+            .is_some_and(|index| self.protected_error_handler(index))
+    }
     fn thread_protection_active(&self, thread: ThreadId, index: usize) -> bool {
         let frames = if thread == self.thread {
             &self.frames
@@ -297,16 +360,17 @@ impl Vm {
         // with a protection scope that has finished executing.
         if frames
             .get(index + 1)
-            .is_some_and(|next| matches!(next.function, FrameKind::Native(CONT_RETURN)))
+            .is_some_and(|next| matches!(next.function(), FrameKind::Native(CONT_RETURN)))
         {
             return false;
         }
         let mut frame = frames[index];
-        frame.function = self
-            .body_code(thread, index)
-            .map_or(frame.function, FrameKind::Native);
+        frame.set_function(
+            self.body_code(thread, index)
+                .map_or(frame.function(), FrameKind::Native),
+        );
         (matches!(
-            frame.function,
+            frame.function(),
             FrameKind::Native(
                 PCALL
                     | XPCALL
@@ -316,7 +380,7 @@ impl Vm {
                     | debug::CONSOLE
             )
         ) && matches!(frame.pc, 1 | 3 | 7))
-            || (loads::protected(frame.function) && matches!(frame.pc, 1 | 3))
+            || (loads::protected(frame.function()) && matches!(frame.pc, 1 | 3))
     }
     pub(super) fn catch_error_from(
         &mut self,
@@ -337,7 +401,7 @@ impl Vm {
                 return Ok(false);
             };
             let mut frame = self.frames[index];
-            frame.function = self.body_kind(index, frame.function);
+            frame.set_function(self.body_kind(index, frame.function()));
             let value = match self.error_value(error, 1) {
                 Ok(value) => value,
                 Err(error) => {
@@ -354,7 +418,7 @@ impl Vm {
                 }
                 self.protected_failure(index, value);
                 if matches!(
-                    frame.function,
+                    frame.function(),
                     FrameKind::Native(CONT_HOST_PCALL | CONT_HOST_LOAD)
                 ) {
                     self.frames[index].pc = if error.kind() == ErrorKind::Memory {
@@ -368,40 +432,22 @@ impl Vm {
             // lua_load protects the parser while retaining the current error
             // function. An enclosing xpcall transforms reader runtime errors even
             // though the loader subsequently returns nil plus that transformed value.
-            let inherited = if loads::protected(frame.function) {
-                // An unprotected host call keeps its Rust boundary outside
-                // this search's unwind floor, but lua_load still inherits the
-                // enclosing error function. A protected host boundary stops
-                // inheritance just like any other handler-free protection.
-                (0..index).rfind(|&i| {
-                    self.protection_active(i)
-                        && (!loads::protected(self.body_kind(i, self.frames[i].function))
-                            || self.frames[i].pc == 3)
-                })
+            let inherited = if loads::protected(frame.function()) {
+                self.inherited_load_protection(index)
             } else {
                 None
             };
-            let has_handler = |f: Frame| {
-                matches!(f.function, FrameKind::Native(XPCALL))
-                    || (matches!(f.function, FrameKind::Native(CONT_HOST_PCALL)) && f.argc() != 0)
-                    || (matches!(f.function, FrameKind::Native(CONT_STANDALONE)) && f.pc != 7)
-            };
-            let handler_index = if has_handler(frame) {
+            let handler_index = if Self::has_error_handler(frame) {
                 Some(index)
             } else {
-                inherited.filter(|&i| {
-                    has_handler(Frame {
-                        function: self.body_kind(i, self.frames[i].function),
-                        ..self.frames[i]
-                    })
-                })
+                inherited.filter(|&i| self.protected_error_handler(i))
             };
             if let Some(handler_index) = handler_index {
                 self.frames[index].pc = 3;
                 let handler_frame = self.frames[handler_index];
                 let handler = self
                     .registers
-                    .get(match handler_frame.function {
+                    .get(match handler_frame.function() {
                         FrameKind::Native(CONT_STANDALONE) => handler_frame.base,
                         FrameKind::Native(CONT_HOST_PCALL) => handler_frame.vararg_start,
                         _ => handler_frame.vararg_start + 1,
@@ -413,7 +459,7 @@ impl Vm {
                     // Preserve faulting frames until the error handler has returned.
                     let base = self.registers.len();
                     self.registers.extend_from_slice(&[handler, value]);
-                    self.push_record(Frame {
+                    self.push_record(frame! {
                         function: FrameKind::Native(CONT_HANDLER),
                         pc: 1,
                         base,
@@ -439,7 +485,7 @@ impl Vm {
                 }
             }
             let handler_failed = frame.pc() == 3
-                || has_handler(frame)
+                || Self::has_error_handler(frame)
                 || handler_index.is_some()
                 || inherited.is_some_and(|i| self.frames[i].pc == 3);
             let value = if handler_failed {
@@ -450,7 +496,7 @@ impl Vm {
             self.protected_failure(index, value);
             if handler_failed
                 && matches!(
-                    frame.function,
+                    frame.function(),
                     FrameKind::Native(CONT_HOST_PCALL | CONT_HOST_LOAD)
                 )
             {
@@ -662,8 +708,7 @@ impl Vm {
             let Value::String(id) = value else {
                 unreachable!("print string conversion");
             };
-            let bytes = &self.strings.bytes[slot_index(id.0)];
-            let bytes = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
+            let bytes = io::c_bytes(&self.strings.bytes[slot_index(id.0)]);
             if let Some(output) = &mut self.output {
                 if completed != 0 {
                     output.try_push(b'\t')?;
@@ -706,7 +751,7 @@ impl Vm {
             if self.active_native == Some(index) || self.builtin_visible_owner() == Some(index) {
                 continue;
             }
-            if matches!(frame.function,FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
+            if matches!(frame.function(),FrameKind::Native(id) if (CONT_RAW..strings::ITERATOR_FIRST).contains(&id))
             {
                 continue;
             }
@@ -732,7 +777,7 @@ impl Vm {
             return Ok(FrameKind::Lua(id));
         }
         self.stack_frame(level)
-            .map(|index| index.map_or(FrameKind::Native(GET_ENV), |i| self.frames[i].function))
+            .map(|index| index.map_or(FrameKind::Native(GET_ENV), |i| self.frames[i].function()))
     }
     pub(super) fn try_located_error(&mut self, value: Value, level: isize) -> Result<Value, Error> {
         use crate::memory::fallible::{self, VecExt};
@@ -743,14 +788,18 @@ impl Vm {
             return Ok(value);
         };
         let frame = self.frames[index];
-        let FrameKind::Lua(function) = frame.function else {
+        let FrameKind::Lua(function) = frame.function() else {
             return Ok(value);
         };
         let closure = &self.functions[slot_index(function.0)];
         let program = &self.programs[closure.program].data;
         let prototype = &program.prototypes[closure.prototype];
-        let line =
-            prototype.debug_line(frame.pc().saturating_sub(1).min(prototype.lines.len() - 1));
+        let line = prototype.debug_line(
+            frame
+                .pc()
+                .saturating_sub(1)
+                .min(prototype.metadata().len() - 1),
+        );
         let mut chunk = [0; 60];
         let used = crate::bytecode::chunk_id_into(program.source(prototype), &mut chunk);
         let build = || -> Result<Vec<u8>, Error> {
@@ -778,14 +827,18 @@ impl Vm {
             return Vec::new();
         };
         let frame = self.frames[index];
-        let FrameKind::Lua(function) = frame.function else {
+        let FrameKind::Lua(function) = frame.function() else {
             return Vec::new();
         };
         let closure = &self.functions[slot_index(function.0)];
         let program = &self.programs[closure.program].data;
         let prototype = &program.prototypes[closure.prototype];
-        let line =
-            prototype.debug_line(frame.pc().saturating_sub(1).min(prototype.lines.len() - 1));
+        let line = prototype.debug_line(
+            frame
+                .pc()
+                .saturating_sub(1)
+                .min(prototype.metadata().len() - 1),
+        );
         if line == 0 {
             return Vec::new();
         }
@@ -941,15 +994,8 @@ impl Vm {
                 }
                 let n = self.integer_argument(base, count, 0, None)? as i32;
                 let available = count.saturating_sub(1);
-                let start = if n < 0 {
-                    available as i64 + i64::from(n)
-                } else {
-                    i64::from(n) - 1
-                };
-                if start < 0 {
-                    return Err(self.argument_error(0, b"index out of range"));
-                }
-                let start = (start as usize).min(available);
+                let start = select_start(n, available)
+                    .ok_or_else(|| self.argument_error(0, b"index out of range"))?;
                 self.registers
                     .copy_within(base + 2 + start..base + 2 + available, base);
                 return Ok(available - start);
@@ -976,9 +1022,14 @@ impl Vm {
                 let results = results as usize;
                 self.resize_registers(self.registers.len().max(base + results));
                 let table = &self.tables[slot_index(id.0)];
-                for i in 0..results {
-                    let v = table.get(Value::Number((i64::from(start) + i as i64) as f64));
-                    self.registers[base + i] = v;
+                let destination = &mut self.registers[base..base + results];
+                let start = i64::from(start);
+                if let Some(values) = table.array_slice(start, i64::from(end)) {
+                    destination.copy_from_slice(values);
+                } else {
+                    for (offset, value) in destination.iter_mut().enumerate() {
+                        *value = table.get_integer(start + offset as i64);
+                    }
                 }
                 return Ok(results);
             }
@@ -1117,52 +1168,21 @@ impl Vm {
                 };
                 let binary = self.strings.bytes[slot_index(source.0)].first() == Some(&27);
                 let depth = usize::from(self.native_calls_for(self.thread, self.frames.len()));
-                // Compilation is synchronous and cannot reenter Lua. Borrowing
-                // these rooted strings avoids unbudgeted copies of the source.
-                let compiled = crate::memory::compilation::Workspace::new(self.registers.memory())
-                    .and_then(|workspace| {
-                        workspace.run(|| {
-                            loads::compile(
-                                &self.strings.bytes[slot_index(source.0)],
-                                &self.strings.bytes[slot_index(name.0)],
-                                depth,
-                                &mut self.compile_spare,
-                            )
-                        })
-                    });
-                let compiled = compiled.and_then(|program| self.load_fresh(&program));
-                match compiled {
-                    Ok(function) => Value::Function(function),
-                    Err(error) => {
-                        let value = if error.kind() == ErrorKind::Memory {
-                            Value::String(self.memory_error)
-                        } else {
-                            let message = loads::message(
-                                &self.strings.bytes[slot_index(name.0)],
-                                &error,
-                                binary,
-                            )?;
-                            self.try_intern(&message)?
-                        };
-                        self.reserve_registers(base + 2)?;
-                        self.resize_registers(self.registers.len().max(base + 2));
-                        self.registers[base] = Value::Nil;
-                        self.registers[base + 1] = value;
-                        return Ok(2);
-                    }
+                let (value, failure) = self.load_string_result(source, name, depth, binary)?;
+                if let Some(failure) = failure {
+                    self.reserve_registers(base + 2)?;
+                    self.resize_registers(self.registers.len().max(base + 2));
+                    self.registers[base] = value;
+                    self.registers[base + 1] = failure;
+                    return Ok(2);
                 }
+                value
             }
             GET_META | DEBUG_GET_META => {
                 if count == 0 {
                     return Err(self.argument_error(0, b"value expected"));
                 }
-                let target = arg(self, 0);
-                let protected = self.metafield(target, Meta::Protected);
-                if id == GET_META && protected != Value::Nil {
-                    protected
-                } else {
-                    self.metatable(target).map_or(Value::Nil, Value::Table)
-                }
+                self.metatable_result(arg(self, 0), id == GET_META)
             }
             SET_META | DEBUG_SET_META => {
                 if id == SET_META {
@@ -1212,20 +1232,140 @@ pub(super) fn try_format_number(n: f64) -> Result<Vec<u8>, Error> {
     number_text(n).try_into_localized()
 }
 
-// Binary64 %.14g needs at most 22 ASCII bytes, including sign/exponent.
+// Binary64 %.14g and the intermediate {:.13e} both fit in 24 ASCII bytes,
+// including the sign, decimal point and exponent.
 pub(super) struct NumberText {
-    bytes: [u8; 64],
+    bytes: [u8; 24],
     len: usize,
 }
 impl NumberText {
+    const DIGIT_PAIRS: [[u8; 2]; 100] = {
+        let mut pairs = [[0; 2]; 100];
+        let mut i = 0;
+        while i < pairs.len() {
+            pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+            i += 1;
+        }
+        pairs
+    };
+
     fn new() -> Self {
         Self {
-            bytes: [0; 64],
+            bytes: [0; 24],
             len: 0,
         }
     }
     pub(super) fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+    pub(super) fn short_integer(value: f64) -> Option<Self> {
+        let magnitude = value.abs();
+        if magnitude < 100_000_000_000_000.0 {
+            let whole = magnitude as i64;
+            if whole as f64 == magnitude {
+                let mut text = Self::new();
+                text.integer_digits(whole as u64, value.is_sign_negative());
+                return Some(text);
+            }
+        }
+        None
+    }
+
+    fn short_exact(&mut self, value: f64) -> bool {
+        let magnitude = value.abs();
+        debug_assert!(magnitude.is_finite());
+        if magnitude >= 100_000_000_000_000.0 {
+            return false;
+        }
+        let whole = magnitude as i64;
+        let fraction = magnitude - whole as f64;
+        // A half integer needs one more significant digit than its integer
+        // part. Once that exceeds %.14g precision it must round normally.
+        if fraction != 0.0 && (fraction != 0.5 || whole >= 10_000_000_000_000) {
+            return false;
+        }
+        self.integer_digits(whole as u64, value.is_sign_negative());
+        if fraction == 0.5 {
+            self.bytes[self.len..self.len + 2].copy_from_slice(b".5");
+            self.len += 2;
+        }
+        true
+    }
+
+    fn integer_digits(&mut self, magnitude: u64, negative: bool) {
+        let sign = usize::from(negative);
+        self.bytes[0] = b'-';
+        if magnitude < 100_000_000 {
+            self.len = sign + Self::write_small_integer(magnitude as u32, &mut self.bytes[sign..]);
+            return;
+        }
+        self.len = sign + magnitude.ilog10() as usize + 1;
+        Self::write_digits(magnitude, &mut self.bytes[sign..self.len]);
+    }
+
+    fn write_small_integer(mut magnitude: u32, target: &mut [u8]) -> usize {
+        // Emit the leading group without padding, then write any trailing
+        // four digits as two fixed-width pairs.
+        let trailing = magnitude % 10_000;
+        let split = magnitude >= 10_000;
+        if split {
+            magnitude /= 10_000;
+        }
+        let mut len = if magnitude >= 100 {
+            let leading = (magnitude / 100) as usize;
+            let digits = if leading >= 10 {
+                target[..2].copy_from_slice(&Self::DIGIT_PAIRS[leading]);
+                2
+            } else {
+                target[0] = b'0' + leading as u8;
+                1
+            };
+            target[digits..digits + 2]
+                .copy_from_slice(&Self::DIGIT_PAIRS[(magnitude % 100) as usize]);
+            digits + 2
+        } else if magnitude >= 10 {
+            target[..2].copy_from_slice(&Self::DIGIT_PAIRS[magnitude as usize]);
+            2
+        } else {
+            target[0] = b'0' + magnitude as u8;
+            1
+        };
+        if split {
+            target[len..len + 2].copy_from_slice(&Self::DIGIT_PAIRS[(trailing / 100) as usize]);
+            target[len + 2..len + 4].copy_from_slice(&Self::DIGIT_PAIRS[(trailing % 100) as usize]);
+            len += 4;
+        }
+        len
+    }
+
+    fn fractional(&mut self, scaled: u64, width: usize, negative: bool) {
+        let sign = usize::from(negative);
+        let digits = (scaled.ilog10() as usize + 1).max(width + 1);
+        let end = sign + digits;
+        let point = end - width;
+        self.bytes[0] = b'-';
+        Self::write_digits(scaled, &mut self.bytes[sign..end]);
+        self.bytes.copy_within(point..end, point + 1);
+        self.bytes[point] = b'.';
+        self.len = end + 1;
+        while self.bytes[self.len - 1] == b'0' {
+            self.len -= 1;
+        }
+        if self.len == point + 1 {
+            self.len = point;
+        }
+    }
+
+    /// Write a zero-padded decimal integer into a slice of its final width.
+    fn write_digits(mut magnitude: u64, target: &mut [u8]) {
+        let (first, pairs) = target.as_rchunks_mut::<2>();
+        for pair in pairs.iter_mut().rev() {
+            *pair = Self::DIGIT_PAIRS[(magnitude % 100) as usize];
+            magnitude /= 100;
+        }
+        if let [digit] = first {
+            *digit = b'0' + magnitude as u8;
+        }
     }
     pub(super) fn try_into_localized(self) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
@@ -1250,33 +1390,48 @@ impl std::fmt::Write for NumberText {
     }
 }
 
-fn short_decimal(n: f64) -> Option<(u64, u64, usize)> {
+/// Round numbers in the fixed-notation range to fourteen decimal digits.
+fn rounded_fixed_decimal(n: f64) -> Option<(u64, usize)> {
     let magnitude = n.abs();
-    if magnitude < 0.0001 {
+    const LIMIT: u64 = 100_000_000_000_000;
+    if !(0.0001..LIMIT as f64).contains(&magnitude) {
         return None;
     }
-    // Below 1e14 the product's rounding error is smaller than half a unit
-    // at fourteen significant digits. An integral product therefore identifies
-    // the same short decimal as the general conversion, including 0.29-like
-    // inputs that require trimming an extra trailing zero after multiplication.
-    for (factor, width) in [
-        (10u64, 1usize),
-        (100, 2),
-        (1000, 3),
-        (10000, 4),
-        (100000, 5),
-        (1000000, 6),
-    ] {
-        let value = magnitude * factor as f64;
-        if value >= 100_000_000_000_000.0 {
-            break;
+    const DECADES: [f64; 19] = [
+        1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+        1e13, 1e14,
+    ];
+    const POWERS_OF_FIVE: [u64; 18] = {
+        let mut powers = [1; 18];
+        let mut i = 1;
+        while i < powers.len() {
+            powers[i] = 5 * powers[i - 1];
+            i += 1;
         }
-        let integer = value as u64;
-        if value == integer as f64 {
-            return Some((integer, factor, width));
-        }
+        powers
+    };
+    let bits = magnitude.to_bits();
+    let binary_exponent = (bits >> 52) as i32 - 1023;
+    // 1233/4096 approximates log10(2). Over this exponent range the
+    // estimate is exact for powers of two; one comparison handles the
+    // rest of the binade.
+    let estimate = (binary_exponent * 1233) >> 12;
+    let decimal_exponent = estimate + i32::from(magnitude >= DECADES[(estimate + 5) as usize]);
+    let places = (13 - decimal_exponent) as usize;
+
+    // Multiply the binary significand by 10^places without floating-point
+    // error. Its power of two becomes a right shift, leaving the exact bits
+    // needed for rounding. Halfway results round to an even integer.
+    let significand = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let scaled = u128::from(significand) * u128::from(POWERS_OF_FIVE[places]);
+    let shift = 52 - binary_exponent - places as i32;
+    let parity = (scaled >> shift) & 1;
+    let adjustment = ((1u128 << (shift - 1)) - 1) + parity;
+    let rounded = ((scaled + adjustment) >> shift) as u64;
+    if places == 0 && rounded == LIMIT {
+        return None;
     }
-    None
+    Some((rounded, places))
 }
 
 pub(super) fn number_text(n: f64) -> NumberText {
@@ -1296,25 +1451,10 @@ pub(super) fn number_text(n: f64) -> NumberText {
         } else {
             output.write_str("inf").unwrap();
         }
-    } else if n.abs() < 100_000_000_000_000.0 && n.fract() == 0.0 {
-        // Integers with at most fourteen digits need no decimal rounding.
-        // Keep the sign of zero, which an integer cast would discard.
-        if n == 0.0 && n.is_sign_negative() {
-            output.write_str("-0").unwrap();
-        } else {
-            write!(output, "{}", n as i64).unwrap();
-        }
-    } else if let Some((scaled, factor, width)) = short_decimal(n) {
-        if n.is_sign_negative() {
-            output.write_str("-").unwrap();
-        }
-        write!(output, "{}.{:0width$}", scaled / factor, scaled % factor).unwrap();
-        while output.bytes[output.len - 1] == b'0' {
-            output.len -= 1;
-        }
-        if output.bytes[output.len - 1] == b'.' {
-            output.len -= 1;
-        }
+    } else if output.short_exact(n) {
+        return output;
+    } else if let Some((rounded, places)) = rounded_fixed_decimal(n) {
+        output.fractional(rounded, places, n.is_sign_negative());
     } else {
         let mut scientific = NumberText::new();
         write!(scientific, "{n:.13e}").unwrap();

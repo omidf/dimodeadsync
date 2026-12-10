@@ -90,6 +90,31 @@ fn approach_attack_flags(
     }
 }
 
+// PlayerOptions::Approach owns Tilt and Skew independently, even when a
+// perspective alias writes both. An absent override starts at the profile.
+fn approach_perspective_overrides(
+    current: &mut PerspectiveOverrides,
+    target: PerspectiveOverrides,
+    speed: PerspectiveOverrides,
+    base: PerspectiveEffects,
+    clear_all: bool,
+    delta: f32,
+) {
+    for (current, target, speed, base) in [
+        (&mut current.tilt, target.tilt, speed.tilt, base.tilt),
+        (&mut current.skew, target.skew, speed.skew, base.skew),
+    ] {
+        approach_attack_value(
+            current,
+            target.or(clear_all.then_some(0.0)),
+            base,
+            speed.or(clear_all.then_some(1.0)),
+            delta,
+            1.0,
+        );
+    }
+}
+
 pub const RANDOM_ATTACK_RUN_TIME_SECONDS: f32 = 6.0;
 pub const RANDOM_ATTACK_OVERLAP_SECONDS: f32 = 0.5;
 pub const RANDOM_ATTACK_START_SECONDS_INIT: f32 = -1.0;
@@ -217,7 +242,7 @@ fn find_attack_time(raw: &[u8], start: usize) -> Option<usize> {
 #[inline(never)]
 fn find_attack_time_long(raw: &[u8]) -> Option<usize> {
     let mut previous = raw[0].eq_ignore_ascii_case(&b't').then_some(0);
-    for relative in memchr::memchr2_iter(b'T', b't', &raw[1..raw.len() - 4]) {
+    for relative in deadlib_text::bytes::matches2(b'T', b't', &raw[1..raw.len() - 4]) {
         let offset = relative + 1;
         if raw[offset + 1..offset + 5].eq_ignore_ascii_case(b"IME=") {
             return Some(offset);
@@ -479,10 +504,11 @@ pub struct ParsedAttackMods {
     pub appearance: AppearanceOverrides,
     pub appearance_speed: AppearanceOverrides,
     pub visibility: VisibilityOverrides,
-    pub dark_col_speed: [Option<f32>; MAX_COLS],
+    pub visibility_speed: VisibilityOverrides,
     pub scroll: ScrollOverrides,
     pub scroll_approach_speed: ScrollOverrides,
     pub perspective: PerspectiveOverrides,
+    pub perspective_speed: PerspectiveOverrides,
     pub scroll_speed: Option<ScrollSpeedSetting>,
     pub mini_percent: Option<f32>,
     pub mini_speed: Option<f32>,
@@ -506,10 +532,11 @@ impl Default for ParsedAttackMods {
             appearance: AppearanceOverrides::default(),
             appearance_speed: AppearanceOverrides::default(),
             visibility: VisibilityOverrides::default(),
-            dark_col_speed: [None; MAX_COLS],
+            visibility_speed: VisibilityOverrides::default(),
             scroll: ScrollOverrides::default(),
             scroll_approach_speed: ScrollOverrides::default(),
             perspective: PerspectiveOverrides::default(),
+            perspective_speed: PerspectiveOverrides::default(),
             scroll_speed: None,
             mini_percent: None,
             mini_speed: None,
@@ -582,8 +609,27 @@ pub fn begin_outro_attack_visual_clear(
     outro_attack_visual[..player_count].copy_from_slice(&active_attack_visual[..player_count]);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttackMaskClock {
+    /// PlayerState updates before ScreenGameplay samples the next music position.
+    NativePlayerState,
+    /// Compiled Lua writes are evaluated at this frame's visible song position.
+    LuaScreen,
+}
+
+impl AttackMaskClock {
+    #[inline(always)]
+    const fn sample(self, now: f32, native_attack_second: f32) -> f32 {
+        match self {
+            Self::NativePlayerState => native_attack_second,
+            Self::LuaScreen => now,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AttackMaskWindow {
+    pub clock: AttackMaskClock,
     pub start_second: f32,
     pub end_second: f32,
     pub sustain_end_second: f32,
@@ -600,10 +646,11 @@ pub struct AttackMaskWindow {
     pub appearance: AppearanceOverrides,
     pub appearance_speed: AppearanceOverrides,
     pub visibility: VisibilityOverrides,
-    pub dark_col_speed: [Option<f32>; MAX_COLS],
+    pub visibility_speed: VisibilityOverrides,
     pub scroll: ScrollOverrides,
     pub scroll_approach_speed: ScrollOverrides,
     pub perspective: PerspectiveOverrides,
+    pub perspective_speed: PerspectiveOverrides,
     pub scroll_speed: Option<ScrollSpeedSetting>,
     pub mini_percent: Option<f32>,
     pub mini_mode: MiniAttackMode,
@@ -624,6 +671,7 @@ pub fn build_song_lua_constant_attack_mask_window(
         return None;
     }
     Some(AttackMaskWindow {
+        clock: AttackMaskClock::LuaScreen,
         start_second,
         end_second,
         sustain_end_second: f32::MAX,
@@ -640,10 +688,11 @@ pub fn build_song_lua_constant_attack_mask_window(
         appearance: mods.appearance,
         appearance_speed: mods.appearance_speed,
         visibility: mods.visibility,
-        dark_col_speed: mods.dark_col_speed,
+        visibility_speed: mods.visibility_speed,
         scroll: mods.scroll,
         scroll_approach_speed: mods.scroll_approach_speed,
         perspective: mods.perspective,
+        perspective_speed: mods.perspective_speed,
         scroll_speed: mods.scroll_speed,
         mini_percent: mods.mini_percent,
         // PlayerOptions::Mini and FromString assign the Song value. The
@@ -660,6 +709,7 @@ pub fn build_course_modifier_mask_window(modifiers: &str) -> Option<AttackMaskWi
         return None;
     }
     Some(AttackMaskWindow {
+        clock: AttackMaskClock::NativePlayerState,
         start_second: f32::MIN,
         end_second: f32::MAX,
         sustain_end_second: f32::MAX,
@@ -676,10 +726,11 @@ pub fn build_course_modifier_mask_window(modifiers: &str) -> Option<AttackMaskWi
         appearance: mods.appearance,
         appearance_speed: mods.appearance_speed,
         visibility: mods.visibility,
-        dark_col_speed: mods.dark_col_speed,
+        visibility_speed: mods.visibility_speed,
         scroll: mods.scroll,
         scroll_approach_speed: mods.scroll_approach_speed,
         perspective: mods.perspective,
+        perspective_speed: mods.perspective_speed,
         scroll_speed: mods.scroll_speed,
         mini_percent: mods.mini_percent,
         mini_mode: MiniAttackMode::Absolute,
@@ -767,6 +818,8 @@ pub enum SongLuaEaseMaskTarget {
     VisualConfusionOffset,
     VisualConfusionXOffset,
     VisualConfusionOffsetColumn(usize),
+    VisualConfusionXOffsetColumn(usize),
+    VisualConfusionYOffsetColumn(usize),
     VisualFlip,
     VisualInvert,
     VisualTornado,
@@ -946,10 +999,12 @@ pub enum SongLuaColumnTransformTarget {
     PositionSubtractBeat,
 }
 
-/// Immutable solved spline, produced at song load, never solved during play.
+/// Immutable snapshot of an enabled column handler.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongLuaSplineData {
-    pub coefficients: std::sync::Arc<[[[f32; 4]; 3]]>,
+    /// Position mode replaces ArrowEffects. Offset mode adds to it.
+    pub absolute: bool,
+    pub coefficients: SongLuaSplineCoefficients,
     pub constant: bool,
     pub looping: bool,
     pub beats_per_t: f32,
@@ -968,9 +1023,7 @@ pub fn solve_song_lua_spline(points: &[[f32; 3]]) -> Vec<[[f32; 4]; 3]> {
 #[derive(Default)]
 pub struct SongLuaSplineSolver {
     coefficients: Vec<[[f32; 4]; 3]>,
-    diagonals: Vec<f32>,
-    multiples: Vec<f32>,
-    right_column: Vec<f32>,
+    factors: SplineFactors,
 }
 
 impl SongLuaSplineSolver {
@@ -979,19 +1032,80 @@ impl SongLuaSplineSolver {
     }
 
     pub fn solve_with_loop(&mut self, points: &[[f32; 3]], looping: bool) -> &[[[f32; 4]; 3]] {
-        solve_song_lua_spline_into(points, &mut self.coefficients, &mut self.diagonals,
-            looping, &mut self.multiples, &mut self.right_column);
+        solve_song_lua_spline_into(points, &mut self.coefficients, looping, &mut self.factors);
         &self.coefficients
+    }
+}
+
+#[derive(Default)]
+struct SplineFactors {
+    shape: Option<(usize, bool)>,
+    diagonals: Vec<f32>,
+    multiples: Vec<f32>,
+    right_column: Vec<f32>,
+}
+
+impl SplineFactors {
+    fn prepare(&mut self, size: usize, looping: bool) {
+        let shape = (size, looping);
+        if self.shape == Some(shape) {
+            return;
+        }
+        self.shape = Some(shape);
+        let Self {
+            diagonals,
+            multiples,
+            right_column,
+            ..
+        } = self;
+        diagonals.clear();
+        diagonals.resize(size, 4.0);
+        if !looping {
+            diagonals[0] = 2.0;
+            diagonals[size - 1] = 2.0;
+            multiples.clear();
+            multiples.reserve(size);
+            for i in 0..size - 1 {
+                let reciprocal = 1.0 / diagonals[i];
+                diagonals[i + 1] -= reciprocal;
+                multiples.push(reciprocal);
+            }
+            multiples.push(1.0 / diagonals[size - 1]);
+            return;
+        }
+        // CubicSpline.cpp's cyclic elimination, preserving its float order.
+        right_column.clear();
+        right_column.resize(size - 1, 0.0);
+        right_column[0] = 1.0;
+        right_column[size - 2] = 1.0;
+        multiples.clear();
+        multiples.reserve(3 * size - 3);
+        for i in 0..size - 2 {
+            let reciprocal = 1.0 / diagonals[i];
+            diagonals[i + 1] -= reciprocal;
+            right_column[i + 1] -= right_column[i] * reciprocal;
+            multiples.push(reciprocal);
+        }
+        let reciprocal = 1.0 / diagonals[size - 2];
+        diagonals[size - 1] -= right_column[size - 2] * reciprocal;
+        multiples.push(reciprocal);
+        for i in (1..size - 1).rev() {
+            let reciprocal = 1.0 / diagonals[i];
+            right_column[i - 1] -= right_column[i] * reciprocal;
+            multiples.push(reciprocal);
+        }
+        let reciprocal = 1.0 / diagonals[0];
+        right_column[0] -= right_column[1] * reciprocal;
+        multiples.push(reciprocal);
+        multiples.extend(right_column.iter().map(|value| value / diagonals[size - 1]));
     }
 }
 
 fn solve_song_lua_spline_into(
     points: &[[f32; 3]],
     out: &mut Vec<[[f32; 4]; 3]>,
-    diagonals: &mut Vec<f32>,
     looping: bool,
-    multiples: &mut Vec<f32>,
-    right_column: &mut Vec<f32>,
+    factors: &mut SplineFactors,
 ) {
     let size = points.len();
     out.clear();
@@ -1020,42 +1134,20 @@ fn solve_song_lua_spline_into(
     if !active.iter().any(|&axis| axis) {
         return;
     }
-    // The three axes share the same tridiagonal matrix. Factor it once,
-    // keeping each axis's slopes in its already allocated output coefficient.
-    diagonals.clear();
-    diagonals.reserve_exact(size);
-    diagonals.resize(size, 4.0);
+    // The tridiagonal matrix depends on size and loop mode alone.
+    factors.prepare(size, looping);
+    let SplineFactors {
+        diagonals,
+        multiples,
+        ..
+    } = factors;
     if looping {
-        // CubicSpline.cpp's cyclic elimination, preserving its float order.
-        right_column.clear();
-        right_column.resize(size - 1, 0.0);
-        right_column[0] = 1.0;
-        right_column[size - 2] = 1.0;
-        multiples.clear();
-        multiples.reserve(3 * size - 3);
-        for i in 0..size - 2 {
-            let reciprocal = 1.0 / diagonals[i];
-            diagonals[i + 1] -= reciprocal;
-            right_column[i + 1] -= right_column[i] * reciprocal;
-            multiples.push(reciprocal);
-        }
-        let reciprocal = 1.0 / diagonals[size - 2];
-        diagonals[size - 1] -= right_column[size - 2] * reciprocal;
-        multiples.push(reciprocal);
-        for i in (1..size - 1).rev() {
-            let reciprocal = 1.0 / diagonals[i];
-            right_column[i - 1] -= right_column[i] * reciprocal;
-            multiples.push(reciprocal);
-        }
-        let reciprocal = 1.0 / diagonals[0];
-        right_column[0] -= right_column[1] * reciprocal;
-        multiples.push(reciprocal);
-        multiples.extend(right_column.iter().map(|value| value / diagonals[size - 1]));
         for axis in 0..3 {
             if !active[axis] { continue; }
             for i in 0..size {
-                out[i][axis][1] = 3.0 * (points[(i + 1) % size][axis]
-                    - points[(i + size - 1) % size][axis]);
+                let next = if i + 1 == size { 0 } else { i + 1 };
+                let prior = if i == 0 { size - 1 } else { i - 1 };
+                out[i][axis][1] = 3.0 * (points[next][axis] - points[prior][axis]);
             }
             for i in 0..size - 1 {
                 out[i + 1][axis][1] -= out[i][axis][1] * multiples[i];
@@ -1075,7 +1167,7 @@ fn solve_song_lua_spline_into(
                 out[i][axis][1] /= diagonals[i];
             }
             for i in 0..size {
-                let next = (i + 1) % size;
+                let next = if i + 1 == size { 0 } else { i + 1 };
                 let diff = points[next][axis] - points[i][axis];
                 let slope = out[i][axis][1];
                 let next_slope = out[next][axis][1];
@@ -1088,8 +1180,6 @@ fn solve_song_lua_spline_into(
         }
         return;
     }
-    diagonals[0] = 2.0;
-    diagonals[size - 1] = 2.0;
     if active.iter().filter(|&&axis| axis).count() == 1 {
         let axis = active.iter().position(|&axis| axis).unwrap();
         // A single varying axis needs no inner axis loop. Keep its original
@@ -1100,18 +1190,17 @@ fn solve_song_lua_spline_into(
         }
         out[size - 1][axis][1] = 3.0 * (points[size - 1][axis] - points[size - 2][axis]);
         for i in 0..size - 1 {
-            let multiple = 1.0 / diagonals[i];
-            diagonals[i + 1] -= multiple;
+            let multiple = multiples[i];
             out[i + 1][axis][1] -= out[i][axis][1] * multiple;
         }
         for i in (1..size).rev() {
-            out[i - 1][axis][1] -= out[i][axis][1] * (1.0 / diagonals[i]);
+            out[i - 1][axis][1] -= out[i][axis][1] * multiples[i];
         }
         for i in 0..size {
             out[i][axis][1] /= diagonals[i];
         }
         for i in 0..size {
-            let next = (i + 1) % size;
+            let next = if i + 1 == size { 0 } else { i + 1 };
             let diff = points[next][axis] - points[i][axis];
             let slope = out[i][axis][1];
             let next_slope = out[next][axis][1];
@@ -1131,8 +1220,7 @@ fn solve_song_lua_spline_into(
         out[size - 1][axis][1] = 3.0 * (points[size - 1][axis] - points[size - 2][axis]);
     }
     for i in 0..size - 1 {
-        let multiple = 1.0 / diagonals[i];
-        diagonals[i + 1] -= multiple;
+        let multiple = multiples[i];
         for axis in 0..3 {
             if active[axis] {
                 out[i + 1][axis][1] -= out[i][axis][1] * multiple;
@@ -1140,7 +1228,7 @@ fn solve_song_lua_spline_into(
         }
     }
     for i in (1..size).rev() {
-        let multiple = 1.0 / diagonals[i];
+        let multiple = multiples[i];
         for axis in 0..3 {
             if active[axis] {
                 out[i - 1][axis][1] -= out[i][axis][1] * multiple;
@@ -1155,7 +1243,7 @@ fn solve_song_lua_spline_into(
         }
     }
     for i in 0..size {
-        let next = (i + 1) % size;
+        let next = if i + 1 == size { 0 } else { i + 1 };
         for axis in 0..3 {
             if active[axis] {
                 let diff = points[next][axis] - points[i][axis];
@@ -1171,16 +1259,15 @@ fn solve_song_lua_spline_into(
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongLuaColumnSplineFrame {
     pub second: f32,
+    /// Disabled handlers have no curve.
     pub position: Option<SongLuaSplineData>,
+    pub rotation: Option<SongLuaSplineData>,
     pub zoom: Option<SongLuaSplineData>,
 }
 
-/// Song-owned immutable tracks, built by the Lua loader and shared by render
-/// readers. Capacity is the authored lane count and changed reference frames,
-/// with at most 65536 points per spline and 128 MiB of coefficients per layer.
-/// No insertion, eviction, misses, allocation, or destruction during play.
+/// Immutable curves shared with the notefield. Baked tracks retain changed
+/// reference frames; Runtime publishes its latest frame per lane.
 /// A query does one binary search per lane, then constant-time note sampling.
-/// Tracks are freed at the gameplay transition; compile logs expose track sizes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongLuaColumnSplineTrack {
     pub player: usize,
@@ -1205,13 +1292,13 @@ impl SongLuaSplineData {
     pub fn view(&self) -> SongLuaPositionSpline<'_> {
         SongLuaPositionSpline {
             enabled: true,
-            absolute: true,
-            coefficients: &self.coefficients,
+            absolute: self.absolute,
+            coefficients: self.coefficients.view(),
             constant: self.constant,
             looping: self.looping,
             points: std::array::from_fn(|point| {
                 std::array::from_fn(|axis| {
-                    self.coefficients
+                    self.coefficients.view()
                         .get(point)
                         .map_or(0.0, |value| value[axis][0])
                 })
@@ -1223,12 +1310,12 @@ impl SongLuaSplineData {
     }
 }
 
-/// Frame-local spline view; two-point Offset windows retain their scalar form.
+/// Frame-local spline view, including legacy two-point Offset windows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SongLuaPositionSpline<'a> {
     pub enabled: bool,
     pub absolute: bool,
-    pub coefficients: &'a [[[f32; 4]; 3]],
+    pub coefficients: SongLuaSplineCoefficientView<'a>,
     pub constant: bool,
     pub looping: bool,
     pub points: [[f32; 3]; 2],
@@ -1242,7 +1329,7 @@ impl Default for SongLuaPositionSpline<'_> {
         Self {
             enabled: false,
             absolute: false,
-            coefficients: &[],
+            coefficients: SongLuaSplineCoefficientView::Dense(&[]),
             constant: true,
             looping: false,
             points: [[0.0; 3]; 2],
@@ -1312,7 +1399,7 @@ impl SongLuaPositionSpline<'_> {
             };
             let square = fraction * fraction;
             let cube = square * fraction;
-            let coefficients = self.coefficients[index];
+            let coefficients = self.coefficients.get(index).expect("validated spline point");
             return (
                 coefficients.map(|[a, b, c, d]| a + b * fraction + c * square + d * cube),
                 coefficients.map(|[_, b, c, d]| b + 2.0 * c * fraction + 3.0 * d * square),
@@ -1834,6 +1921,7 @@ pub struct SongLuaOverlayEaseWindowRuntime<StateDelta> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SongLuaVisualLayerRuntime<OverlayActor, CapturedActor, StateDelta> {
     pub start_second: f32,
+    pub foreground_beats: Option<std::ops::RangeInclusive<f32>>,
     pub screen_width: f32,
     pub screen_height: f32,
     pub overlays: Vec<OverlayActor>,
@@ -1847,6 +1935,7 @@ pub struct SongLuaVisualLayerRuntime<OverlayActor, CapturedActor, StateDelta> {
 #[derive(Clone, Debug)]
 pub struct SongLuaRuntimeVisuals<OverlayActor, CapturedActor, StateDelta> {
     pub overlays: Vec<OverlayActor>,
+    pub foreground_beats: Option<std::ops::RangeInclusive<f32>>,
     pub screen_overlay_index: Option<usize>,
     pub overlay_eases: Vec<SongLuaOverlayEaseWindowRuntime<StateDelta>>,
     pub overlay_ease_ranges: Vec<std::ops::Range<usize>>,
@@ -1906,6 +1995,7 @@ pub const fn build_song_lua_runtime_visuals<OverlayActor, CapturedActor, StateDe
 ) -> SongLuaRuntimeVisuals<OverlayActor, CapturedActor, StateDelta> {
     SongLuaRuntimeVisuals {
         overlays,
+        foreground_beats: None,
         screen_overlay_index,
         overlay_eases,
         overlay_ease_ranges,
@@ -2072,6 +2162,7 @@ pub fn build_song_lua_visual_layer_runtime<OverlayActor, CapturedActor, StateDel
     offset_song_lua_message_events(&mut song_foreground_events, start_second);
     SongLuaVisualLayerRuntime {
         start_second,
+        foreground_beats: None,
         screen_width,
         screen_height,
         overlays,
@@ -2460,6 +2551,22 @@ fn visit_song_lua_mod_targets(
     if let Some(col) = mod_column_suffix(key, "confusionoffset") {
         push(
             SongLuaEaseMaskTarget::VisualConfusionOffsetColumn(col),
+            pct_from,
+            pct_to,
+        );
+        return true;
+    }
+    if let Some(col) = mod_column_suffix(key, "confusionxoffset") {
+        push(
+            SongLuaEaseMaskTarget::VisualConfusionXOffsetColumn(col),
+            pct_from,
+            pct_to,
+        );
+        return true;
+    }
+    if let Some(col) = mod_column_suffix(key, "confusionyoffset") {
+        push(
+            SongLuaEaseMaskTarget::VisualConfusionYOffsetColumn(col),
             pct_from,
             pct_to,
         );
@@ -3355,6 +3462,16 @@ pub fn song_lua_apply_eased_target(
                 visual.confusion_offset_cols[col] = Some(value);
             }
         }
+        SongLuaEaseMaskTarget::VisualConfusionXOffsetColumn(col) => {
+            if col < MAX_COLS {
+                visual.confusion_x_offset_cols[col] = Some(value);
+            }
+        }
+        SongLuaEaseMaskTarget::VisualConfusionYOffsetColumn(col) => {
+            if col < MAX_COLS {
+                visual.confusion_y_offset_cols[col] = Some(value);
+            }
+        }
         SongLuaEaseMaskTarget::VisualFlip => visual.flip = Some(value),
         SongLuaEaseMaskTarget::VisualInvert => visual.invert = Some(value),
         SongLuaEaseMaskTarget::VisualTornado => visual.tornado = Some(value),
@@ -3509,6 +3626,7 @@ fn attack_mask_window_from_values(
         return None;
     }
     Some(AttackMaskWindow {
+        clock: AttackMaskClock::NativePlayerState,
         start_second,
         end_second,
         sustain_end_second: end_second,
@@ -3530,10 +3648,11 @@ fn attack_mask_window_from_values(
         appearance: mods.appearance,
         appearance_speed: mods.appearance_speed,
         visibility: mods.visibility,
-        dark_col_speed: mods.dark_col_speed,
+        visibility_speed: mods.visibility_speed,
         scroll: mods.scroll,
         scroll_approach_speed: mods.scroll_approach_speed,
         perspective: mods.perspective,
+        perspective_speed: mods.perspective_speed,
         scroll_speed: mods.scroll_speed,
         mini_percent: mods.mini_percent,
         mini_mode: MiniAttackMode::Absolute,
@@ -3662,6 +3781,16 @@ fn song_lua_constant_sets_target(window: &AttackMaskWindow, target: SongLuaEaseM
         SongLuaEaseMaskTarget::VisualConfusionOffsetColumn(col) => window
             .visual
             .confusion_offset_cols
+            .get(col)
+            .is_some_and(Option::is_some),
+        SongLuaEaseMaskTarget::VisualConfusionXOffsetColumn(col) => window
+            .visual
+            .confusion_x_offset_cols
+            .get(col)
+            .is_some_and(Option::is_some),
+        SongLuaEaseMaskTarget::VisualConfusionYOffsetColumn(col) => window
+            .visual
+            .confusion_y_offset_cols
             .get(col)
             .is_some_and(Option::is_some),
         SongLuaEaseMaskTarget::VisualFlip => window.visual.flip.is_some(),
@@ -5099,6 +5228,20 @@ fn mark_visual_targets(targets: &mut VisualOverrides, visual: VisualOverrides) {
     {
         mark_active_target(target, value);
     }
+    for (target, value) in targets
+        .confusion_x_offset_cols
+        .iter_mut()
+        .zip(visual.confusion_x_offset_cols)
+    {
+        mark_active_target(target, value);
+    }
+    for (target, value) in targets
+        .confusion_y_offset_cols
+        .iter_mut()
+        .zip(visual.confusion_y_offset_cols)
+    {
+        mark_active_target(target, value);
+    }
     mark_active_target(&mut targets.flip, visual.flip);
     mark_active_target(&mut targets.invert, visual.invert);
     mark_active_target(&mut targets.tornado, visual.tornado);
@@ -5175,7 +5318,7 @@ pub fn collect_active_attack_targets(
     windows: &[AttackMaskWindow],
     now: f32,
 ) -> AttackActiveTargets {
-    collect_active_attack_targets_selected(windows, None, now)
+    collect_active_attack_targets_selected(windows, None, now, now)
 }
 
 #[inline(always)]
@@ -5197,10 +5340,12 @@ fn collect_active_attack_targets_selected(
     windows: &[AttackMaskWindow],
     indices: Option<&[usize]>,
     now: f32,
+    native_attack_second: f32,
 ) -> AttackActiveTargets {
     let mut targets = AttackActiveTargets::default();
     for_each_selected(windows, indices, |window| {
-        if now < window.start_second || now >= window.end_second {
+        let second = window.clock.sample(now, native_attack_second);
+        if !attack_window_started(window, second) || second >= window.end_second {
             return;
         }
         if window.clear_all {
@@ -5245,10 +5390,11 @@ pub struct ActiveAttackMaskValues {
     pub appearance_target: AppearanceEffects,
     pub appearance_speed: AppearanceEffects,
     pub visibility: VisibilityOverrides,
-    pub dark_col_speed: [Option<f32>; MAX_COLS],
+    pub visibility_speed: VisibilityOverrides,
     pub scroll: ScrollOverrides,
     pub scroll_approach_speed: ScrollOverrides,
     pub perspective: PerspectiveOverrides,
+    pub perspective_speed: PerspectiveOverrides,
     pub scroll_speed: Option<ScrollSpeedSetting>,
     pub mini_percent: Option<f32>,
     pub mini_speed: Option<f32>,
@@ -5271,10 +5417,11 @@ impl ActiveAttackMaskValues {
             appearance_target: base_appearance,
             appearance_speed: AppearanceEffects::approach_speeds(),
             visibility: VisibilityOverrides::default(),
-            dark_col_speed: [None; MAX_COLS],
+            visibility_speed: VisibilityOverrides::default(),
             scroll: ScrollOverrides::default(),
             scroll_approach_speed: ScrollOverrides::default(),
             perspective: PerspectiveOverrides::default(),
+            perspective_speed: PerspectiveOverrides::default(),
             scroll_speed: None,
             mini_percent: None,
             mini_speed: None,
@@ -5292,6 +5439,7 @@ impl ActiveAttackMaskValues {
 #[derive(Clone, Copy, Debug)]
 pub struct ActiveAttackRefreshInput<'a> {
     pub now: f32,
+    pub native_attack_second: f32,
     pub delta_time: f32,
     pub attacks_cleared_for_outro: bool,
     pub base_appearance: AppearanceEffects,
@@ -5299,6 +5447,7 @@ pub struct ActiveAttackRefreshInput<'a> {
     pub base_accel: AccelEffects,
     pub base_attack_flags: AttackFlags,
     pub base_scroll: ScrollEffects,
+    pub base_perspective: PerspectiveEffects,
     pub base_mini_percent: f32,
     pub attack_windows: &'a [AttackMaskWindow],
     pub song_lua_ease_windows: &'a [SongLuaEaseMaskWindow],
@@ -5310,6 +5459,7 @@ pub struct AttackBaseEffects {
     pub attack_flags: AttackFlags,
     pub visual: VisualEffects,
     pub scroll: ScrollEffects,
+    pub perspective: PerspectiveEffects,
     pub mini_percent: f32,
 }
 
@@ -5321,6 +5471,7 @@ pub struct ActiveAttackRefreshState {
     pub active_attack_visual: VisualOverrides,
     pub active_attack_visibility: VisibilityOverrides,
     pub active_attack_scroll: ScrollOverrides,
+    pub active_attack_perspective: PerspectiveOverrides,
     pub active_attack_mini_percent: Option<f32>,
     pub outro_attack_visual: VisualOverrides,
 }
@@ -5578,16 +5729,96 @@ impl ActiveWindowIndex {
 
 #[derive(Clone, Debug, Default)]
 struct GameplayPlayerWindowIndex {
-    masks: ActiveWindowIndex,
+    native_masks: ActiveWindowIndex,
+    screen_masks: ActiveWindowIndex,
+    // Both sources retain their original indices so overlapping writes keep
+    // authored precedence. Rebuild this reserved merge only at index changes.
+    merged_masks: Vec<usize>,
+    max_active_masks: usize,
     eases: ActiveWindowIndex,
     // Same song-lifetime capacity and counters as eases, sampled at the prior
     // update because native Current advances before Lua changes Song targets.
     approach_eases: ActiveWindowIndex,
 }
 
+impl GameplayPlayerWindowIndex {
+    fn update_masks(&mut self, windows: &[AttackMaskWindow], now: f32, native_second: f32) {
+        let prior_stats = [self.native_masks.stats, self.screen_masks.stats];
+        self.native_masks.update(
+            windows,
+            native_second,
+            |window| attack_index_start(window, AttackMaskClock::NativePlayerState),
+            attack_window_expiry,
+            |window, second| window.clock == AttackMaskClock::NativePlayerState
+                && attack_window_active(window, second),
+        );
+        self.screen_masks.update(
+            windows,
+            now,
+            |window| attack_index_start(window, AttackMaskClock::LuaScreen),
+            attack_window_expiry,
+            |window, second| window.clock == AttackMaskClock::LuaScreen
+                && attack_window_active(window, second),
+        );
+        if prior_stats == [self.native_masks.stats, self.screen_masks.stats] {
+            return;
+        }
+        self.merged_masks.clear();
+        // Normally reserved by new(); this also handles a replaced test source.
+        self.merged_masks.reserve(windows.len());
+        let mut native = self.native_masks.active.iter().copied().peekable();
+        let mut screen = self.screen_masks.active.iter().copied().peekable();
+        while let (Some(&left), Some(&right)) = (native.peek(), screen.peek()) {
+            if left < right {
+                self.merged_masks.push(left);
+                native.next();
+            } else {
+                self.merged_masks.push(right);
+                screen.next();
+            }
+        }
+        self.merged_masks.extend(native);
+        self.merged_masks.extend(screen);
+        self.max_active_masks = self.max_active_masks.max(self.merged_masks.len());
+    }
+
+    fn mask_stats(&self) -> GameplayWindowIndexStats {
+        let left = self.native_masks.stats;
+        let right = self.screen_masks.stats;
+        GameplayWindowIndexStats {
+            source_rebuilds: left.source_rebuilds.saturating_add(right.source_rebuilds),
+            time_rebuilds: left.time_rebuilds.saturating_add(right.time_rebuilds),
+            activations: left.activations.saturating_add(right.activations),
+            pruned: left.pruned.saturating_add(right.pruned),
+            max_active: self.max_active_masks,
+        }
+    }
+}
+
+#[inline(always)]
+fn attack_index_start(window: &AttackMaskWindow, clock: AttackMaskClock) -> f32 {
+    if window.clock != clock {
+        return f32::INFINITY;
+    }
+    match clock {
+        // PlayerState's strict start comparison activates on the next possible
+        // f32 music position. Keep an exact-start window queued for that frame.
+        AttackMaskClock::NativePlayerState => window.start_second.next_up(),
+        AttackMaskClock::LuaScreen => window.start_second,
+    }
+}
+
+#[inline(always)]
+fn attack_window_started(window: &AttackMaskWindow, now: f32) -> bool {
+    match window.clock {
+        AttackMaskClock::NativePlayerState => now > window.start_second,
+        AttackMaskClock::LuaScreen => now >= window.start_second,
+    }
+}
+
 #[inline(always)]
 fn attack_window_active(window: &AttackMaskWindow, now: f32) -> bool {
-    now >= window.start_second
+    attack_window_started(window, now)
         && now < window.sustain_end_second
         && (now < window.end_second || window.persist_after_end)
 }
@@ -5646,7 +5877,14 @@ impl GameplayAttackRuntimeState {
         song_lua_ease_windows: [Vec<SongLuaEaseMaskWindow>; MAX_PLAYERS],
     ) -> Self {
         let window_indices = std::array::from_fn(|player| GameplayPlayerWindowIndex {
-            masks: ActiveWindowIndex::new(&mask_windows[player], |window| window.start_second),
+            native_masks: ActiveWindowIndex::new(&mask_windows[player], |window| {
+                attack_index_start(window, AttackMaskClock::NativePlayerState)
+            }),
+            screen_masks: ActiveWindowIndex::new(&mask_windows[player], |window| {
+                attack_index_start(window, AttackMaskClock::LuaScreen)
+            }),
+            merged_masks: Vec::with_capacity(mask_windows[player].len()),
+            max_active_masks: 0,
             eases: ActiveWindowIndex::new(&song_lua_ease_windows[player], |window| {
                 window.start_second
             }),
@@ -5663,16 +5901,14 @@ impl GameplayAttackRuntimeState {
     }
 
     pub fn update_window_indices(&mut self, player: usize, now: f32) {
+        self.update_window_indices_at_times(player, now, now);
+    }
+
+    fn update_window_indices_at_times(&mut self, player: usize, now: f32, native_second: f32) {
         let Some(indices) = self.window_indices.get_mut(player) else {
             return;
         };
-        indices.masks.update(
-            &self.mask_windows[player],
-            now,
-            |window| window.start_second,
-            attack_window_expiry,
-            attack_window_active,
-        );
+        indices.update_masks(&self.mask_windows[player], now, native_second);
         indices.eases.update(
             &self.song_lua_ease_windows[player],
             now,
@@ -5685,7 +5921,9 @@ impl GameplayAttackRuntimeState {
     /// Discard update clocks when evaluating a seek destination.
     pub fn reset_window_times(&mut self) {
         for indices in &mut self.window_indices {
-            indices.masks.reset_time();
+            indices.native_masks.reset_time();
+            indices.screen_masks.reset_time();
+            indices.merged_masks.clear();
             indices.eases.reset_time();
             indices.approach_eases.reset_time();
         }
@@ -5756,6 +5994,24 @@ impl GameplayAttackRuntimeState {
         base_effects: impl FnOnce() -> AttackBaseEffects,
         player_transform: SongLuaPlayerTransform,
     ) -> Option<SongLuaPlayerTransform> {
+        self.refresh_player_at_times(
+            player, now, now, delta_time, base_appearance, base_effects, player_transform,
+        )
+    }
+
+    /// Timed chart attacks use the prior raw PlayerState position. Lua windows
+    /// use the current visible position, after ScreenGameplay updates its clock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_player_at_times(
+        &mut self,
+        player: usize,
+        now: f32,
+        native_attack_second: f32,
+        delta_time: f32,
+        base_appearance: AppearanceEffects,
+        base_effects: impl FnOnce() -> AttackBaseEffects,
+        player_transform: SongLuaPlayerTransform,
+    ) -> Option<SongLuaPlayerTransform> {
         if player >= MAX_PLAYERS
             || self.idle_player_settled(player, base_appearance, player_transform)
         {
@@ -5769,11 +6025,12 @@ impl GameplayAttackRuntimeState {
             &self.song_lua_ease_windows[player], approach_second,
             |window| window.start_second, ease_window_expiry, ease_window_active,
         );
-        self.update_window_indices(player, now);
+        self.update_window_indices_at_times(player, now, native_attack_second);
         let (attack_window_indices, ease_window_indices) = self.active_window_indices(player);
         let output = refresh_active_attack_player_indexed(
             ActiveAttackRefreshInput {
                 now,
+                native_attack_second,
                 delta_time,
                 attacks_cleared_for_outro: self.cleared_for_outro,
                 base_appearance,
@@ -5781,6 +6038,7 @@ impl GameplayAttackRuntimeState {
                 base_accel: base.accel,
                 base_attack_flags: base.attack_flags,
                 base_scroll: base.scroll,
+                base_perspective: base.perspective,
                 base_mini_percent: base.mini_percent,
                 attack_windows: &self.mask_windows[player],
                 song_lua_ease_windows: &self.song_lua_ease_windows[player],
@@ -5792,6 +6050,7 @@ impl GameplayAttackRuntimeState {
                 active_attack_visual: self.visual[player],
                 active_attack_visibility: self.visibility[player],
                 active_attack_scroll: self.scroll[player],
+                active_attack_perspective: self.perspective[player],
                 active_attack_mini_percent: self.mini_percent[player],
                 outro_attack_visual: self.outro_visual[player],
             },
@@ -5826,7 +6085,7 @@ impl GameplayAttackRuntimeState {
             .get(player)
             .map_or((&[], &[]), |indices| {
                 (
-                    indices.masks.active.as_slice(),
+                    indices.merged_masks.as_slice(),
                     indices.eases.active.as_slice(),
                 )
             })
@@ -5839,19 +6098,36 @@ impl GameplayAttackRuntimeState {
     ) -> Option<(GameplayWindowIndexStats, GameplayWindowIndexStats)> {
         self.window_indices
             .get(player)
-            .map(|indices| (indices.masks.stats, indices.eases.stats))
+            .map(|indices| (indices.mask_stats(), indices.eases.stats))
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NotefieldPlayerOptions {
+    pub accel: AccelEffects,
+    pub scroll: ScrollEffects,
+    pub perspective: PerspectiveEffects,
+    pub visual: VisualEffects,
+    pub appearance: AppearanceEffects,
+    pub visibility: VisibilityEffects,
+    pub mini_percent: f32,
 }
 
 #[derive(Clone, Debug)]
 pub struct GameplayModRuntimeState<OverlayActor, CapturedActor, StateDelta> {
     pub song_lua_compile_succeeded: bool,
     pub song_lua_visuals: SongLuaRuntimeVisuals<OverlayActor, CapturedActor, StateDelta>,
-    pub song_lua_player_transforms: SongLuaPlayerTransforms,
+    song_lua_player_transforms: SongLuaPlayerTransforms,
     pub song_lua_fail_types: [Option<crate::GameplayFailType>; MAX_PLAYERS],
     /// Current PlayerOptions already advanced by the retained Lua runtime.
-    pub song_lua_player_options: [Option<SongLuaPlayerOptions>; MAX_PLAYERS],
-    pub attacks: GameplayAttackRuntimeState,
+    song_lua_player_options: [Option<SongLuaPlayerOptions>; MAX_PLAYERS],
+    /// Independent native ModsGroup timers for the next diagnostic refresh.
+    #[cfg(any(test, feature = "test-support"))]
+    replay_player_option_clock_deltas: Option<[f32; MAX_PLAYERS]>,
+    attacks: GameplayAttackRuntimeState,
+    /// Populated after an attack refresh confirms there are no pending
+    /// windows and the player's options have settled to their profile.
+    settled_notefield_options: [Option<NotefieldPlayerOptions>; MAX_PLAYERS],
     pub expand_seconds: [f32; MAX_PLAYERS],
 }
 
@@ -5957,9 +6233,12 @@ fn apply_song_lua_approach_targets(
             player,
         );
         match window.target {
+            SongLuaEaseMaskTarget::VisibilityDark => attack.visibility_speed.dark = Some(speed),
             SongLuaEaseMaskTarget::VisibilityDarkColumn(col) if col < MAX_COLS => {
-                attack.dark_col_speed[col] = Some(speed)
+                attack.visibility_speed.dark_cols[col] = Some(speed)
             }
+            SongLuaEaseMaskTarget::VisibilityBlind => attack.visibility_speed.blind = Some(speed),
+            SongLuaEaseMaskTarget::VisibilityCover => attack.visibility_speed.cover = Some(speed),
             SongLuaEaseMaskTarget::FailSetting
             | SongLuaEaseMaskTarget::VisualModTimerType
             | SongLuaEaseMaskTarget::VisualDizzyHolds
@@ -6255,6 +6534,12 @@ fn apply_song_lua_approach_targets(
             SongLuaEaseMaskTarget::VisualConfusionOffsetColumn(col) if col < MAX_COLS => {
                 attack.visual_speed.confusion_offset_cols[col] = Some(speed)
             }
+            SongLuaEaseMaskTarget::VisualConfusionXOffsetColumn(col) if col < MAX_COLS => {
+                attack.visual_speed.confusion_x_offset_cols[col] = Some(speed)
+            }
+            SongLuaEaseMaskTarget::VisualConfusionYOffsetColumn(col) if col < MAX_COLS => {
+                attack.visual_speed.confusion_y_offset_cols[col] = Some(speed)
+            }
             SongLuaEaseMaskTarget::VisualBumpyColumn(col) if col < MAX_COLS => {
                 attack.visual_speed.bumpy_cols[col] = Some(speed)
             }
@@ -6270,6 +6555,8 @@ fn apply_song_lua_approach_targets(
             SongLuaEaseMaskTarget::VisualMoveZColumn(col) if col < MAX_COLS => {
                 attack.visual_speed.move_z_cols[col] = Some(speed)
             }
+            SongLuaEaseMaskTarget::PerspectiveTilt => attack.perspective_speed.tilt = Some(speed),
+            SongLuaEaseMaskTarget::PerspectiveSkew => attack.perspective_speed.skew = Some(speed),
             SongLuaEaseMaskTarget::MiniPercent => attack.mini_speed = Some(speed),
             _ => {}
         }
@@ -6355,27 +6642,32 @@ pub fn apply_active_attack_mask_window(
 
     if let Some(v) = window.visibility.dark {
         values.visibility.dark = Some(v);
+        values.visibility_speed.dark = window.visibility_speed.dark;
     }
     for col in 0..MAX_COLS {
         if let Some(value) = window.visibility.dark_cols[col] {
             values.visibility.dark_cols[col] = Some(value);
-            values.dark_col_speed[col] = window.dark_col_speed[col];
+            values.visibility_speed.dark_cols[col] = window.visibility_speed.dark_cols[col];
         }
     }
     if let Some(v) = window.visibility.blind {
         values.visibility.blind = Some(v);
+        values.visibility_speed.blind = window.visibility_speed.blind;
     }
     if let Some(v) = window.visibility.cover {
         values.visibility.cover = Some(v);
+        values.visibility_speed.cover = window.visibility_speed.cover;
     }
 
     apply_active_scroll_window(values, window, active_targets, persisted);
 
     if let Some(v) = window.perspective.tilt {
         values.perspective.tilt = Some(v);
+        values.perspective_speed.tilt = window.perspective_speed.tilt;
     }
     if let Some(v) = window.perspective.skew {
         values.perspective.skew = Some(v);
+        values.perspective_speed.skew = window.perspective_speed.skew;
     }
     if let Some(speed) = window.scroll_speed {
         values.scroll_speed = Some(speed);
@@ -6454,6 +6746,43 @@ fn refresh_idle_attack_player(
         false,
         input.delta_time,
     );
+    if state.active_attack_visual.any() {
+        approach_visual_overrides_to_target(
+            &mut state.active_attack_visual,
+            VisualOverrides::default(),
+            VisualOverrides::default(),
+            input.base_visual,
+            input.delta_time,
+        );
+    }
+    approach_visibility_overrides(
+        &mut state.active_attack_visibility,
+        VisibilityOverrides::default(),
+        VisibilityOverrides::default(),
+        input.delta_time,
+    );
+    approach_scroll_overrides_to_target(
+        &mut state.active_attack_scroll,
+        ScrollOverrides::default(),
+        ScrollOverrides::default(),
+        input.base_scroll,
+        input.delta_time,
+    );
+    approach_perspective_overrides(
+        &mut state.active_attack_perspective,
+        PerspectiveOverrides::default(),
+        PerspectiveOverrides::default(),
+        input.base_perspective,
+        false,
+        input.delta_time,
+    );
+    approach_attack_mini_percent_to_target(
+        &mut state.active_attack_mini_percent,
+        None,
+        input.base_mini_percent,
+        None,
+        input.delta_time,
+    );
     let appearance = state.attack_current_appearance;
     ActiveAttackRefreshOutput {
         attack_target_appearance: input.base_appearance,
@@ -6464,13 +6793,13 @@ fn refresh_idle_attack_player(
         active_attack_accel: state.active_attack_accel,
         active_fail_type: None,
         active_attack_flags: state.active_attack_flags,
-        active_attack_visual: VisualOverrides::default(),
+        active_attack_visual: state.active_attack_visual,
         active_attack_appearance: appearance,
-        active_attack_visibility: VisibilityOverrides::default(),
-        active_attack_scroll: ScrollOverrides::default(),
-        active_attack_perspective: PerspectiveOverrides::default(),
+        active_attack_visibility: state.active_attack_visibility,
+        active_attack_scroll: state.active_attack_scroll,
+        active_attack_perspective: state.active_attack_perspective,
         active_attack_scroll_speed: None,
-        active_attack_mini_percent: None,
+        active_attack_mini_percent: state.active_attack_mini_percent,
         outro_attack_visual: state.outro_attack_visual,
         player_transform: SongLuaPlayerTransformValues::default(),
     }
@@ -6519,16 +6848,14 @@ fn refresh_active_attack_player_full(
         input.attack_windows,
         attack_window_indices,
         input.now,
+        input.native_attack_second,
     );
     let mut attack = ActiveAttackMaskValues::new(input.base_appearance);
     let mut player_transform = SongLuaPlayerTransformValues::default();
     for_each_selected(input.attack_windows, attack_window_indices, |window| {
-        let persisted = window.persist_after_end && input.now >= window.end_second;
-        if !input.attacks_cleared_for_outro
-            && input.now >= window.start_second
-            && input.now < window.sustain_end_second
-            && (input.now < window.end_second || persisted)
-        {
+        let second = window.clock.sample(input.now, input.native_attack_second);
+        let persisted = window.persist_after_end && second >= window.end_second;
+        if !input.attacks_cleared_for_outro && attack_window_active(window, second) {
             apply_active_attack_mask_window(
                 &mut attack,
                 window,
@@ -6623,14 +6950,13 @@ fn refresh_active_attack_player_full(
     );
     attack.visual = state.active_attack_visual;
 
-    approach_attack_cols(
-        &mut state.active_attack_visibility.dark_cols,
-        attack.visibility.dark_cols,
-        [0.0; MAX_COLS],
-        attack.dark_col_speed,
+    approach_visibility_overrides(
+        &mut state.active_attack_visibility,
+        attack.visibility,
+        attack.visibility_speed,
         input.delta_time,
     );
-    attack.visibility.dark_cols = state.active_attack_visibility.dark_cols;
+    attack.visibility = state.active_attack_visibility;
 
     let base_scroll = if attack.clear_all {
         ScrollEffects::default()
@@ -6645,6 +6971,16 @@ fn refresh_active_attack_player_full(
         input.delta_time,
     );
     attack.scroll = state.active_attack_scroll;
+
+    approach_perspective_overrides(
+        &mut state.active_attack_perspective,
+        attack.perspective,
+        attack.perspective_speed,
+        input.base_perspective,
+        attack.clear_all,
+        input.delta_time,
+    );
+    attack.perspective = state.active_attack_perspective;
 
     let base_mini_percent = if attack.clear_all {
         0.0
@@ -7333,6 +7669,24 @@ fn apply_active_visual_window(
         active_clear_all,
         persisted,
     );
+    apply_active_visual_cols(
+        &mut values.visual.confusion_x_offset_cols,
+        &mut values.visual_speed.confusion_x_offset_cols,
+        window.visual.confusion_x_offset_cols,
+        window.visual_speed.confusion_x_offset_cols,
+        active_targets.visual.confusion_x_offset_cols,
+        active_clear_all,
+        persisted,
+    );
+    apply_active_visual_cols(
+        &mut values.visual.confusion_y_offset_cols,
+        &mut values.visual_speed.confusion_y_offset_cols,
+        window.visual.confusion_y_offset_cols,
+        window.visual_speed.confusion_y_offset_cols,
+        active_targets.visual.confusion_y_offset_cols,
+        active_clear_all,
+        persisted,
+    );
     apply_active_visual_target(
         &mut values.visual.flip,
         &mut values.visual_speed.flip,
@@ -8006,22 +8360,66 @@ fn attack_level(percent_value: Option<f32>) -> Option<f32> {
     raw.is_finite().then_some(raw / 100.0)
 }
 
-#[inline(always)]
-fn parse_attack_percent_prefix(token: &str) -> (Option<f32>, &str) {
-    let Some(idx) = token.find('%') else {
-        return (None, token);
-    };
-    let value = token[..idx].trim().parse::<f32>().ok();
-    (value, token[idx + 1..].trim())
+/// The number `strtof` reads from the start of `text` ("90%" reads 90), or
+/// `None` when no number starts there.
+fn float_prefix(text: &str) -> Option<f32> {
+    text.parse::<f32>().ok().or_else(|| {
+        (1..text.len())
+            .rev()
+            .find_map(|end| text.get(..end)?.parse::<f32>().ok())
+    })
 }
 
-#[inline(always)]
-fn parse_attack_level_token(token: &str) -> (Option<f32>, &str) {
-    let token = token.trim();
-    if token.len() >= 3 && token[..3].eq_ignore_ascii_case("no ") {
-        return (Some(0.0), token[3..].trim());
+/// RageUtil's StringToFloat: a non-finite or missing number reads as zero.
+fn itg_string_to_float(text: &str) -> f32 {
+    float_prefix(text).filter(|value| value.is_finite()).unwrap_or(0.0)
+}
+
+/// One comma-separated mod, read as `PlayerOptions::FromOneModString` reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AttackModWords<'a> {
+    approach_speed: f32,
+    /// `None` leaves the default level of 100%.
+    percent: Option<f32>,
+    name: &'a str,
+}
+
+/// Every word may set the level ("no", or a number with or without '%') or
+/// the approach speed ("*N"), in any order, the last of each winning. The
+/// final word names the mod. A bare number such as "90 stealth" is a level,
+/// not part of the name. Returns `None` for a mod that native rejects.
+fn parse_attack_mod_words(token: &str) -> Option<AttackModWords<'_>> {
+    let mut words = AttackModWords {
+        approach_speed: 1.0,
+        percent: None,
+        name: "",
+    };
+    for word in token.split_ascii_whitespace() {
+        words.name = word;
+        if word.eq_ignore_ascii_case("no") {
+            words.percent = Some(0.0);
+        } else if word.starts_with(|ch: char| ch.is_ascii_digit() || ch == '-') {
+            let ms_at = word.len().saturating_sub(2);
+            if word.get(ms_at..).is_some_and(|tail| tail.eq_ignore_ascii_case("ms")) {
+                // Milliseconds become a level in seconds.
+                words.percent = Some(itg_string_to_float(&word[..ms_at]) / 10.0);
+            } else if word.ends_with('*') {
+                // Native rejects "123*" (meant as "*123") and skips the mod.
+                return None;
+            } else {
+                words.percent = Some(itg_string_to_float(word));
+            }
+        } else if let Some(speed) = word.strip_prefix('*')
+            && let Some(speed) = float_prefix(speed)
+        {
+            words.approach_speed = if speed.is_finite() {
+                speed.max(0.0)
+            } else {
+                1.0
+            };
+        }
     }
-    parse_attack_percent_prefix(token)
+    (!words.name.is_empty()).then_some(words)
 }
 
 #[inline(always)]
@@ -8055,7 +8453,7 @@ fn apply_runtime_mod(
     if let Some(col) = mod_column_suffix(key, "dark") {
         set_approached_mod(
             &mut out.visibility.dark_cols[col],
-            &mut out.dark_col_speed[col],
+            &mut out.visibility_speed.dark_cols[col],
             attack_level(percent_value),
             approach_speed,
         );
@@ -8110,6 +8508,24 @@ fn apply_runtime_mod(
         set_approached_mod(
             &mut out.visual.confusion_offset_cols[col],
             &mut out.visual_speed.confusion_offset_cols[col],
+            attack_level(percent_value),
+            approach_speed,
+        );
+        return;
+    }
+    if let Some(col) = mod_column_suffix(key, "confusionxoffset") {
+        set_approached_mod(
+            &mut out.visual.confusion_x_offset_cols[col],
+            &mut out.visual_speed.confusion_x_offset_cols[col],
+            attack_level(percent_value),
+            approach_speed,
+        );
+        return;
+    }
+    if let Some(col) = mod_column_suffix(key, "confusionyoffset") {
+        set_approached_mod(
+            &mut out.visual.confusion_y_offset_cols[col],
+            &mut out.visual_speed.confusion_y_offset_cols[col],
             attack_level(percent_value),
             approach_speed,
         );
@@ -8947,34 +9363,57 @@ fn apply_runtime_mod(
             out.appearance.random_vanish = attack_level(percent_value);
             out.appearance_speed.random_vanish = Some(approach_speed);
         }
-        "dark" => out.visibility.dark = attack_level(percent_value),
-        "blind" => out.visibility.blind = attack_level(percent_value),
-        "cover" => out.visibility.cover = attack_level(percent_value),
-        "tilt" => out.perspective.tilt = attack_level(percent_value),
-        "skew" => out.perspective.skew = attack_level(percent_value),
-        "overhead" => {
-            out.perspective.tilt = Some(0.0);
-            out.perspective.skew = Some(0.0);
-        }
-        "incoming" => {
+        "dark" => set_approached_mod(
+            &mut out.visibility.dark,
+            &mut out.visibility_speed.dark,
+            attack_level(percent_value),
+            approach_speed,
+        ),
+        "blind" => set_approached_mod(
+            &mut out.visibility.blind,
+            &mut out.visibility_speed.blind,
+            attack_level(percent_value),
+            approach_speed,
+        ),
+        "cover" => set_approached_mod(
+            &mut out.visibility.cover,
+            &mut out.visibility_speed.cover,
+            attack_level(percent_value),
+            approach_speed,
+        ),
+        "tilt" => set_approached_mod(
+            &mut out.perspective.tilt,
+            &mut out.perspective_speed.tilt,
+            attack_level(percent_value),
+            approach_speed,
+        ),
+        "skew" => set_approached_mod(
+            &mut out.perspective.skew,
+            &mut out.perspective_speed.skew,
+            attack_level(percent_value),
+            approach_speed,
+        ),
+        "overhead" | "incoming" | "space" | "hallway" | "distant" => {
             let level = attack_level(percent_value).unwrap_or(1.0);
-            out.perspective.tilt = Some(-level);
-            out.perspective.skew = Some(level);
-        }
-        "space" => {
-            let level = attack_level(percent_value).unwrap_or(1.0);
-            out.perspective.tilt = Some(level);
-            out.perspective.skew = Some(level);
-        }
-        "hallway" => {
-            let level = attack_level(percent_value).unwrap_or(1.0);
-            out.perspective.tilt = Some(-level);
-            out.perspective.skew = Some(0.0);
-        }
-        "distant" => {
-            let level = attack_level(percent_value).unwrap_or(1.0);
-            out.perspective.tilt = Some(level);
-            out.perspective.skew = Some(0.0);
+            let (tilt, skew) = match key {
+                "overhead" => (0.0, 0.0),
+                "incoming" => (-level, level),
+                "space" => (level, level),
+                "hallway" => (-level, 0.0),
+                _ => (level, 0.0),
+            };
+            set_approached_mod(
+                &mut out.perspective.tilt,
+                &mut out.perspective_speed.tilt,
+                Some(tilt),
+                approach_speed,
+            );
+            set_approached_mod(
+                &mut out.perspective.skew,
+                &mut out.perspective_speed.skew,
+                Some(skew),
+                approach_speed,
+            );
         }
         _ => {}
     }
@@ -8985,16 +9424,19 @@ pub fn parse_attack_mods(mods: &str) -> ParsedAttackMods {
     let mut out = ParsedAttackMods::default();
     let mut key_buffer = [0u8; ATTACK_KEY_STACK_BYTES];
     for token in mods.split(',') {
-        let (approach_speed, token) = parse_attack_approach_prefix(token);
-        if token.is_empty() {
+        let Some(AttackModWords {
+            approach_speed,
+            percent: percent_value,
+            name,
+        }) = parse_attack_mod_words(token)
+        else {
             continue;
-        }
-        if let Some(scroll_speed) = parse_attack_scroll_override(token) {
+        };
+        if let Some(scroll_speed) = parse_attack_scroll_override(name) {
             out.scroll_speed = Some(scroll_speed);
             continue;
         }
-        let (percent_value, token_key) = parse_attack_level_token(token);
-        let key = buffered_attack_token_key(token_key, &mut key_buffer);
+        let key = buffered_attack_token_key(name, &mut key_buffer);
         let key = key.as_str();
         if key.is_empty() {
             continue;
@@ -9243,6 +9685,8 @@ pub fn merge_attack_accel_effects(base: AccelEffects, attack: AccelOverrides) ->
 #[must_use]
 pub fn merge_attack_visual_effects(base: VisualEffects, attack: VisualOverrides) -> VisualEffects {
     let mut confusion_offset_cols = base.confusion_offset_cols;
+    let mut confusion_x_offset_cols = base.confusion_x_offset_cols;
+    let mut confusion_y_offset_cols = base.confusion_y_offset_cols;
     let mut bumpy_cols = base.bumpy_cols;
     let mut tiny_cols = base.tiny_cols;
     let mut move_x_cols = base.move_x_cols;
@@ -9251,6 +9695,12 @@ pub fn merge_attack_visual_effects(base: VisualEffects, attack: VisualOverrides)
     for i in 0..MAX_COLS {
         if let Some(v) = attack.confusion_offset_cols[i].filter(|v| v.is_finite()) {
             confusion_offset_cols[i] = v;
+        }
+        if let Some(v) = attack.confusion_x_offset_cols[i].filter(|v| v.is_finite()) {
+            confusion_x_offset_cols[i] = v;
+        }
+        if let Some(v) = attack.confusion_y_offset_cols[i].filter(|v| v.is_finite()) {
+            confusion_y_offset_cols[i] = v;
         }
         if let Some(v) = attack.bumpy_cols[i].filter(|v| v.is_finite()) {
             bumpy_cols[i] = v;
@@ -9340,6 +9790,8 @@ pub fn merge_attack_visual_effects(base: VisualEffects, attack: VisualOverrides)
             attack.confusion_x_offset,
         ),
         confusion_offset_cols,
+        confusion_x_offset_cols,
+        confusion_y_offset_cols,
         big: base.big,
         flip: merge_attack_value(base.flip, attack.flip),
         invert: merge_attack_value(base.invert, attack.invert),
@@ -9558,7 +10010,7 @@ pub fn approach_f32(current: &mut f32, target: f32, step: f32) {
         return;
     }
     let step = step.max(0.0);
-    if step <= f32::EPSILON || (*current - target).abs() <= f32::EPSILON {
+    if step == 0.0 || *current == target {
         return;
     }
     let delta = target - *current;

@@ -5,11 +5,10 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
-arrayvec = "0.7.8"
-smallvec = "1.16.4"
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
+deadlib-collection = { path = "../deadlib-collection" }
 deadsync-core = { path = "../deadsync-core" }
-log = "0.4.34"
-rustc-hash = "2.1.3"
+deadlib-log = { path = "../deadlib-log" }
 deadlib-platform = { path = "../deadlib-platform" }
 
 [lints.clippy]

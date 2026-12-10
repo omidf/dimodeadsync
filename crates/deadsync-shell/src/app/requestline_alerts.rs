@@ -169,7 +169,7 @@ impl App {
         if (now_due || held_due)
             && let Some(path) = options.sound.asset_path()
         {
-            log::info!(
+            deadlib_log::info!(
                 "requestline: new-request sound {}{}",
                 options.sound.as_str(),
                 if held_due { " (held until the song ended)" } else { "" }
